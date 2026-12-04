@@ -1,0 +1,68 @@
+CREATE TABLE IF NOT EXISTS tracks(
+  id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, filename TEXT NOT NULL,
+  folder TEXT, ext TEXT, title TEXT, artist TEXT, album TEXT, genre TEXT,
+  duration REAL, bitrate INTEGER, size INTEGER, video_id TEXT,
+  added_at INTEGER, missing INTEGER DEFAULT 0,
+  content_hash TEXT, hash_scope TEXT, hashed_at INTEGER, favorite INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_tracks_vid ON tracks(video_id);
+CREATE INDEX IF NOT EXISTS ix_tracks_missing ON tracks(missing);
+
+CREATE TABLE IF NOT EXISTS track_overrides(
+  track_hash TEXT PRIMARY KEY, title TEXT, artist TEXT, at INTEGER);
+
+CREATE TABLE IF NOT EXISTS playlists(
+  id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, sort INTEGER DEFAULT 0,
+  is_manual INTEGER DEFAULT 0, created_at INTEGER);
+
+CREATE TABLE IF NOT EXISTS memberships(
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  sort INTEGER DEFAULT 0, PRIMARY KEY(playlist_id, track_id));
+CREATE INDEX IF NOT EXISTS ix_mem_track ON memberships(track_id);
+
+CREATE TABLE IF NOT EXISTS pending_deletes(
+  track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+  queued_at INTEGER, reason TEXT);
+
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+
+CREATE TABLE IF NOT EXISTS ytm_playlists(
+  ytm_id TEXT PRIMARY KEY, title TEXT, count INTEGER,
+  local_playlist_id INTEGER, fetched_at INTEGER, track_count INTEGER);
+CREATE TABLE IF NOT EXISTS ytm_tracks(
+  ytm_id TEXT NOT NULL, video_id TEXT, title TEXT, artist TEXT, sort INTEGER,
+  unavailable INTEGER DEFAULT 0, PRIMARY KEY(ytm_id, video_id));
+CREATE TABLE IF NOT EXISTS ytm_staged(
+  video_id TEXT PRIMARY KEY, ytm_id TEXT, local_playlist TEXT, title TEXT,
+  artist TEXT, status TEXT DEFAULT 'pending'
+    CHECK(status IN ('pending','approved','rejected','downloaded')),
+  flags TEXT, staged_at INTEGER);
+CREATE INDEX IF NOT EXISTS ix_ytm_staged_playlist ON ytm_staged(local_playlist);
+CREATE INDEX IF NOT EXISTS ix_ytm_staged_status ON ytm_staged(status);
+
+CREATE TABLE IF NOT EXISTS track_replacements(
+  video_id TEXT PRIMARY KEY, track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE);
+
+CREATE TABLE IF NOT EXISTS learn_videos(
+  video_id TEXT PRIMARY KEY, title TEXT NOT NULL, channel TEXT, duration INTEGER,
+  kind TEXT NOT NULL DEFAULT 'tutorial' CHECK(kind IN ('tutorial','set')),
+  topic TEXT,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK(status IN ('queued','watching','done','skipped')),
+  notes TEXT NOT NULL DEFAULT '',
+  chapters TEXT,
+  position INTEGER NOT NULL DEFAULT 0,
+  sort INTEGER DEFAULT 0, added_at INTEGER, watched_at INTEGER);
+CREATE INDEX IF NOT EXISTS ix_learn_status ON learn_videos(status);
+CREATE INDEX IF NOT EXISTS ix_learn_kind ON learn_videos(kind);
+
+CREATE TABLE IF NOT EXISTS ops(
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
+  playlist TEXT, to_playlist TEXT,
+  track_hash TEXT, track_path TEXT, track_label TEXT,
+  payload TEXT, undone INTEGER DEFAULT 0,
+  applied_serato INTEGER DEFAULT 0, applied_rekordbox INTEGER DEFAULT 0,
+  applied_fs INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS ix_ops_hash ON ops(track_hash);
+CREATE INDEX IF NOT EXISTS ix_ops_at ON ops(at);
+CREATE INDEX IF NOT EXISTS ix_tracks_hash ON tracks(content_hash);

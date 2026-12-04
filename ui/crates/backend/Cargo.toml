@@ -1,0 +1,16 @@
+[package]
+name = "dj-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dj-core.workspace = true
+dj-store.workspace = true
+dj-ytm.workspace = true
+dj-prep.workspace = true
+dj-rekordbox.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+form_urlencoded = "1"
