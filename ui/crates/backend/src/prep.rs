@@ -53,7 +53,8 @@ impl Backend {
     }
 
     pub fn suggestion_model(&self) -> Result<SuggestionModel> {
-        SuggestionModel::load(&self.store.lock().unwrap())
+        let catalog = SuggestionModel::catalog();
+        SuggestionModel::load(&self.store.lock().unwrap(), catalog)
     }
 
     pub fn suggestions(
@@ -61,15 +62,17 @@ impl Backend {
         set_id: Option<&str>,
         request: SuggestionRequest<'_>,
     ) -> Result<Vec<TrackFacts>> {
+        let catalog = SuggestionModel::catalog();
         let store = self.store.lock().unwrap();
         let draft = Registry::load(&store)?.draft(set_id)?;
-        SuggestionModel::load(&store)?.suggest(&store, &draft, request)
+        SuggestionModel::load(&store, catalog)?.suggest(&store, &draft, request)
     }
 
     pub fn gaps(&self, set_id: Option<&str>) -> Result<Vec<Gap>> {
+        let catalog = SuggestionModel::catalog();
         let store = self.store.lock().unwrap();
         let draft = Registry::load(&store)?.draft(set_id)?;
-        Ok(SuggestionModel::load(&store)?.gaps(&draft))
+        Ok(SuggestionModel::load(&store, catalog)?.gaps(&draft))
     }
 
     pub fn run_sheet(&self, set_id: Option<&str>) -> Result<String> {

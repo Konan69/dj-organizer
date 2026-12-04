@@ -10,7 +10,6 @@ use uuid::Uuid;
 use crate::Transition;
 
 const SETS_KEY: &str = "prep_sets_v1";
-const LEGACY_KEY: &str = "prep_draft_v1";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -102,11 +101,7 @@ impl Registry {
         {
             return Ok(saved);
         }
-        let draft = store
-            .meta_get(LEGACY_KEY)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let first = SavedSet::new("My first set".to_owned(), draft);
+        let first = SavedSet::new("My first set".to_owned(), Draft::default());
         let registry = Self {
             version: 1,
             active_set_id: first.id.clone(),

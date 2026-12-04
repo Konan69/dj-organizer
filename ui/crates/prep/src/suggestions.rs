@@ -5,6 +5,9 @@ use dj_rekordbox::Dump;
 use dj_store::Store;
 use icu_collator::Collator;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::sets::Draft;
 use crate::{filename, pending_deletes};
@@ -49,17 +52,51 @@ pub struct SuggestionModel {
     pub reason: Option<String>,
 }
 
+struct CachedCatalog {
+    path: PathBuf,
+    modified: SystemTime,
+    dump: Arc<Dump>,
+}
+
 impl SuggestionModel {
-    pub fn load(store: &Store) -> Result<Self> {
+    pub fn catalog() -> Result<Arc<Dump>> {
+        static CATALOG: Mutex<Option<CachedCatalog>> = Mutex::new(None);
+
+        let path = dj_rekordbox::master_db()?;
+        let mut cached = CATALOG.lock().unwrap();
+        let wal = path.with_extension("db-wal");
+        let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()).map(|db| {
+            wal.metadata().and_then(|metadata| metadata.modified()).map_or(db, |wal| db.max(wal))
+        }) else {
+            *cached = None;
+            return dj_rekordbox::dump(Some(&path)).map(Arc::new);
+        };
+        if let Some(entry) = cached.as_ref()
+            && entry.path == path
+            && entry.modified == modified
+        {
+            return Ok(Arc::clone(&entry.dump));
+        }
+        *cached = None;
+        let dump = Arc::new(dj_rekordbox::dump(Some(&path))?);
+        *cached = Some(CachedCatalog {
+            path,
+            modified,
+            dump: Arc::clone(&dump),
+        });
+        Ok(dump)
+    }
+
+    pub fn load(store: &Store, catalog: Result<Arc<Dump>>) -> Result<Self> {
         let mut model = Self::default();
-        let catalog = match dj_rekordbox::dump(None) {
+        let catalog = match catalog {
             Ok(catalog) => catalog,
             Err(error) => {
                 model.reason = Some(error.to_string());
-                Dump {
+                Arc::new(Dump {
                     tracks: Vec::new(),
                     playlist_records: Vec::new(),
-                }
+                })
             }
         };
         if catalog.tracks.is_empty() && model.reason.is_none() {
@@ -111,11 +148,15 @@ impl SuggestionModel {
             .collect();
         model.playlists = catalog
             .playlist_records
-            .into_iter()
+            .iter()
             .map(|playlist| NativeScope {
-                source_id: playlist.source_id,
-                name: playlist.name,
-                parent_source_id: playlist.parent_source_id.filter(|id| !id.trim().is_empty()),
+                source_id: playlist.source_id.clone(),
+                name: playlist.name.clone(),
+                parent_source_id: playlist
+                    .parent_source_id
+                    .as_ref()
+                    .filter(|id| !id.trim().is_empty())
+                    .cloned(),
                 track_ids: playlist
                     .members
                     .iter()
