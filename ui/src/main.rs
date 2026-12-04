@@ -176,8 +176,9 @@ fn setup(s: &mut State, wake: Waker) {
     s.reload();
 }
 
-fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.player.poll(tx);
+    changed |= views::studio::poll(s, now, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
