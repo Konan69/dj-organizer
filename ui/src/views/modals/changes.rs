@@ -10,49 +10,43 @@ pub(super) struct Duplicates {
 }
 
 pub(super) fn load_duplicates(s: &mut State) {
-    s.request(
-        Backend::duplicates,
-        |s, result| match result {
-            Ok(data) => s.tools.duplicates.data = Some(data),
-            Err(error) => s.notice = Some(error),
-        },
-    );
+    s.request(Backend::duplicates, |s, result| match result {
+        Ok(data) => s.tools.duplicates.data = Some(data),
+        Err(error) => s.notice = Some(error),
+    });
 }
 
 fn resolve(s: &mut State) {
     s.tools.duplicates.busy = true;
-    s.request(
-        Backend::resolve_duplicates,
-        |s, result| {
-            s.tools.duplicates.busy = false;
-            match result {
-                Ok(r) => {
-                    let entries = if r.memberships_merged == 1 {
-                        "playlist entry"
-                    } else {
-                        "playlist entries"
-                    };
-                    let mut notice = format!(
-                        "{} marked for deletion · {} {entries} moved to the kept copy",
-                        r.staged, r.memberships_merged
-                    );
-                    if r.skipped_manual > 0 {
-                        notice.push_str(&format!(
-                            " · {} in hand-made playlists left alone",
-                            r.skipped_manual
-                        ));
-                    }
-                    s.notice = Some(notice);
-                    if s.modal == Some(Tool::Duplicates) {
-                        s.modal = None;
-                    }
-                    s.tools.duplicates.data = None;
-                    s.reload();
+    s.request(Backend::resolve_duplicates, |s, result| {
+        s.tools.duplicates.busy = false;
+        match result {
+            Ok(r) => {
+                let entries = if r.memberships_merged == 1 {
+                    "playlist entry"
+                } else {
+                    "playlist entries"
+                };
+                let mut notice = format!(
+                    "{} marked for deletion · {} {entries} moved to the kept copy",
+                    r.staged, r.memberships_merged
+                );
+                if r.skipped_manual > 0 {
+                    notice.push_str(&format!(
+                        " · {} in hand-made playlists left alone",
+                        r.skipped_manual
+                    ));
                 }
-                Err(error) => s.notice = Some(error),
+                s.notice = Some(notice);
+                if s.modal == Some(Tool::Duplicates) {
+                    s.modal = None;
+                }
+                s.tools.duplicates.data = None;
+                s.reload();
             }
-        },
-    );
+            Err(error) => s.notice = Some(error),
+        }
+    });
 }
 
 fn mb(bytes: u64) -> String {
@@ -162,20 +156,14 @@ pub(super) struct Changes {
 }
 
 pub(super) fn load(s: &mut State) {
-    s.request(
-        Backend::changes,
-        |s, result| match result {
-            Ok(data) => s.tools.changes.data = Some(data),
-            Err(error) => s.notice = Some(error),
-        },
-    );
-    s.request(
-        Backend::changes_text,
-        |s, result| match result {
-            Ok(plain) => s.tools.changes.plain = plain,
-            Err(error) => s.notice = Some(error),
-        },
-    );
+    s.request(Backend::changes, |s, result| match result {
+        Ok(data) => s.tools.changes.data = Some(data),
+        Err(error) => s.notice = Some(error),
+    });
+    s.request(Backend::changes_text, |s, result| match result {
+        Ok(plain) => s.tools.changes.plain = plain,
+        Err(error) => s.notice = Some(error),
+    });
 }
 
 fn apply(s: &mut State) {

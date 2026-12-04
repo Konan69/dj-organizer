@@ -20,13 +20,24 @@ pub fn analysis(path: &str, duration: Option<f64>) -> Result<Analysis> {
         .unwrap_or(0.0);
     let raw = match native {
         None => Raw::missing("This track is not matched to the saved Rekordbox library."),
-        Some(NativeTrack { analysis_data_path: None, cues, .. }) => Raw {
+        Some(NativeTrack {
+            analysis_data_path: None,
             cues,
-            ..Raw::missing("No analysis location is linked in the saved Rekordbox facts. Refresh facts first; if still missing, check this track in Rekordbox.")
+            ..
+        }) => Raw {
+            cues,
+            ..Raw::missing(
+                "No analysis location is linked in the saved Rekordbox facts. Refresh facts first; if still missing, check this track in Rekordbox.",
+            )
         },
         Some(track) => {
             let share = db.share_directory();
-            let mut raw = match share.as_deref().map(|share| resolve(share, track.analysis_data_path.as_deref().unwrap_or_default())) {
+            let mut raw = match share.as_deref().map(|share| {
+                resolve(
+                    share,
+                    track.analysis_data_path.as_deref().unwrap_or_default(),
+                )
+            }) {
                 Some(Ok(dat)) => read(&dat),
                 Some(Err(error)) => Raw::missing(&error.to_string()),
                 None => Raw::missing("Rekordbox share directory unavailable"),
@@ -66,7 +77,9 @@ fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
     let location = location.replace('\\', "/");
     let relative = Path::new(location.trim_start_matches('/'));
     if !relative.starts_with("PIONEER/USBANLZ")
-        || !relative.components().all(|part| matches!(part, Component::Normal(_)))
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
     {
         bail!("analysisDataPath is outside the Rekordbox USBANLZ directory");
     }
@@ -81,7 +94,10 @@ fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
 
 fn read(dat: &Path) -> Raw {
     let ext = dat.with_extension("EXT");
-    let files: Vec<_> = [dat, ext.as_path()].into_iter().filter(|p| p.is_file()).collect();
+    let files: Vec<_> = [dat, ext.as_path()]
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect();
     if files.is_empty() {
         return Raw::missing("mapped analysis files are missing");
     }
@@ -91,7 +107,11 @@ fn read(dat: &Path) -> Raw {
     let mut waveform = None;
     let mut structure = None;
     for file in files {
-        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = file
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let mut anlz = match Anlz::load(file) {
             Ok(anlz) => anlz,
             Err(error) => {
@@ -127,7 +147,19 @@ fn read(dat: &Path) -> Raw {
                 Ok(Some(preview)) => {
                     let values: Vec<f32> =
                         preview.data.iter().map(|c| f32::from(c.height())).collect();
-                    waveform = Some(Waveform { samples: peaks(&values, 400) });
+                    let samples = if values.len() <= 400 {
+                        values
+                    } else {
+                        (0..400)
+                            .map(|i| {
+                                values[i * values.len() / 400..(i + 1) * values.len() / 400]
+                                    .iter()
+                                    .copied()
+                                    .fold(0.0, f32::max)
+                            })
+                            .collect()
+                    };
+                    waveform = Some(Waveform { samples });
                 }
                 Ok(None) => (),
                 Err(error) => issues.push(format!("{name}/PWAV: {error}")),
@@ -135,7 +167,10 @@ fn read(dat: &Path) -> Raw {
         }
     }
     let two_ex = dat.with_extension("2EX");
-    let bands = two_ex.is_file().then(|| three_band(&two_ex, &mut issues)).flatten();
+    let bands = two_ex
+        .is_file()
+        .then(|| three_band(&two_ex, &mut issues))
+        .flatten();
     if let Some(structure) = structure {
         if beats.is_empty() {
             issues.push("PSSI is present but PQTZ beat timing is unavailable".into());
@@ -150,7 +185,10 @@ fn read(dat: &Path) -> Raw {
                     beats.get(usize::from(phrase.beat).wrapping_sub(1)),
                     beats.get(usize::from(next.max(phrase.beat)).wrapping_sub(1)),
                 ) else {
-                    issues.push(format!("PSSI: phrase {} of {count} has no PQTZ beat", index + 1));
+                    issues.push(format!(
+                        "PSSI: phrase {} of {count} has no PQTZ beat",
+                        index + 1
+                    ));
                     phrases.clear();
                     break;
                 };
@@ -176,7 +214,11 @@ fn read(dat: &Path) -> Raw {
         issues.push(format!("missing {}", missing.join(", ")));
     }
     Raw {
-        status: if issues.is_empty() { AnalysisStatus::Ready } else { AnalysisStatus::Partial },
+        status: if issues.is_empty() {
+            AnalysisStatus::Ready
+        } else {
+            AnalysisStatus::Partial
+        },
         beats,
         phrases,
         waveform,
@@ -186,22 +228,12 @@ fn read(dat: &Path) -> Raw {
     }
 }
 
-fn peaks(values: &[f32], columns: usize) -> Vec<f32> {
-    if values.len() <= columns {
-        return values.to_vec();
-    }
-    (0..columns)
-        .map(|i| {
-            values[i * values.len() / columns..(i + 1) * values.len() / columns]
-                .iter()
-                .copied()
-                .fold(0.0, f32::max)
-        })
-        .collect()
-}
-
 fn three_band(file: &Path, issues: &mut Vec<String>) -> Option<(Vec<Vec<f32>>, Option<f64>)> {
-    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let mut anlz = match Anlz::load(file) {
         Ok(anlz) => anlz,
         Err(error) => {
@@ -220,7 +252,10 @@ fn three_band(file: &Path, issues: &mut Vec<String>) -> Option<(Vec<Vec<f32>>, O
         Ok(Some(detail)) => {
             let rate = (detail.unknown >> 16) as usize;
             if rate > 0 {
-                return Some(scale(downsample(split(&detail.data), rate), Some(BANDS_RATE as f64)));
+                return Some(scale(
+                    downsample(split(&detail.data), rate),
+                    Some(BANDS_RATE as f64),
+                ));
             }
             issues.push(format!("{name}/PWV7: PWV7 declares 0 entries per second"));
         }
@@ -247,7 +282,10 @@ fn downsample(bands: Vec<Vec<f32>>, rate: usize) -> Vec<Vec<f32>> {
                 .map(|i| {
                     let start = i * rate / BANDS_RATE;
                     let end = ((i + 1) * rate / BANDS_RATE).max(start + 1).min(count);
-                    band[start.min(count)..end].iter().copied().fold(0.0, f32::max)
+                    band[start.min(count)..end]
+                        .iter()
+                        .copied()
+                        .fold(0.0, f32::max)
                 })
                 .collect()
         })
@@ -260,7 +298,13 @@ fn scale(bands: Vec<Vec<f32>>, rate: Option<f64>) -> (Vec<Vec<f32>>, Option<f64>
         .into_iter()
         .map(|band| {
             band.into_iter()
-                .map(|v| if peak > 0.0 { (f64::from(v) * 100.0 / f64::from(peak)).round_ties_even() as f32 } else { 0.0 })
+                .map(|v| {
+                    if peak > 0.0 {
+                        (f64::from(v) * 100.0 / f64::from(peak)).round_ties_even() as f32
+                    } else {
+                        0.0
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -301,7 +345,11 @@ fn summarize(raw: Raw, duration: f64) -> Analysis {
         .into_iter()
         .filter(|p| valid(p.start) && p.end.is_finite() && p.end > p.start)
         .map(|p| AnalysisPhrase {
-            end: if duration > 0.0 { p.end.min(duration) } else { p.end },
+            end: if duration > 0.0 {
+                p.end.min(duration)
+            } else {
+                p.end
+            },
             ..p
         })
         .collect();
@@ -321,7 +369,12 @@ fn summarize(raw: Raw, duration: f64) -> Analysis {
         let high = bands.pop()?;
         let mid = bands.pop()?;
         let low = bands.pop()?;
-        Some(AnalysisBands { rate, low, mid, high })
+        Some(AnalysisBands {
+            rate,
+            low,
+            mid,
+            high,
+        })
     });
     let status = if raw.status == AnalysisStatus::Missing && !cues.is_empty() {
         AnalysisStatus::Partial

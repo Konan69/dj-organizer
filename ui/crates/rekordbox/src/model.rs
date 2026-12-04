@@ -159,13 +159,34 @@ pub struct Comparison {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum PlanStep {
-    CreatePlaylist { playlist: String },
-    DeletePlaylist { playlist: String },
-    RenamePlaylist { playlist: String, to_playlist: String },
-    Add { playlist: String, path: String, label: Option<String> },
-    Remove { playlist: String, path: String, label: Option<String> },
-    DeleteFile { path: String, label: Option<String> },
-    EditMetadata { hash: String, label: Option<String> },
+    CreatePlaylist {
+        playlist: String,
+    },
+    DeletePlaylist {
+        playlist: String,
+    },
+    RenamePlaylist {
+        playlist: String,
+        to_playlist: String,
+    },
+    Add {
+        playlist: String,
+        path: String,
+        label: Option<String>,
+    },
+    Remove {
+        playlist: String,
+        path: String,
+        label: Option<String>,
+    },
+    DeleteFile {
+        path: String,
+        label: Option<String>,
+    },
+    EditMetadata {
+        hash: String,
+        label: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

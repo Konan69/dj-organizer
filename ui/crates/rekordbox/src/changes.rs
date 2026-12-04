@@ -4,8 +4,8 @@ use anyhow::Result;
 use dj_store::Store;
 
 use crate::model::{
-    ChangeList, ChangeSummary, ChangedTrack, DeletedFile, Modified, PlaylistChanges,
-    PlaylistCount, Renamed, StoreName,
+    ChangeList, ChangeSummary, ChangedTrack, DeletedFile, Modified, PlaylistChanges, PlaylistCount,
+    Renamed, StoreName,
 };
 use crate::stores::observe;
 use crate::{now, path_key, relative};
@@ -15,7 +15,9 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
     let baseline = &observed.groups;
     let mut known: HashMap<String, ChangedTrack> = HashMap::new();
     {
-        let mut stmt = store.conn.prepare("SELECT id,path,filename,title,artist FROM tracks")?;
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id,path,filename,title,artist FROM tracks")?;
         let rows = stmt.query_map([], |row| {
             Ok(ChangedTrack {
                 id: Some(row.get(0)?),
@@ -31,18 +33,23 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
         }
     }
     let reference = |path: &str| {
-        known.get(&path_key(path)).cloned().unwrap_or_else(|| ChangedTrack {
-            id: None,
-            path: path.to_owned(),
-            filename: path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
-            title: None,
-            artist: None,
-        })
+        known
+            .get(&path_key(path))
+            .cloned()
+            .unwrap_or_else(|| ChangedTrack {
+                id: None,
+                path: path.to_owned(),
+                filename: path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+                title: None,
+                artist: None,
+            })
     };
 
     let mut staged: Vec<(String, Vec<String>)> = Vec::new();
     {
-        let mut lists = store.conn.prepare("SELECT id,name FROM playlists ORDER BY sort,name")?;
+        let mut lists = store
+            .conn
+            .prepare("SELECT id,name FROM playlists ORDER BY sort,name")?;
         let mut members = store.conn.prepare(
             "SELECT t.path FROM memberships m JOIN tracks t ON t.id=m.track_id
              WHERE m.playlist_id=? AND t.missing=0 ORDER BY m.sort",
@@ -60,13 +67,19 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
     let staged_names: HashSet<&str> = staged.iter().map(|(n, _)| n.as_str()).collect();
     let diff = |from: &[String], to: &[String]| -> Vec<ChangedTrack> {
         let keys: HashSet<_> = to.iter().map(|p| path_key(p)).collect();
-        from.iter().filter(|p| !keys.contains(&path_key(p))).map(|p| reference(p)).collect()
+        from.iter()
+            .filter(|p| !keys.contains(&path_key(p)))
+            .map(|p| reference(p))
+            .collect()
     };
 
     let mut changes = PlaylistChanges::default();
     for (name, paths) in &staged {
         let Some(base) = baseline.get(name) else {
-            changes.created.push(PlaylistCount { name: name.clone(), tracks: paths.len() });
+            changes.created.push(PlaylistCount {
+                name: name.clone(),
+                tracks: paths.len(),
+            });
             continue;
         };
         let added = diff(paths, base);
@@ -83,7 +96,10 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
     }
     for (name, paths) in baseline {
         if !staged_names.contains(name.as_str()) {
-            changes.deleted.push(PlaylistCount { name: name.clone(), tracks: paths.len() });
+            changes.deleted.push(PlaylistCount {
+                name: name.clone(),
+                tracks: paths.len(),
+            });
         }
     }
 
@@ -102,11 +118,23 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (from, to) in renames {
-        let Some(new_index) = changes.created.iter().position(|p| p.name == to) else { continue };
-        let new_paths = &staged.iter().find(|(n, _)| *n == to).expect("created playlists are staged").1;
+        let Some(new_index) = changes.created.iter().position(|p| p.name == to) else {
+            continue;
+        };
+        let new_paths = &staged
+            .iter()
+            .find(|(n, _)| *n == to)
+            .expect("created playlists are staged")
+            .1;
         let Some(old_index) = changes.deleted.iter().position(|p| p.name == from) else {
             if created_locally.contains(&from) && !staged_names.contains(from.as_str()) {
-                changes.renamed.push(Renamed { from, to, tracks: new_paths.len(), added: Vec::new(), removed: Vec::new() });
+                changes.renamed.push(Renamed {
+                    from,
+                    to,
+                    tracks: new_paths.len(),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                });
             }
             continue;
         };
@@ -146,11 +174,23 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
         deleted: changes.deleted.len(),
         renamed: changes.renamed.len(),
         modified: changes.modified.len(),
-        tracks_added: changes.modified.iter().map(|m| m.added.len()).sum::<usize>()
+        tracks_added: changes
+            .modified
+            .iter()
+            .map(|m| m.added.len())
+            .sum::<usize>()
             + changes.created.iter().map(|c| c.tracks).sum::<usize>()
             + changes.renamed.iter().map(|r| r.added.len()).sum::<usize>(),
-        tracks_removed: changes.modified.iter().map(|m| m.removed.len()).sum::<usize>()
-            + changes.renamed.iter().map(|r| r.removed.len()).sum::<usize>(),
+        tracks_removed: changes
+            .modified
+            .iter()
+            .map(|m| m.removed.len())
+            .sum::<usize>()
+            + changes
+                .renamed
+                .iter()
+                .map(|r| r.removed.len())
+                .sum::<usize>(),
         pending_deletes: deletes.len(),
         clean: changes.created.is_empty()
             && changes.deleted.is_empty()
@@ -158,7 +198,12 @@ pub fn changes(store: &Store) -> Result<ChangeList> {
             && changes.modified.is_empty()
             && deletes.is_empty(),
     };
-    Ok(ChangeList { playlists: changes, deletes, summary, baseline_reason: observed.reason })
+    Ok(ChangeList {
+        playlists: changes,
+        deletes,
+        summary,
+        baseline_reason: observed.reason,
+    })
 }
 
 pub fn changes_text(store: &Store) -> Result<String> {
@@ -176,11 +221,17 @@ pub fn changes_text(store: &Store) -> Result<String> {
         lines.push(format!("NEW PLAYLIST  {}  ({} tracks)", p.name, p.tracks));
     }
     for p in &c.playlists.deleted {
-        lines.push(format!("DROP PLAYLIST {}  (was {} tracks)", p.name, p.tracks));
+        lines.push(format!(
+            "DROP PLAYLIST {}  (was {} tracks)",
+            p.name, p.tracks
+        ));
     }
     for r in &c.playlists.renamed {
         if r.added.is_empty() && r.removed.is_empty() {
-            lines.push(format!("RENAME  {} -> {}   ({} tracks, unchanged)", r.from, r.to, r.tracks));
+            lines.push(format!(
+                "RENAME  {} -> {}   ({} tracks, unchanged)",
+                r.from, r.to, r.tracks
+            ));
             continue;
         }
         lines.push(format!(
@@ -192,21 +243,40 @@ pub fn changes_text(store: &Store) -> Result<String> {
             r.removed.len()
         ));
         lines.extend(r.added.iter().map(|t| format!("  + {}", relative(&t.path))));
-        lines.extend(r.removed.iter().map(|t| format!("  - {}", relative(&t.path))));
+        lines.extend(
+            r.removed
+                .iter()
+                .map(|t| format!("  - {}", relative(&t.path))),
+        );
     }
-    if !c.playlists.created.is_empty() || !c.playlists.deleted.is_empty() || !c.playlists.renamed.is_empty() {
+    if !c.playlists.created.is_empty()
+        || !c.playlists.deleted.is_empty()
+        || !c.playlists.renamed.is_empty()
+    {
         lines.push(String::new());
     }
     for m in &c.playlists.modified {
         lines.push(format!("## {}   {} -> {}", m.name, m.baseline, m.staged));
         lines.extend(m.added.iter().map(|t| format!("  + {}", relative(&t.path))));
-        lines.extend(m.removed.iter().map(|t| format!("  - {}", relative(&t.path))));
+        lines.extend(
+            m.removed
+                .iter()
+                .map(|t| format!("  - {}", relative(&t.path))),
+        );
         lines.push(String::new());
     }
     if !c.deletes.is_empty() {
-        lines.push(format!("## delete by hand ({}) — this app moves nothing", c.deletes.len()));
+        lines.push(format!(
+            "## delete by hand ({}) — this app moves nothing",
+            c.deletes.len()
+        ));
         for d in &c.deletes {
-            let reason = d.reason.as_deref().filter(|r| !r.is_empty()).map(|r| format!("   [{r}]")).unwrap_or_default();
+            let reason = d
+                .reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .map(|r| format!("   [{r}]"))
+                .unwrap_or_default();
             lines.push(format!("  x {}{reason}", relative(&d.path)));
         }
     }

@@ -31,11 +31,6 @@ impl Observation {
             })
             .map_or(&[], Vec::as_slice)
     }
-
-    fn has(&self, name: &str) -> bool {
-        !self.lookup(name).is_empty()
-            || self.groups.keys().any(|key| key.to_lowercase() == name.to_lowercase())
-    }
 }
 
 const AUDIO: [&str; 6] = ["m4a", "webm", "mp3", "wav", "aiff", "flac"];
@@ -47,11 +42,18 @@ pub(crate) fn observe_fs() -> Observation {
     if let Ok(root) = dj_core::paths::library_dir() {
         walk(&root, &root, &mut groups, &mut paths);
     }
-    Observation { groups, paths, dangling: Vec::new(), reason: None }
+    Observation {
+        groups,
+        paths,
+        dangling: Vec::new(),
+        reason: None,
+    }
 }
 
 fn walk(root: &Path, dir: &Path, groups: &mut Groups, paths: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -93,18 +95,30 @@ pub(crate) fn observe_rekordbox(dump: Result<Dump>) -> Observation {
             };
         }
     };
-    let by_id: HashMap<_, _> = dump.tracks.iter().map(|t| (t.source_id.as_str(), t.path.as_str())).collect();
+    let by_id: HashMap<_, _> = dump
+        .tracks
+        .iter()
+        .map(|t| (t.source_id.as_str(), t.path.as_str()))
+        .collect();
     let mut groups = Groups::new();
     for playlist in &dump.playlist_records {
         for member in &playlist.members {
             if let Some(path) = by_id.get(member.track_source_id.as_str()) {
-                groups.entry(playlist.name.clone()).or_default().push((*path).to_owned());
+                groups
+                    .entry(playlist.name.clone())
+                    .or_default()
+                    .push((*path).to_owned());
             }
         }
     }
     let mut seen = HashMap::new();
     let mut paths = Vec::new();
-    for path in dump.tracks.iter().map(|t| &t.path).chain(groups.values().flatten()) {
+    for path in dump
+        .tracks
+        .iter()
+        .map(|t| &t.path)
+        .chain(groups.values().flatten())
+    {
         match seen.get(&path_key(path)) {
             Some(&index) => paths[index] = path.clone(),
             None => {
@@ -113,28 +127,54 @@ pub(crate) fn observe_rekordbox(dump: Result<Dump>) -> Observation {
             }
         }
     }
-    let dangling = paths.iter().filter(|p| !audio_path(p).exists()).cloned().collect();
-    Observation { groups, paths, dangling, reason: None }
+    let dangling = paths
+        .iter()
+        .filter(|p| !audio_path(p).exists())
+        .cloned()
+        .collect();
+    Observation {
+        groups,
+        paths,
+        dangling,
+        reason: None,
+    }
 }
 
 pub fn comparison(store: &Store) -> Result<Comparison> {
     let fs = observe_fs();
     let rekordbox = observe_rekordbox(crate::dump(None));
-    let mut stmt = store.conn.prepare("SELECT path, content_hash FROM tracks")?;
+    let mut stmt = store
+        .conn
+        .prepare("SELECT path, content_hash FROM tracks")?;
     let hash_by_path: HashMap<String, String> = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
         .filter_map(|row| row.ok())
         .filter_map(|(path, hash)| Some((path_key(&path), hash?)))
         .collect();
     let key = |path: &str| {
         let path = path_key(path);
-        hash_by_path.get(&path).cloned().unwrap_or_else(|| format!("p:{path}"))
+        hash_by_path
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| format!("p:{path}"))
     };
     let prefix = library_prefix();
     let in_library = |path: &str| path_key(path).starts_with(&prefix);
     let fs_keys: HashSet<_> = fs.paths.iter().map(|p| key(p)).collect();
-    let rb_keys: HashSet<_> = rekordbox.paths.iter().filter(|p| in_library(p)).map(|p| key(p)).collect();
-    let names: BTreeSet<_> = fs.groups.keys().chain(rekordbox.groups.keys()).filter(|n| *n != "(root)").collect();
+    let rb_keys: HashSet<_> = rekordbox
+        .paths
+        .iter()
+        .filter(|p| in_library(p))
+        .map(|p| key(p))
+        .collect();
+    let names: BTreeSet<_> = fs
+        .groups
+        .keys()
+        .chain(rekordbox.groups.keys())
+        .filter(|n| *n != "(root)")
+        .collect();
     let groups = names
         .into_iter()
         .map(|name| {
@@ -151,8 +191,14 @@ pub fn comparison(store: &Store) -> Result<Comparison> {
         })
         .collect();
     Ok(Comparison {
-        totals: PerStore { fs: fs_keys.len(), rekordbox: rb_keys.len() },
-        available: PerStore { fs: true, rekordbox: rekordbox.reason.is_none() },
+        totals: PerStore {
+            fs: fs_keys.len(),
+            rekordbox: rb_keys.len(),
+        },
+        available: PerStore {
+            fs: true,
+            rekordbox: rekordbox.reason.is_none(),
+        },
         rekordbox_reason: rekordbox.reason,
         missing: Missing {
             not_in_rekordbox: fs_keys.difference(&rb_keys).count(),
@@ -174,13 +220,17 @@ struct OpRow {
     applied: bool,
 }
 
-pub(crate) fn steps(store: &Store, which: StoreName, observed: &Observation) -> Result<Vec<PlanAction>> {
+pub(crate) fn steps(
+    store: &Store,
+    which: StoreName,
+    observed: &Observation,
+) -> Result<Vec<PlanAction>> {
     let mut stmt = store.conn.prepare(
         "SELECT id,kind,playlist,to_playlist,track_hash,track_path,track_label,
                 COALESCE(applied_rekordbox,0)
          FROM ops WHERE undone=0 ORDER BY at ASC, id ASC",
     )?;
-    let ops = stmt
+    let mut ops = stmt
         .query_map([], |row| {
             Ok(OpRow {
                 id: row.get(0)?,
@@ -201,7 +251,9 @@ pub(crate) fn steps(store: &Store, which: StoreName, observed: &Observation) -> 
          WHERE t.content_hash=? ORDER BY t.missing,t.id LIMIT 1",
     )?;
     let mut label = |op: &OpRow| -> Result<Option<String>> {
-        let Some(hash) = &op.track_hash else { return Ok(op.track_label.clone()) };
+        let Some(hash) = &op.track_hash else {
+            return Ok(op.track_label.clone());
+        };
         let row = label_query
             .query_row([hash], |row| {
                 Ok((
@@ -213,25 +265,58 @@ pub(crate) fn steps(store: &Store, which: StoreName, observed: &Observation) -> 
             .optional()?;
         Ok(match row {
             Some((title, artist, filename)) => {
-                let text = [artist, title].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" - ");
+                let text = [artist, title]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" - ");
                 Some(if text.is_empty() { filename } else { text })
             }
             None => op.track_label.clone(),
         })
     };
 
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    for op in ops.iter_mut().rev() {
+        match (op.kind.as_str(), &mut op.playlist) {
+            ("rename_playlist", Some(from)) => {
+                if let Some(to) = &op.to_playlist {
+                    let last = renamed.get(to).unwrap_or(to).clone();
+                    renamed.insert(from.clone(), last);
+                }
+            }
+            ("add_to" | "remove_from" | "create_playlist", Some(name)) => {
+                if let Some(last) = renamed.get(name) {
+                    *name = last.clone();
+                }
+            }
+            _ => (),
+        }
+    }
+
     let mut membership: Vec<(&OpRow, Vec<i64>)> = Vec::new();
     let mut deletions: Vec<(&OpRow, Vec<i64>)> = Vec::new();
     let mut slots: HashMap<String, usize> = HashMap::new();
     let mut playlist_ops = Vec::new();
     for op in &ops {
-        let track = op.track_hash.clone().or_else(|| op.track_path.as_deref().map(path_key));
+        let track = op
+            .track_hash
+            .clone()
+            .or_else(|| op.track_path.as_deref().map(path_key));
         let (list, key) = match op.kind.as_str() {
             "add_to" | "remove_from" => (
                 &mut membership,
-                format!("m\0{}\0{}", op.playlist.as_deref().unwrap_or(""), track.unwrap_or_default()),
+                format!(
+                    "m\0{}\0{}",
+                    op.playlist.as_deref().unwrap_or(""),
+                    track.unwrap_or_default()
+                ),
             ),
-            "delete_track" => (&mut deletions, format!("d\0{}", track.unwrap_or_else(|| op.id.to_string()))),
+            "delete_track" => (
+                &mut deletions,
+                format!("d\0{}", track.unwrap_or_else(|| op.id.to_string())),
+            ),
             _ => {
                 playlist_ops.push(op);
                 continue;
@@ -252,42 +337,99 @@ pub(crate) fn steps(store: &Store, which: StoreName, observed: &Observation) -> 
     let mut actions = Vec::new();
     for op in playlist_ops {
         let playlist = op.playlist.clone().unwrap_or_default();
-        let exists = observed.has(&playlist);
+        let exists = !observed.lookup(&playlist).is_empty()
+            || observed
+                .groups
+                .keys()
+                .any(|key| key.to_lowercase() == playlist.to_lowercase());
         let (step, satisfied) = match op.kind.as_str() {
             "edit_metadata" if which == StoreName::Fs => continue,
             "edit_metadata" => match &op.track_hash {
-                Some(hash) => (PlanStep::EditMetadata { hash: hash.clone(), label: label(op)? }, op.applied),
+                Some(hash) => (
+                    PlanStep::EditMetadata {
+                        hash: hash.clone(),
+                        label: label(op)?,
+                    },
+                    op.applied,
+                ),
                 None => continue,
             },
             "create_playlist" => (PlanStep::CreatePlaylist { playlist }, exists),
             "delete_playlist" => (PlanStep::DeletePlaylist { playlist }, !exists),
             "rename_playlist" => {
                 let to_playlist = op.to_playlist.clone().unwrap_or_default();
-                let satisfied = !exists && observed.groups.keys().any(|k| k.to_lowercase() == to_playlist.to_lowercase());
-                (PlanStep::RenamePlaylist { playlist, to_playlist }, satisfied)
+                let satisfied = !exists
+                    && observed
+                        .groups
+                        .keys()
+                        .any(|k| k.to_lowercase() == to_playlist.to_lowercase());
+                (
+                    PlanStep::RenamePlaylist {
+                        playlist,
+                        to_playlist,
+                    },
+                    satisfied,
+                )
             }
             _ => continue,
         };
-        actions.push(PlanAction { step, satisfied, op_ids: vec![op.id] });
+        actions.push(PlanAction {
+            step,
+            satisfied,
+            op_ids: vec![op.id],
+        });
     }
     for (op, op_ids) in membership {
         let playlist = op.playlist.clone().unwrap_or_default();
         let path = op.track_path.clone().unwrap_or_default();
         let key = path_key(&path);
-        let present = !path.is_empty() && observed.lookup(&playlist).iter().any(|p| path_key(p) == key);
+        let present = !path.is_empty()
+            && observed
+                .lookup(&playlist)
+                .iter()
+                .any(|p| path_key(p) == key);
         let label = label(op)?;
         let (step, satisfied) = if op.kind == "add_to" {
-            (PlanStep::Add { playlist, path, label }, present)
+            (
+                PlanStep::Add {
+                    playlist,
+                    path,
+                    label,
+                },
+                present,
+            )
         } else {
-            (PlanStep::Remove { playlist, path, label }, !present)
+            (
+                PlanStep::Remove {
+                    playlist,
+                    path,
+                    label,
+                },
+                !present,
+            )
         };
-        actions.push(PlanAction { step, satisfied, op_ids });
+        actions.push(PlanAction {
+            step,
+            satisfied,
+            op_ids,
+        });
     }
     for (op, op_ids) in deletions {
         let path = op.track_path.clone().unwrap_or_default();
         let key = path_key(&path);
-        let referenced = observed.groups.values().flatten().any(|p| path_key(p) == key);
-        actions.push(PlanAction { step: PlanStep::DeleteFile { path, label: label(op)? }, satisfied: !referenced, op_ids });
+        let referenced = observed
+            .groups
+            .values()
+            .flatten()
+            .any(|p| path_key(p) == key);
+        actions.push(PlanAction {
+            step: PlanStep::DeleteFile {
+                path,
+                label: label(op)?,
+            },
+            satisfied: !referenced,
+            op_ids,
+        });
     }
     Ok(actions)
 }
@@ -327,7 +469,10 @@ pub fn plan_text(store: &Store, which: StoreName) -> Result<String> {
             Some(at) => format!("# against observation from {}", iso(at)),
             None => "# NO OBSERVATION of this store yet — run a refresh first".into(),
         },
-        format!("# {} pending, {} already satisfied", plan.pending, plan.satisfied),
+        format!(
+            "# {} pending, {} already satisfied",
+            plan.pending, plan.satisfied
+        ),
         String::new(),
     ];
     let todo: Vec<_> = plan.actions.iter().filter(|a| !a.satisfied).collect();
@@ -357,11 +502,22 @@ pub fn plan_text(store: &Store, which: StoreName) -> Result<String> {
             let line = match step {
                 PlanStep::CreatePlaylist { playlist } => format!("  NEW PLAYLIST   {playlist}"),
                 PlanStep::DeletePlaylist { playlist } => format!("  DROP PLAYLIST  {playlist}"),
-                PlanStep::RenamePlaylist { playlist, to_playlist } => format!("  RENAME         {playlist} -> {to_playlist}"),
-                PlanStep::DeleteFile { path, label } => format!("  x {}  {}", label.as_deref().unwrap_or(""), relative(path)),
-                PlanStep::EditMetadata { label, .. } => format!("  ~ {}  (edit metadata)", label.as_deref().unwrap_or("")),
-                PlanStep::Add { path, label, .. } => format!("  + {}  {}", label.as_deref().unwrap_or(""), relative(path)),
-                PlanStep::Remove { path, label, .. } => format!("  - {}  {}", label.as_deref().unwrap_or(""), relative(path)),
+                PlanStep::RenamePlaylist {
+                    playlist,
+                    to_playlist,
+                } => format!("  RENAME         {playlist} -> {to_playlist}"),
+                PlanStep::DeleteFile { path, label } => {
+                    format!("  x {}  {}", label.as_deref().unwrap_or(""), relative(path))
+                }
+                PlanStep::EditMetadata { label, .. } => {
+                    format!("  ~ {}  (edit metadata)", label.as_deref().unwrap_or(""))
+                }
+                PlanStep::Add { path, label, .. } => {
+                    format!("  + {}  {}", label.as_deref().unwrap_or(""), relative(path))
+                }
+                PlanStep::Remove { path, label, .. } => {
+                    format!("  - {}  {}", label.as_deref().unwrap_or(""), relative(path))
+                }
             };
             lines.push(line.trim_end().to_owned());
         }

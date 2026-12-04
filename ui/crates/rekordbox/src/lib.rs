@@ -23,13 +23,6 @@ pub fn master_db() -> anyhow::Result<PathBuf> {
     }
 }
 
-fn resolve(master_db_path: Option<&Path>) -> anyhow::Result<PathBuf> {
-    match master_db_path {
-        Some(path) => Ok(path.to_owned()),
-        None => master_db(),
-    }
-}
-
 fn open_read_only(path: &Path) -> anyhow::Result<MasterDb> {
     let options = ConnectionOptions {
         open_mode: OpenMode::ReadOnly,
@@ -56,7 +49,11 @@ fn library_prefix() -> String {
     dj_core::paths::library_dir()
         .map(|dir| {
             let key = path_key(&dir.to_string_lossy());
-            if key.ends_with('/') { key } else { format!("{key}/") }
+            if key.ends_with('/') {
+                key
+            } else {
+                format!("{key}/")
+            }
         })
         .unwrap_or_default()
 }
@@ -75,8 +72,4 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-fn running() -> bool {
-    rbox::is_rekordbox_running()
 }

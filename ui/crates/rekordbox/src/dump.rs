@@ -8,14 +8,17 @@ use dj_core::model::RbTrack;
 use rbox::MasterDb;
 
 use crate::model::{CueKind, Dump, NativeCue, NativeMember, NativePlaylist, NativeTrack};
-use crate::{open_read_only, resolve, running};
+use crate::{master_db, open_read_only};
 
 pub fn dump(master_db_path: Option<&Path>) -> Result<Dump> {
-    let path = resolve(master_db_path)?;
+    let path = match master_db_path {
+        Some(path) => path.to_owned(),
+        None => master_db()?,
+    };
     if !path.exists() {
         bail!("master.db not found");
     }
-    if running() {
+    if rbox::is_rekordbox_running() {
         bail!("rekordbox is running — close it to read the library");
     }
     read(&open_read_only(&path)?)
@@ -41,7 +44,9 @@ pub fn catalog(master_db_path: Option<&Path>) -> Result<Vec<RbTrack>> {
         .tracks
         .iter()
         .map(|track| {
-            let mut lists = playlists.remove(track.source_id.as_str()).unwrap_or_default();
+            let mut lists = playlists
+                .remove(track.source_id.as_str())
+                .unwrap_or_default();
             lists.sort();
             lists.dedup();
             RbTrack {
@@ -66,7 +71,9 @@ pub fn catalog(master_db_path: Option<&Path>) -> Result<Vec<RbTrack>> {
 pub(crate) fn read(db: &MasterDb) -> Result<Dump> {
     let mut cues: HashMap<String, Vec<NativeCue>> = HashMap::new();
     for row in cue_rows(db, None)? {
-        cues.entry(row.content_id.clone()).or_default().push(row.cue());
+        cues.entry(row.content_id.clone())
+            .or_default()
+            .push(row.cue());
     }
     let tracks = content_rows(db, None)?
         .into_iter()
@@ -126,7 +133,13 @@ impl ContentRow {
     fn track(self) -> NativeTrack {
         let bpm = self
             .bpm
-            .map(|bpm| if bpm > 1000 { bpm as f64 / 100.0 } else { bpm as f64 })
+            .map(|bpm| {
+                if bpm > 1000 {
+                    bpm as f64 / 100.0
+                } else {
+                    bpm as f64
+                }
+            })
             .filter(|bpm| (20.0..=300.0).contains(bpm))
             .map(|bpm| (bpm * 100.0).round() / 100.0);
         NativeTrack {
@@ -205,7 +218,11 @@ impl CueRow {
             id: self.id.clone(),
             time,
             end_time: end,
-            kind: if index.is_some() { CueKind::Hot } else { CueKind::Memory },
+            kind: if index.is_some() {
+                CueKind::Hot
+            } else {
+                CueKind::Memory
+            },
             index,
             raw_kind: self.kind,
             label,
@@ -262,11 +279,14 @@ fn playlists(db: &MasterDb) -> Result<Vec<NativePlaylist>> {
     .load(&mut conn)?;
     let mut by_playlist: HashMap<String, Vec<NativeMember>> = HashMap::new();
     for row in members {
-        by_playlist.entry(row.playlist).or_default().push(NativeMember {
-            source_id: row.id,
-            track_source_id: row.content,
-            position: row.position,
-        });
+        by_playlist
+            .entry(row.playlist)
+            .or_default()
+            .push(NativeMember {
+                source_id: row.id,
+                track_source_id: row.content,
+                position: row.position,
+            });
     }
     let mut records: Vec<_> = rows
         .into_iter()
