@@ -6,7 +6,6 @@ mod player;
 mod views;
 
 use std::collections::HashMap;
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -93,7 +92,6 @@ enum Tab {
 }
 
 type Update = Box<dyn FnOnce(&mut State) + Send>;
-type Request = Box<dyn FnOnce(&Backend) -> Update + Send>;
 
 #[derive(Default)]
 struct State {
@@ -110,8 +108,9 @@ struct State {
     modal: Option<views::modals::Tool>,
     notice: Option<String>,
     loading: bool,
+    reload_id: u64,
     facts_loading: bool,
-    requests: Option<Sender<Request>>,
+    results: Option<(Sender<Update>, Waker)>,
     updates: Option<Receiver<Update>>,
     set: views::set::SetState,
     studio: views::studio::StudioState,
@@ -126,34 +125,40 @@ impl State {
         work: impl FnOnce(&Backend) -> anyhow::Result<T> + Send + 'static,
         done: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
     ) {
-        self.inflight += 1;
-        let request: Request = Box::new(|backend| {
-            let result = work(backend).map_err(|error| error.to_string());
-            Box::new(|s: &mut State| {
-                s.inflight -= 1;
-                done(s, result)
-            })
-        });
-        if self
-            .requests
-            .as_ref()
-            .is_none_or(|tx| tx.send(request).is_err())
-        {
-            self.inflight -= 1;
-            self.notice = Some("The API worker stopped.".into());
+        let backend = self.backend.clone().expect("backend opened at startup");
+        let (results, wake) = self.results.clone().expect("request channel set up");
+        match rune::task::spawn("dj-backend", move || {
+            let result = work(&backend).map_err(|error| error.to_string());
+            if results
+                .send(Box::new(move |s: &mut State| {
+                    s.inflight -= 1;
+                    done(s, result);
+                }))
+                .is_ok()
+            {
+                wake();
+            }
+        }) {
+            Ok(()) => self.inflight += 1,
+            Err(error) => self.notice = Some(error.to_string()),
         }
     }
 
     fn reload(&mut self) {
         self.loading = true;
-        self.request(Backend::state, |s, result| {
+        self.reload_id += 1;
+        let reload_id = self.reload_id;
+        self.request(Backend::state, move |s, result| {
+            if s.reload_id != reload_id {
+                return;
+            }
             s.loading = false;
             match result {
                 Ok(data) => s.install(data),
                 Err(error) => s.notice = Some(error),
             }
         });
-        if self.facts.is_empty() {
+        if self.facts.is_empty() && !self.facts_loading {
             self.facts_loading = true;
             self.request(Backend::suggestion_model, |s, result| {
                 s.facts_loading = false;
@@ -180,20 +185,8 @@ impl State {
 fn setup(s: &mut State, wake: Waker) {
     s.player.waker = Some(wake.clone());
     s.covers.setup(wake.clone());
-    let (requests, jobs) = mpsc::channel::<Request>();
     let (results, updates) = mpsc::channel();
-    let backend = s.backend.clone().expect("backend opened at startup");
-    if let Err(error) = rune::task::serve("dj-backend", jobs, move |job| {
-        if results.send(job(&backend)).is_err() {
-            return ControlFlow::Break(());
-        }
-        wake();
-        ControlFlow::Continue(())
-    }) {
-        s.notice = Some(error.to_string());
-        return;
-    }
-    s.requests = Some(requests);
+    s.results = Some((results, wake));
     s.updates = Some(updates);
     s.reload();
     views::set::ensure_loaded(s);

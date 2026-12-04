@@ -293,7 +293,7 @@ fn source(conn: &mut Connection, source: &DownloadSource) -> Result<Vec<(String,
         .unwrap_or_default()
         == 0
     {
-        let reply = super::upstream::refresh(conn, Some(vec![id.clone()]), false)?;
+        let reply = super::upstream::refresh_playlist(conn, id)?;
         if let Some(error) = reply.errors.first() {
             bail!("{}", error.error);
         }

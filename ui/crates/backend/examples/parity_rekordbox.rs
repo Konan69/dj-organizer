@@ -31,17 +31,32 @@ fn verdict(route: &str, ours: &Value, theirs: &Value) -> bool {
 
 fn truncate(value: &Value) -> String {
     let text = value.to_string();
-    if text.len() > 600 { format!("{}…", &text[..600]) } else { text }
+    if text.len() > 600 {
+        format!("{}…", &text[..600])
+    } else {
+        text
+    }
 }
 
 fn text_body(text: &str) -> Vec<String> {
-    text.lines().filter(|l| !l.starts_with("# generated") && !l.starts_with("# against")).map(str::to_owned).collect()
+    text.lines()
+        .filter(|l| !l.starts_with("# generated") && !l.starts_with("# against"))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn main() -> anyhow::Result<()> {
-    let legacy = std::env::args_os().nth(1).context("pass a copy of the legacy database")?;
-    ensure!(std::env::var_os("DJ_DATA_DIR").is_some(), "set DJ_DATA_DIR to the scratch directory");
-    ensure!(std::env::var_os("DJ_RB_MASTER_DB").is_some(), "set DJ_RB_MASTER_DB to a copy of master.db");
+    let legacy = std::env::args_os()
+        .nth(1)
+        .context("pass a copy of the legacy database")?;
+    ensure!(
+        std::env::var_os("DJ_DATA_DIR").is_some(),
+        "set DJ_DATA_DIR to the scratch directory"
+    );
+    ensure!(
+        std::env::var_os("DJ_RB_MASTER_DB").is_some(),
+        "set DJ_RB_MASTER_DB to a copy of master.db"
+    );
     let backend = Backend::open()?;
     backend.import_legacy(Path::new(&legacy))?;
     let mut all = true;
@@ -86,7 +101,11 @@ fn main() -> anyhow::Result<()> {
         );
         let ours_text = text_body(&backend.plan_text(store)?);
         let theirs_text = text_body(&live_text(&format!("/plan/{name}/text"))?);
-        all &= verdict(&format!("GET /plan/{name}/text"), &json!(ours_text), &json!(theirs_text));
+        all &= verdict(
+            &format!("GET /plan/{name}/text"),
+            &json!(ours_text),
+            &json!(theirs_text),
+        );
     }
 
     let changes = backend.changes()?;
@@ -94,14 +113,39 @@ fn main() -> anyhow::Result<()> {
     let ours_changes = serde_json::to_value(&changes)?;
     let shape = |c: &Value| {
         let names = |v: &Value| -> Vec<Value> {
-            let mut list: Vec<Value> = v.as_array().cloned().unwrap_or_default().into_iter()
-                .map(|p| json!([p["name"], p["tracks"], p["baseline"], p["staged"], p["added"].as_array().map(Vec::len), p["removed"].as_array().map(Vec::len)]))
+            let mut list: Vec<Value> = v
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    json!([
+                        p["name"],
+                        p["tracks"],
+                        p["baseline"],
+                        p["staged"],
+                        p["added"].as_array().map(Vec::len),
+                        p["removed"].as_array().map(Vec::len)
+                    ])
+                })
                 .collect();
             list.sort_by_key(Value::to_string);
             list
         };
-        let mut renamed: Vec<Value> = c["playlists"]["renamed"].as_array().cloned().unwrap_or_default().into_iter()
-            .map(|r| json!([r["from"], r["to"], r["tracks"], r["added"].as_array().map_or(0, Vec::len), r["removed"].as_array().map_or(0, Vec::len)]))
+        let mut renamed: Vec<Value> = c["playlists"]["renamed"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                json!([
+                    r["from"],
+                    r["to"],
+                    r["tracks"],
+                    r["added"].as_array().map_or(0, Vec::len),
+                    r["removed"].as_array().map_or(0, Vec::len)
+                ])
+            })
             .collect();
         renamed.sort_by_key(Value::to_string);
         json!({
@@ -112,9 +156,28 @@ fn main() -> anyhow::Result<()> {
             "deletes": c["deletes"].as_array().map(|d| d.iter().map(|x| x["id"].clone()).collect::<Vec<_>>()),
         })
     };
-    all &= verdict("GET /changes playlists+deletes", &shape(&ours_changes), &shape(&theirs));
-    let summary = |s: &Value| json!([s["created"], s["deleted"], s["renamed"], s["modified"], s["tracksAdded"], s["tracksRemoved"], s["pendingDeletes"], s["clean"]]);
-    all &= verdict("GET /changes summary", &summary(&ours_changes["summary"]), &summary(&theirs["summary"]));
+    all &= verdict(
+        "GET /changes playlists+deletes",
+        &shape(&ours_changes),
+        &shape(&theirs),
+    );
+    let summary = |s: &Value| {
+        json!([
+            s["created"],
+            s["deleted"],
+            s["renamed"],
+            s["modified"],
+            s["tracksAdded"],
+            s["tracksRemoved"],
+            s["pendingDeletes"],
+            s["clean"]
+        ])
+    };
+    all &= verdict(
+        "GET /changes summary",
+        &summary(&ours_changes["summary"]),
+        &summary(&theirs["summary"]),
+    );
     let sorted = |mut lines: Vec<String>| {
         lines.sort();
         lines
@@ -138,7 +201,9 @@ fn main() -> anyhow::Result<()> {
             Ok(analysis) => serde_json::to_value(&analysis)?,
             Err(error) => json!({"error": error.to_string()}),
         };
-        let Ok(theirs) = live(&format!("/prep/analysis/{}", track.id)) else { continue };
+        let Ok(theirs) = live(&format!("/prep/analysis/{}", track.id)) else {
+            continue;
+        };
         checked += 1;
         *statuses.entry(ours["status"].to_string()).or_default() += 1;
         let pick = |a: &Value| {
@@ -158,15 +223,30 @@ fn main() -> anyhow::Result<()> {
             matched += 1;
         } else {
             println!("analysis track {} DIFFERS", track.id);
-            for field in ["status", "duration", "beats", "phrases", "cues", "waveform", "bands", "issues"] {
+            for field in [
+                "status", "duration", "beats", "phrases", "cues", "waveform", "bands", "issues",
+            ] {
                 if pick(&ours)[field] != pick(&theirs)[field] {
-                    println!("  {field}: ours {} theirs {}", truncate(&pick(&ours)[field]), truncate(&pick(&theirs)[field]));
+                    println!(
+                        "  {field}: ours {} theirs {}",
+                        truncate(&pick(&ours)[field]),
+                        truncate(&pick(&theirs)[field])
+                    );
                 }
             }
         }
     }
-    println!("GET /prep/analysis/:id: {matched}/{checked} match, statuses {statuses:?}, ours took {ours_time:?} total");
+    println!(
+        "GET /prep/analysis/:id: {matched}/{checked} match, statuses {statuses:?}, ours took {ours_time:?} total"
+    );
     all &= matched == checked;
-    println!("{}", if all { "ALL MATCH" } else { "SOME ROUTES DIFFER" });
+    println!(
+        "{}",
+        if all {
+            "ALL MATCH"
+        } else {
+            "SOME ROUTES DIFFER"
+        }
+    );
     Ok(())
 }

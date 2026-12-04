@@ -3,6 +3,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use dj_core::paths::data_dir;
+use dj_store::Store;
 use reqwest::blocking::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -10,12 +11,12 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 const ORIGIN: &str = "https://music.youtube.com";
 const BROWSE: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
-const SEED: &str = "PL_zot1c9vOooYPkyTw5Kjz3zGkG_wAof9";
 const VERSION: &str = "1.20260928.01.00";
 const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 
@@ -46,7 +47,35 @@ struct WorkerSnapshot {
     pending: Vec<String>,
 }
 
-pub fn status(conn: &Connection) -> Result<YtmStatus> {
+#[derive(Deserialize)]
+struct Settings {
+    ytm_seed_playlist: String,
+}
+
+fn seed(dir: &Path) -> Result<String> {
+    let path = dir.join("settings.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            include_bytes!("../settings.json").to_vec()
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let settings: Settings =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    Ok(settings.ytm_seed_playlist)
+}
+
+pub fn status(store: &Mutex<Store>, dir: &Path) -> Result<YtmStatus> {
+    let (owner, reason) = match seed(dir).and_then(|id| Browse::new()?.first_playlist(&id)) {
+        Ok(value) => (
+            author(playlist_header(&value)).map(|(owner, _)| owner.to_owned()),
+            None,
+        ),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let store = store.lock().unwrap();
+    let conn = &store.conn;
     let (discovered, linked, fetched) = conn.query_row(
         "SELECT COUNT(*),COUNT(local_playlist_id),COUNT(CASE WHEN fetched_at>0 THEN 1 END) FROM ytm_playlists",
         [],
@@ -59,13 +88,6 @@ pub fn status(conn: &Connection) -> Result<YtmStatus> {
             |r| r.get(0),
         )
         .optional()?;
-    let (owner, reason) = match Browse::new().and_then(|mut browse| browse.first_playlist(SEED)) {
-        Ok(value) => (
-            author(playlist_header(&value)).map(|(owner, _)| owner.to_owned()),
-            None,
-        ),
-        Err(error) => (None, Some(error.to_string())),
-    };
     Ok(YtmStatus {
         reachable: reason.is_none(),
         reason,
@@ -77,16 +99,17 @@ pub fn status(conn: &Connection) -> Result<YtmStatus> {
     })
 }
 
-pub fn pull(conn: &mut Connection) -> Result<PullReport> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT y.ytm_id FROM ytm_playlists y JOIN playlists p ON p.id=y.local_playlist_id
-         WHERE p.name NOT IN ({}) ORDER BY y.ytm_id",
-        super::staging::SYNC_EXCLUSIONS
-    ))?;
-    let ids: Vec<String> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
+pub fn pull(store: &Mutex<Store>) -> Result<PullReport> {
+    let ids: Vec<String> = {
+        let store = store.lock().unwrap();
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT y.ytm_id FROM ytm_playlists y JOIN playlists p ON p.id=y.local_playlist_id
+             WHERE p.name NOT IN ({}) ORDER BY y.ytm_id",
+            super::staging::SYNC_EXCLUSIONS
+        ))?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
 
     let result = worker_snapshot(&ids);
     let (mut playlists, failed, pending, worker_error) = match result {
@@ -129,7 +152,7 @@ pub fn pull(conn: &mut Connection) -> Result<PullReport> {
         }
     }
 
-    let refresh = ingest(conn, playlists, errors)?;
+    let refresh = ingest(&mut store.lock().unwrap().conn, playlists, errors)?;
     Ok(PullReport {
         refresh,
         pending,
@@ -138,7 +161,7 @@ pub fn pull(conn: &mut Connection) -> Result<PullReport> {
 }
 
 pub fn refresh(
-    conn: &mut Connection,
+    store: &Mutex<Store>,
     ids: Option<Vec<String>>,
     include_unlinked: bool,
 ) -> Result<RefreshReport> {
@@ -150,7 +173,8 @@ pub fn refresh(
                 .collect()
         }
         None => {
-            let mut stmt = conn.prepare(if include_unlinked {
+            let store = store.lock().unwrap();
+            let mut stmt = store.conn.prepare(if include_unlinked {
                 "SELECT ytm_id FROM ytm_playlists"
             } else {
                 "SELECT ytm_id FROM ytm_playlists WHERE local_playlist_id IS NOT NULL"
@@ -159,6 +183,16 @@ pub fn refresh(
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
     };
+    let (playlists, errors) = fetch_refresh(ids)?;
+    ingest(&mut store.lock().unwrap().conn, playlists, errors)
+}
+
+pub(crate) fn refresh_playlist(conn: &mut Connection, id: &str) -> Result<RefreshReport> {
+    let (playlists, errors) = fetch_refresh(vec![id.to_owned()])?;
+    ingest(conn, playlists, errors)
+}
+
+fn fetch_refresh(ids: Vec<String>) -> Result<(Vec<Snapshot>, Vec<PlaylistError>)> {
     let mut playlists = Vec::new();
     let mut errors = Vec::new();
     if !ids.is_empty() {
@@ -173,7 +207,7 @@ pub fn refresh(
             }
         }
     }
-    ingest(conn, playlists, errors)
+    Ok((playlists, errors))
 }
 
 fn ingest(
@@ -278,9 +312,10 @@ fn worker_snapshot(ids: &[String]) -> Result<WorkerSnapshot> {
         .map_err(|_| anyhow!("invalid dj-sync snapshot"))
 }
 
-pub fn discover(conn: &mut Connection) -> Result<DiscoveryReport> {
+pub fn discover(store: &Mutex<Store>, dir: &Path) -> Result<DiscoveryReport> {
+    let id = seed(dir)?;
     let mut browse = Browse::new()?;
-    let seed = browse.first_playlist(SEED)?;
+    let seed = browse.first_playlist(&id)?;
     let (owner, channel) = author(playlist_header(&seed)).context("no channel on seed playlist")?;
     let page = browse.request(json!({ "browseId": channel }))?;
     let name = text(&page["header"]["musicVisualHeaderRenderer"]["title"]);
@@ -317,7 +352,7 @@ pub fn discover(conn: &mut Connection) -> Result<DiscoveryReport> {
             sources = items.iter().filter_map(source).collect();
         }
     }
-    link_discovered(conn, sources, owner, channel)
+    link_discovered(&mut store.lock().unwrap().conn, sources, owner, channel)
 }
 
 fn source(item: &Value) -> Option<(String, String)> {

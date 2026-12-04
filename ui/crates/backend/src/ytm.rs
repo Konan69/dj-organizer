@@ -5,7 +5,7 @@ use dj_ytm::{download, playlists, staging, upstream};
 
 impl Backend {
     pub fn ytm_status(&self) -> Result<YtmStatus> {
-        upstream::status(&self.store.lock().unwrap().conn)
+        upstream::status(&self.store, &self.data_dir)
     }
 
     pub fn ytm_diff(&self) -> Result<Vec<YtmDiff>> {
@@ -21,7 +21,7 @@ impl Backend {
     }
 
     pub fn discover(&self) -> Result<DiscoveryReport> {
-        upstream::discover(&mut self.store.lock().unwrap().conn)
+        upstream::discover(&self.store, &self.data_dir)
     }
 
     pub fn ytm_refresh(
@@ -29,11 +29,11 @@ impl Backend {
         ids: Option<Vec<String>>,
         include_unlinked: bool,
     ) -> Result<RefreshReport> {
-        upstream::refresh(&mut self.store.lock().unwrap().conn, ids, include_unlinked)
+        upstream::refresh(&self.store, ids, include_unlinked)
     }
 
     pub fn pull(&self) -> Result<PullReport> {
-        upstream::pull(&mut self.store.lock().unwrap().conn)
+        upstream::pull(&self.store)
     }
 
     pub fn ytm_link(&self, local_id: i64, upstream_id: &str) -> Result<()> {
