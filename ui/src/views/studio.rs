@@ -131,7 +131,10 @@ fn complete_load(s: &mut State) {
     s.studio.reset_notes();
 }
 
-fn rebuild(s: &mut State) {
+pub(crate) fn rebuild(s: &mut State) {
+    if s.studio.loading {
+        return;
+    }
     let Some(draft) = &s.studio.draft else { return };
     let timeline = model::build(s, draft, &s.studio.analyses);
     let d = &mut s.studio;

@@ -1,13 +1,68 @@
-use crate::Backend;
-use anyhow::Result;
-use dj_core::model::PlaylistId;
-use dj_prep::Registry;
+mod exports;
+mod sets;
+mod suggestions;
+mod transition;
 
-pub use dj_prep::{
-    Band, Draft, Eq, Fx, Gap, GapKind, Mode, NativeScope, OpenedSet, Point, PointKind,
-    PrepPlaylist, Preset, Priority, Rehearsal, SetSummary, SuggestionModel, SuggestionRequest,
-    TrackFacts, Transition, anchors,
+use crate::model::{PlaylistId, TrackId};
+use crate::{Backend, store::Store};
+use anyhow::{Result, anyhow};
+use std::collections::HashSet;
+
+pub use sets::{Draft, OpenedSet, Registry, SetSummary};
+pub use suggestions::{
+    Gap, GapKind, NativeScope, Priority, SuggestionModel, SuggestionRequest, TrackFacts,
 };
+pub use transition::{
+    Band, Eq, Fx, Mode, Point, PointKind, Preset, Rehearsal, Transition, anchors,
+};
+
+pub struct PrepPlaylist {
+    pub id: PlaylistId,
+    pub name: String,
+    pub track_ids: Vec<TrackId>,
+    pub unavailable: Vec<TrackId>,
+}
+
+impl Backend {
+    pub fn prep_playlist(&self, playlist_id: PlaylistId) -> Result<PrepPlaylist> {
+        let store = self.store.lock().unwrap();
+        let playlist = store
+            .playlists()?
+            .into_iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .ok_or_else(|| anyhow!("Playlist not found"))?;
+        let pending = pending_deletes(&store)?;
+        let mut track_ids = Vec::new();
+        let mut unavailable = Vec::new();
+        for id in playlist.track_ids {
+            if store
+                .track(id)?
+                .is_some_and(|track| !track.missing && !pending.contains(&id))
+            {
+                track_ids.push(id);
+            } else {
+                unavailable.push(id);
+            }
+        }
+        Ok(PrepPlaylist {
+            id: playlist.id,
+            name: playlist.name,
+            track_ids,
+            unavailable,
+        })
+    }
+}
+
+fn pending_deletes(store: &Store) -> Result<HashSet<TrackId>> {
+    let mut query = store.conn.prepare("SELECT track_id FROM pending_deletes")?;
+    Ok(query
+        .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+fn filename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
 
 impl Backend {
     pub fn draft(&self, set_id: Option<&str>) -> Result<Draft> {
@@ -48,12 +103,8 @@ impl Backend {
         Registry::load(&store)?.delete(&store, id)
     }
 
-    pub fn prep_playlist(&self, id: PlaylistId) -> Result<PrepPlaylist> {
-        dj_prep::playlist(&self.store.lock().unwrap(), id)
-    }
-
     pub fn suggestion_model(&self) -> Result<SuggestionModel> {
-        let catalog = SuggestionModel::catalog();
+        let catalog = self.prep_catalog();
         SuggestionModel::load(&self.store.lock().unwrap(), catalog)
     }
 
@@ -62,28 +113,16 @@ impl Backend {
         set_id: Option<&str>,
         request: SuggestionRequest<'_>,
     ) -> Result<Vec<TrackFacts>> {
-        let catalog = SuggestionModel::catalog();
+        let catalog = self.prep_catalog();
         let store = self.store.lock().unwrap();
         let draft = Registry::load(&store)?.draft(set_id)?;
         SuggestionModel::load(&store, catalog)?.suggest(&store, &draft, request)
     }
 
     pub fn gaps(&self, set_id: Option<&str>) -> Result<Vec<Gap>> {
-        let catalog = SuggestionModel::catalog();
+        let catalog = self.prep_catalog();
         let store = self.store.lock().unwrap();
         let draft = Registry::load(&store)?.draft(set_id)?;
         Ok(SuggestionModel::load(&store, catalog)?.gaps(&draft))
-    }
-
-    pub fn run_sheet(&self, set_id: Option<&str>) -> Result<String> {
-        let store = self.store.lock().unwrap();
-        let draft = Registry::load(&store)?.draft(set_id)?;
-        dj_prep::run_sheet(&store, &draft)
-    }
-
-    pub fn export_m3u8(&self, set_id: Option<&str>) -> Result<String> {
-        let store = self.store.lock().unwrap();
-        let draft = Registry::load(&store)?.draft(set_id)?;
-        dj_prep::m3u8(&store, &draft)
     }
 }

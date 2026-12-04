@@ -5,12 +5,21 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-dj-core.workspace = true
-dj-store.workspace = true
-dj-ytm.workspace = true
-dj-prep.workspace = true
-dj-rekordbox.workspace = true
 anyhow.workspace = true
-
-[dev-dependencies]
+serde.workspace = true
 serde_json.workspace = true
+rusqlite = { workspace = true, features = ["fallible_uint"] }
+chrono = "0.4"
+diesel = { version = "2.3", features = ["sqlite"] }
+html-escape = "0.2.13"
+icu_collator = "2.4"
+indexmap = "2"
+lofty = "0.24"
+rbox = "0.3.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+uuid = { version = "1", features = ["v4"] }
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+[target.'cfg(windows)'.dependencies]
+trash = "5"

@@ -1,51 +1,83 @@
-use anyhow::{Context, Result};
-use dj_core::model::TrackId;
+mod analysis;
+mod apply;
+mod changes;
+mod dump;
+mod model;
+mod stores;
 
 use crate::Backend;
+use rbox::MasterDb;
+use rbox::db::{ConnectionOptions, OpenMode};
+use std::path::{Path, PathBuf};
 
-pub use dj_rekordbox::relative as library_relative;
+pub use model::*;
 
-pub use dj_rekordbox::{
-    Analysis, AnalysisBands, AnalysisBeat, AnalysisCue, AnalysisPhrase, AnalysisStatus, Applied,
-    ApplyReport, ChangeList, ChangeSummary, ChangedTrack, Comparison, CueKind, DeletedFile, Dump,
-    Missing, Modified, NativeCue, NativeMember, NativePlaylist, NativeTrack, PerStore, Plan,
-    PlanAction, PlanStep, PlaylistChanges, PlaylistCount, Renamed, StoreGroup, StoreName,
-    Waveform,
-};
+pub(crate) fn master_db() -> anyhow::Result<PathBuf> {
+    match std::env::var_os("DJ_RB_MASTER_DB") {
+        Some(path) => Ok(path.into()),
+        None => Ok(rbox::core::locate::master_db_path()?),
+    }
+}
+
+fn open_read_only(path: &Path) -> anyhow::Result<MasterDb> {
+    let options = ConnectionOptions {
+        open_mode: OpenMode::ReadOnly,
+        ..Default::default()
+    };
+    Ok(MasterDb::new_with_open_options(path, &options)?)
+}
 
 impl Backend {
-    pub fn analysis(&self, track: TrackId) -> Result<Analysis> {
-        let stored = self
-            .store
-            .lock()
-            .unwrap()
-            .track(track)?
-            .filter(|t| !t.missing)
-            .context("track not found")?;
-        dj_rekordbox::analysis(&stored.path, stored.duration)
+    fn rekordbox_master(&self) -> anyhow::Result<MasterDb> {
+        let mut stored = self.rekordbox.lock().unwrap();
+        if let Some(db) = stored.as_ref() {
+            return Ok(db.clone());
+        }
+        let db = open_read_only(&master_db()?)?;
+        *stored = Some(db.clone());
+        Ok(db)
     }
+}
 
-    pub fn stores(&self) -> Result<Comparison> {
-        dj_rekordbox::comparison(&self.store.lock().unwrap())
-    }
+fn path_key(path: &str) -> String {
+    crate::paths::wsl_to_windows(path)
+        .replace('\\', "/")
+        .to_lowercase()
+}
 
-    pub fn plan(&self, store: StoreName) -> Result<Plan> {
-        dj_rekordbox::plan(&self.store.lock().unwrap(), store)
-    }
+fn rb_path(path: &str) -> String {
+    crate::paths::wsl_to_windows(path).replace('\\', "/")
+}
 
-    pub fn plan_text(&self, store: StoreName) -> Result<String> {
-        dj_rekordbox::plan_text(&self.store.lock().unwrap(), store)
-    }
+fn audio_path(path: &str) -> PathBuf {
+    crate::paths::local_path(path).into()
+}
 
-    pub fn changes(&self) -> Result<ChangeList> {
-        dj_rekordbox::changes(&self.store.lock().unwrap())
-    }
+fn library_prefix() -> String {
+    crate::paths::library_dir()
+        .map(|dir| {
+            let key = path_key(&dir.to_string_lossy());
+            if key.ends_with('/') {
+                key
+            } else {
+                format!("{key}/")
+            }
+        })
+        .unwrap_or_default()
+}
 
-    pub fn changes_text(&self) -> Result<String> {
-        dj_rekordbox::changes_text(&self.store.lock().unwrap())
+pub fn library_relative(path: &str) -> String {
+    let prefix = library_prefix();
+    let normalized = rb_path(path);
+    if !prefix.is_empty() && normalized.to_lowercase().starts_with(&prefix) {
+        normalized[prefix.len()..].to_owned()
+    } else {
+        path.to_owned()
     }
+}
 
-    pub fn apply(&self) -> Result<Applied> {
-        dj_rekordbox::apply(&self.store.lock().unwrap())
-    }
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }

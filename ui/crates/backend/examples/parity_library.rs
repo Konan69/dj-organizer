@@ -1,14 +1,14 @@
 use anyhow::{Context, ensure};
 use dj_backend::{Backend, LearnKind, LearnPatch, LearnStatus, OpTarget};
-use std::path::Path;
+use rusqlite::{Connection, OpenFlags};
+use std::path::{Path, PathBuf};
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let legacy = args.next().context("pass a copy of the legacy database")?;
     let mutate = args.next().is_some_and(|arg| arg == "--mutate");
-    ensure!(
-        std::env::var_os("DJ_DATA_DIR").is_some(),
-        "set DJ_DATA_DIR to the scratch directory"
+    let data_dir = PathBuf::from(
+        std::env::var_os("DJ_DATA_DIR").context("set DJ_DATA_DIR to the scratch directory")?,
     );
     let backend = Backend::open()?;
     backend.import_legacy(Path::new(&legacy))?;
@@ -65,20 +65,25 @@ fn main() -> anyhow::Result<()> {
         track.id,
         path.metadata()?.len()
     );
-    let cache = backend.data_dir.join("art");
-    let art_id = backend
-        .store
-        .lock()
-        .unwrap()
-        .tracks()?
-        .into_iter()
-        .find(|t| {
-            t.video_id
-                .as_ref()
-                .is_some_and(|id| cache.join(format!("{id}.jpg")).is_file())
-        })
-        .context("copy legacy artwork cache into the scratch directory")?
-        .id;
+    let cache = data_dir.join("art");
+    let art_id = {
+        let conn = Connection::open_with_flags(
+            data_dir.join("library.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut query = conn
+            .prepare("SELECT id, video_id FROM tracks WHERE missing=0 AND video_id IS NOT NULL")?;
+        let mut rows = query.query([])?;
+        loop {
+            let row = rows
+                .next()?
+                .context("copy legacy artwork cache into the scratch directory")?;
+            let video_id: String = row.get(1)?;
+            if cache.join(format!("{video_id}.jpg")).is_file() {
+                break row.get(0)?;
+            }
+        }
+    };
     let learn_id = queue
         .videos
         .iter()

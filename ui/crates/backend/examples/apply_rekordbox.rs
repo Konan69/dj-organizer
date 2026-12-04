@@ -100,7 +100,7 @@ fn main() -> anyhow::Result<()> {
     for failure in &report.failed {
         println!("  failed: {failure}");
     }
-    let dump = dj_rekordbox::dump(None)?;
+    let dump = backend.rekordbox_dump()?;
     let edited: Vec<_> = dump
         .tracks
         .iter()

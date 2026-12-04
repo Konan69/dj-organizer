@@ -178,6 +178,9 @@ impl State {
     fn refresh_rows(&mut self) {
         if let Some(data) = &self.data {
             self.library.refresh(data, &self.facts);
+            if self.tab == Tab::Studio {
+                views::studio::rebuild(self);
+            }
         }
     }
 }
@@ -706,7 +709,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             text(if s.loading {
                 "Opening your library…"
             } else {
-                "Couldn't reach the library"
+                "Couldn't load your library"
             })
             .font(rune::TextStyle::new(24.0, 650.0))
             .color(INK),
@@ -714,12 +717,10 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         if s.loading {
             center
         } else {
-            center
-                .child(text("Check that the server is running, then try again.").color(MUTED))
-                .child(button("Try again", "retry-library", &k, |s| {
-                    s.notice = None;
-                    s.reload();
-                }))
+            center.child(button("Try again", "retry-library", &k, |s| {
+                s.notice = None;
+                s.reload();
+            }))
         }
     } else {
         match s.tab {
