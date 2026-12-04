@@ -46,3 +46,4 @@
 | `ui/crates/backend/src/rekordbox/analysis.rs` | Each backend opens one read-only rbox pool on demand. Analysis still reads ANLZ files on each call. Restart the app after replacing `master.db` or changing its location. | Reopen the pool on database replacement and cache analysis by ANLZ file size and modification time. |
 | `ui/crates/backend/src/rekordbox` | The rekordbox XML export and `export/rekordbox/info` are not ported. No Rune view calls them. | Port `api/src/rbxml.ts` if XML export comes back. |
 | Windows release build | rbox builds SQLCipher with vendored OpenSSL. Install Strawberry Perl and add `C:\Strawberry\perl\bin` to PATH. | Use prebuilt SQLCipher or system OpenSSL. |
+| `ui/src/main.rs` `--import-legacy` | The release exe uses the Windows GUI subsystem, so PowerShell returns before the import finishes and prints nothing. | Fast POC; run it with `Start-Process -Wait`. | A console helper binary or `AttachConsole` for CLI flags. |

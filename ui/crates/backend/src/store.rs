@@ -52,8 +52,13 @@ impl Store {
             let column_count = read.column_count();
             let columns = read.column_names().join(",");
             let placeholders = vec!["?"; column_count].join(",");
+            let conflict = if table == "meta" {
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            } else {
+                "ON CONFLICT DO NOTHING"
+            };
             let mut write = dest.prepare(&format!(
-                "INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT DO NOTHING"
+                "INSERT INTO {table} ({columns}) VALUES ({placeholders}) {conflict}"
             ))?;
             let path_col = (table == "tracks")
                 .then(|| read.column_index("path"))
