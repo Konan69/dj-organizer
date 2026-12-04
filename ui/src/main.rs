@@ -2,6 +2,7 @@
 
 mod api;
 mod keys;
+mod kit;
 mod player;
 mod views;
 

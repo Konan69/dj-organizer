@@ -3,6 +3,10 @@ name = "dj-organizer"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Headless agent tooling (--snap/--tree/--script) in release builds, for Windows verification only.
+tooling = ["rune/tooling"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
