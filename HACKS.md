@@ -2,7 +2,7 @@
 
 | Where | Prototype choice | Production follow-up |
 | --- | --- | --- |
-| `ui/src/api.rs` | The client targets `http://localhost:8765/api`. It uses an eight-second request deadline and a 64 MiB JSON limit. | Read the server address from app settings and paginate large responses. |
+| `ui/src/api.rs` | The client targets `http://localhost:8765/api`. It has a 3-second connect timeout, no overall request deadline (like the browser fetch it replaces), and a 64 MiB JSON limit. | Read the server address from app settings and paginate large responses. |
 | `ui/src/views/library.rs` | The Library Undo button reverses the last membership edit through `/api/membership`. Both edits appear in the server log. The undo record lasts for the session. | Add a backend operation that atomically reverses membership changes if durable, grouped undo is needed. |
 | `ui/src/views/library.rs` | The track table is the only layout. Playlist edits use a picker inside the Library. Buttons stand in for drag-and-drop and row menus. The quality button cycles through the three existing choices. | Port the React grid, compact layout, menus, and drag interaction. |
 | `ui/src/views/library.rs`, `ui/src/player.rs` | Track and preview tiles use native play controls with a solid fill. Rune's native image cache takes bytes for HTTP images. | Fetch `/api/art/:id` for visible rows on a separate worker and pass the bytes to Rune's image cache. |
@@ -19,4 +19,3 @@
 | `ui/src/views/modals.rs` | Tool dialogs occupy the shell's content area. The top bar stays visible and each view keeps its expansion and filter state across opens. | Mount a window-wide Rune modal with focus return and fresh dialog state on open. |
 | `ui/src/views/modals/changes.rs` | Playlist change rows render title and artist without cover thumbnails. | Load visible covers from `/api/art/:id` through the native image cache. |
 | `ui/src/views/modals/staging.rs`, `ui/src/views/modals/upstream.rs` | Downloads check job status every 1.5 seconds, as in React. The API only exposes status through GET. The prototype waits on the shared request worker between checks. | Schedule the next check outside the shared worker, or consume a job status stream when the backend offers one. |
-| `ui/src/views/modals/changes.rs` | Apply shares the shell's eight-second HTTP deadline. The server can wait up to 30 seconds for rekordbox to close before importing, so a timeout can leave the result unknown. | Give Apply its own request deadline or return a job ID and report the outcome through job status. |

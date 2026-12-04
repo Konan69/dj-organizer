@@ -94,7 +94,7 @@ impl Api {
     pub fn new() -> Self {
         Self(
             ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(8)))
+                .timeout_connect(Some(Duration::from_secs(3)))
                 .proxy(None)
                 .http_status_as_error(false)
                 .build()
