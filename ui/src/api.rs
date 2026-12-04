@@ -110,6 +110,45 @@ impl Api {
         read(self.0.post(&format!("{ROOT}{path}")).send_json(body))
     }
 
+    pub fn put<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        read(self.0.put(&format!("{ROOT}{path}")).send_json(body))
+    }
+
+    pub fn patch<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
+        read(self.0.patch(&format!("{ROOT}{path}")).send_json(body))
+    }
+
+    pub fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        read(self.0.delete(&format!("{ROOT}{path}")).call())
+    }
+
+    /// A non-JSON GET (run sheet, M3U8, plan text).
+    pub fn get_text(&self, path: &str) -> Result<String> {
+        let mut response = self.0.get(&format!("{ROOT}{path}")).call().map_err(|err| err.to_string())?;
+        let status = response.status();
+        let text = response.body_mut().read_to_string().map_err(|err| err.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Server returned HTTP {status}"));
+        }
+        Ok(text)
+    }
+
+    /// A binary GET (thumbnails, cover art).
+    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let mut response = self.0.get(&format!("{ROOT}{path}")).call().map_err(|err| err.to_string())?;
+        let status = response.status();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(32 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|err| err.to_string())?;
+        if !status.is_success() {
+            return Err(format!("Server returned HTTP {status}"));
+        }
+        Ok(bytes)
+    }
+
     pub fn membership(&self, playlist: Id, ids: &[Id], add: bool) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);

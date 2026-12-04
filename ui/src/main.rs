@@ -89,6 +89,8 @@ struct State {
     studio: views::studio::StudioState,
     learn: views::learn::LearnState,
     tools: views::modals::ToolsState,
+    /// Requests sent to the API worker and not yet completed; `--settle` waits for zero.
+    inflight: u32,
 }
 
 impl State {
@@ -97,15 +99,20 @@ impl State {
         work: impl FnOnce(&Api) -> api::Result<T> + Send + 'static,
         done: impl FnOnce(&mut State, api::Result<T>) + Send + 'static,
     ) {
+        self.inflight += 1;
         let request: Request = Box::new(|api| {
             let result = work(api);
-            Box::new(|s| done(s, result))
+            Box::new(|s: &mut State| {
+                s.inflight -= 1;
+                done(s, result)
+            })
         });
         if self
             .requests
             .as_ref()
             .is_none_or(|tx| tx.send(request).is_err())
         {
+            self.inflight -= 1;
             self.notice = Some("The API worker stopped.".into());
         }
     }
@@ -306,7 +313,7 @@ fn top(s: &State, k: &Kit) -> El {
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let k = kit();
     let body = if let Some(tool) = s.modal {
-        views::modals::view(tool, &k)
+        views::modals::view(s, tool, &k)
     } else if s.data.is_none() {
         let center = col().gap(12.0).center().child(
             text(if s.loading {
@@ -370,7 +377,7 @@ fn main() {
     App::new(spec)
         .on_key_capture(views::library::on_escape)
         .settle_ready(Duration::from_secs(10), |s| {
-            !s.loading && !s.facts_loading && !s.library.busy
+            !s.loading && !s.facts_loading && !s.library.busy && s.inflight == 0
         })
         .run();
 }

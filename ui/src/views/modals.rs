@@ -50,7 +50,7 @@ pub(crate) fn menu(s: &State, k: &Kit) -> El {
     menu
 }
 
-pub(crate) fn view(tool: Tool, k: &Kit) -> El {
+pub(crate) fn view(_s: &State, tool: Tool, k: &Kit) -> El {
     col()
         .center()
         .gap(12.0)
