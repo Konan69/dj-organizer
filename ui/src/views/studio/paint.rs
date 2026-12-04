@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{Color, El, LineCap, Shape, canvas_with, el, oklch, text};
+use rune::{Color, El, LineCap, Shape, TextStyle, canvas_with, el, memo, oklch, row, text};
 use rune_kit::Kit;
 
-use crate::{ACCENT, CONTROL, INK, MUTED, SURFACE, api::Id};
+use crate::{ACCENT, CONTROL, INK, MUTED, SURFACE, State, kit};
 
 use super::model::{Analysis, Clip, Timeline, Transition, clock};
 
@@ -130,18 +129,26 @@ pub(super) fn ruler(
 }
 
 pub(super) fn lane(
-    timeline: Arc<Timeline>,
-    analyses: Arc<HashMap<Id, Arc<Analysis>>>,
+    s: &State,
     viewport: Viewport,
     lane: usize,
     selected: Option<usize>,
     kit: &Kit,
 ) -> El {
+    let timeline = &s.studio.timeline;
+    let analyses = &s.studio.analyses;
     let tr = selected.and_then(|i| timeline.transitions.get(i));
     let mut lane_el = el().grow(1.0).min_h(0.0).clip_soft(0.0);
-    let draw_timeline = timeline.clone();
-    let draw_analyses = analyses.clone();
-    lane_el = lane_el.child(
+    let marks = (
+        s.studio.drawing,
+        viewport.from.to_bits(),
+        viewport.span.to_bits(),
+        viewport.width.to_bits(),
+        selected,
+    );
+    lane_el = lane_el.child(memo(format!("studio-lane-paint-{lane}"), marks, || {
+        let draw_timeline = timeline.clone();
+        let draw_analyses = analyses.clone();
         canvas_with(move |[w, h], _| {
             let mut shape = Shape::new().view_box(w, h);
             for clip in draw_timeline.clips.iter().filter(|c| c.lane == lane) {
@@ -204,20 +211,42 @@ pub(super) fn lane(
             shape.rect([0.0, h - 1.0, w, 1.0], CONTROL)
         })
         .w_full()
-        .h_full(),
-    );
+        .h_full()
+    }));
 
     for clip in timeline.clips.iter().filter(|c| c.lane == lane) {
         let (x0, x1) = viewport.range(clip.start, clip.end);
-        if x1 - x0 >= 28.0 {
-            lane_el = lane_el.child(
+        let width = x1 - x0;
+        if width > 0.0 {
+            let key = clip.key.map(|key| key.label());
+            let mut head = row()
+                .w(width)
+                .h(24.0)
+                .px(2.0)
+                .gap(4.0)
+                .center_y()
+                .fill(CONTROL)
+                .clip_rounded(3.0)
+                .pin(Some(x0), Some(6.0), None, None);
+            if width >= 92.0 {
+                head = head.child(kit::cover(s, clip.id, 20.0));
+            }
+            head = head.child(kit::key_badge(key.as_deref(), true)).child(
                 text(&clip.name)
-                    .font(kit.ty.ui_medium)
+                    .font(TextStyle::new(13.0, 550.0))
                     .color(INK)
                     .truncate()
-                    .w((x1 - x0 - 12.0).max(0.0))
-                    .pin(Some(x0 + 6.0), Some(10.0), None, None),
+                    .shrink(),
             );
+            if let Some(bpm) = clip.bpm {
+                let bpm = if (bpm - bpm.round()).abs() < 0.05 {
+                    format!("{bpm:.0}")
+                } else {
+                    format!("{bpm:.1}")
+                };
+                head = head.child(text(bpm).font(kit.ty.text_small).color(MUTED));
+            }
+            lane_el = lane_el.child(head);
         }
         if let Some(a) = analyses.get(&clip.id) {
             for phrase in &a.phrases {

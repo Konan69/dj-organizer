@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use rune::Align;
 
 #[derive(Default)]
 pub(super) struct Stores {
@@ -28,7 +29,7 @@ impl Store {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Rekordbox => "rekordbox",
+            Self::Rekordbox => "Rekordbox",
             Self::Disk => "Disk",
         }
     }
@@ -152,26 +153,27 @@ fn stat(store: Store, available: bool, total: usize, missing: usize) -> El {
         .gap(4.0)
         .grow(1.0)
         .padding(12.0)
-        .radius(6.0)
+        .radius(12.0)
         .fill(RAISED)
         .child(bar().child(label(store.label())).child(badge(
             if available {
-                "Connected"
+                "• Connected"
             } else {
-                "Unavailable"
+                "• Unavailable"
             },
             if available { Tone::Ok } else { Tone::Danger },
         )))
         .child(
             text(total.to_string())
                 .font(rune::TextStyle::new(24.0, 650.0))
-                .color(INK),
+                .color(INK)
+                .pt(6.0),
         )
         .child(muted(subtitle))
 }
 
 fn comparison(data: &Comparison) -> El {
-    let mut body = lines()
+    let body = lines()
         .child(
             bar()
                 .child(stat(
@@ -183,31 +185,40 @@ fn comparison(data: &Comparison) -> El {
                 .child(stat(Store::Disk, data.available.fs, data.totals.fs, 0)),
         )
         .child(
-            line()
-                .child(label("On disk, not in rekordbox"))
-                .child(muted(data.missing.not_in_rekordbox.to_string())),
+            card()
+                .child(
+                    line()
+                        .child(label("On disk, not in rekordbox"))
+                        .child(muted(data.missing.not_in_rekordbox.to_string())),
+                )
+                .child(
+                    line()
+                        .child(label("In rekordbox, not on disk"))
+                        .child(muted(data.missing.rekordbox_not_on_disk.to_string())),
+                ),
         )
         .child(
-            line()
-                .child(label("In rekordbox, not on disk"))
-                .child(muted(data.missing.rekordbox_not_on_disk.to_string())),
-        )
-        .child(text("Playlists / folders").color(INK).py(10.0))
-        .child(
-            line()
-                .child(label("Name"))
-                .child(muted("Playlist").w(82.0))
-                .child(muted("Folder").w(70.0)),
+            text("Playlists / folders")
+                .font(TextStyle::new(14.0, 600.0))
+                .color(INK)
+                .pt(16.0),
         );
+    let mut groups = card().child(
+        line()
+            .min_h(38.0)
+            .child(label("Name"))
+            .child(muted("Playlist").w(88.0).align(Align::End))
+            .child(muted("Folder").w(88.0).align(Align::End)),
+    );
     for group in &data.groups {
-        body = body.child(
+        groups = groups.child(
             line()
                 .child(label(group.name.as_str()))
-                .child(muted(group.rekordbox.to_string()).w(82.0))
-                .child(muted(group.fs.to_string()).w(70.0)),
+                .child(muted(group.rekordbox.to_string()).w(88.0).align(Align::End))
+                .child(muted(group.fs.to_string()).w(88.0).align(Align::End)),
         );
     }
-    body
+    body.child(groups).key("stores-comparison")
 }
 
 fn action_mark(kind: &str) -> (&str, Tone) {
@@ -256,18 +267,14 @@ fn plan(data: &Plan) -> El {
             (Some(title), Some(playlist)) => format!("{title} · {playlist}"),
             _ => title.into(),
         };
-        body = body.child(
-            line()
-                .child(badge(mark, tone).w(82.0))
-                .child(label(display)),
-        );
+        body = body.child(line().child(super::mark(mark, tone)).child(label(display)));
     }
     body
 }
 
 pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
     let state = &s.tools.stores;
-    let mut tabs = bar()
+    let tabs = segments()
         .child(segment(
             "Files & folders",
             "stores-files",
@@ -281,12 +288,13 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             k,
             state.show_plan,
             |s| s.tools.stores.show_plan = true,
-        ))
-        .child(el().grow(1.0));
+        ));
+    let mut tabs = bar().child(tabs).child(el().grow(1.0));
     let mut footer = bar().justify_end();
     let content = if state.show_plan {
+        let mut stores = segments();
         for store in [Store::Rekordbox, Store::Disk] {
-            tabs = tabs.child(segment(
+            stores = stores.child(segment(
                 store.label(),
                 format!("plan-{}", store.path()),
                 k,
@@ -294,6 +302,7 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
                 move |s| choose_store(s, store),
             ));
         }
+        tabs = tabs.child(stores);
         let store = state.store.path();
         footer = footer.child(export(
             "Download plan",
@@ -374,7 +383,7 @@ pub(super) fn ops(s: &State, k: &Kit) -> El {
     if items.is_empty() {
         return empty("No changes yet");
     }
-    let mut body = lines();
+    let mut body = card();
     for item in items {
         let (mark, tone) = action_mark(&item.kind);
         let mut title = match (&item.track_label, &item.playlist) {
@@ -388,7 +397,7 @@ pub(super) fn ops(s: &State, k: &Kit) -> El {
         let id = item.id;
         body = body.child(
             line()
-                .child(badge(mark, tone).w(82.0))
+                .child(super::mark(mark, tone))
                 .child(label(title))
                 .child(muted(ago(Some(item.at))))
                 .child(action(

@@ -6,10 +6,10 @@ mod playback;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, memo, row, text};
+use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, api::Id, button};
+use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, api::Id, button, kit};
 
 use model::{Analysis, Draft, Prep, Timeline, clock};
 use paint::Viewport;
@@ -381,7 +381,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .key("studio")
         .min_h(0.0)
         .on_mount(|_: &mut State, tx| tx.focus("studio-stage", false))
-        .child(stage(d, k))
+        .child(stage(s, k))
         .child(transport(d, selected, k))
         .child(
             col()
@@ -393,7 +393,8 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
     rune_kit::root(body, layer)
 }
 
-fn stage(d: &StudioState, k: &Kit) -> El {
+fn stage(s: &State, k: &Kit) -> El {
+    let d = &s.studio;
     let viewport = d.viewport();
     let selected = d.selection();
     let time = d.audition.time;
@@ -421,13 +422,6 @@ fn stage(d: &StudioState, k: &Kit) -> El {
             .pin(Some(x.max(0.0)), Some(2.0), None, None),
         );
     }
-    let lane_marks = (
-        d.drawing,
-        viewport.from.to_bits(),
-        viewport.span.to_bits(),
-        viewport.width.to_bits(),
-        selected,
-    );
     let mut lanes = col()
         .grow(1.0)
         .min_h(0.0)
@@ -439,17 +433,7 @@ fn stage(d: &StudioState, k: &Kit) -> El {
         .child(chips);
     for lane in 0..2 {
         lanes = lanes.child(scrub(
-            memo(format!("studio-lane-paint-{lane}"), lane_marks, || {
-                paint::lane(
-                    d.timeline.clone(),
-                    d.analyses.clone(),
-                    viewport,
-                    lane,
-                    selected,
-                    k,
-                )
-            })
-            .key(format!("studio-lane-{lane}")),
+            paint::lane(s, viewport, lane, selected, k).key(format!("studio-lane-{lane}")),
             Scrub::Lane,
         ));
     }
@@ -491,7 +475,7 @@ fn stage(d: &StudioState, k: &Kit) -> El {
         );
         if let Some(clip) = active {
             if let Some(key) = clip.key {
-                info = info.child(text(key.label()).font(k.ty.text_small).color(key.color()));
+                info = info.child(kit::key_badge(Some(&key.label()), true));
             }
             if let Some(bpm) = clip.bpm {
                 info = info.child(text(format!("{bpm:.1}")).font(k.ty.text_small).color(INK));

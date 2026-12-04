@@ -6,11 +6,11 @@ mod upstream;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rune::{Color, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune::{El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, oklch, row, text};
+use rune_kit::{Button, ButtonVariant, CheckboxColors, ControlSize, Kit};
 use serde::Deserialize;
 
-use crate::{INK, MUTED, RAISED, SURFACE, State, api::Id, button};
+use crate::{INK, MUTED, RAISED, SURFACE, State, api::Id, button, kit};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -94,6 +94,11 @@ pub(crate) fn view(s: &State, tool: Tool, k: &Kit) -> El {
     let mut kit = k.clone();
     kit.c.bg_icon_button_contrast = crate::ACCENT;
     kit.c.submit_fg = SURFACE;
+    kit.metrics.checkbox = Some(CheckboxColors {
+        fill: crate::ACCENT,
+        border: crate::ACCENT,
+        mark: SURFACE,
+    });
     let k = &kit;
     let mut overlays = Vec::new();
     let (body, footer) = match tool {
@@ -104,56 +109,116 @@ pub(crate) fn view(s: &State, tool: Tool, k: &Kit) -> El {
         Tool::Duplicates => changes::duplicates(s, k),
         Tool::Ops => (stores::ops(s, k), None),
     };
+    let compact = footer.is_none() && matches!(tool, Tool::Changes | Tool::Duplicates);
     let mut panel = col()
         .role("dialog")
         .label(tool.title())
         .w_full()
-        .max_w(920.0)
-        .h_full()
+        .max_w(if compact { 640.0 } else { 880.0 })
+        .max_h(880.0)
+        .min_h(0.0)
+        .shrink()
         .fill(SURFACE)
-        .radius(12.0)
-        .border(1.0, RAISED)
+        .radius(16.0)
+        .border(1.0, INK.alpha(0.15))
+        .modal(true, |s: &mut State| s.modal = None)
         .child(
             row()
                 .center_y()
                 .justify_between()
-                .px(20.0)
-                .py(12.0)
+                .pl(20.0)
+                .pr(12.0)
+                .py(14.0)
+                .child(
+                    el().h(1.0)
+                        .fill(INK.alpha(0.08))
+                        .pin(Some(0.0), None, Some(0.0), Some(0.0)),
+                )
                 .child(
                     text(tool.title())
-                        .font(rune::TextStyle::new(21.0, 650.0))
+                        .font(TextStyle::new(17.0, 650.0))
                         .color(INK),
                 )
-                .child(button("×", "close-tool", k, |s| s.modal = None).label("Close")),
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .label_with(|_, ink| kit::icon("x", 18.0, ink))
+                        .on_press(|s: &mut State| s.modal = None)
+                        .build(k)
+                        .size(36.0, 36.0)
+                        .key("close-tool"),
+                ),
         )
         .child(
-            col()
-                .key(format!("tool-body-{}", tool.title()))
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(body.padding(16.0)),
+            k.scroll_bar(
+                col()
+                    .key(format!("tool-body-{}", tool.title()))
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(body.padding(20.0)),
+            ),
         );
     if let Some(footer) = footer {
-        panel = panel.child(footer.fill(RAISED).px(16.0).py(10.0));
+        panel = panel.child(
+            footer
+                .px(20.0)
+                .py(14.0)
+                .child(el().h(1.0).fill(INK.alpha(0.08)).pin(
+                    Some(0.0),
+                    Some(0.0),
+                    Some(0.0),
+                    None,
+                )),
+        );
     }
-    row().center().padding(16.0).child(panel).children(overlays)
+    rune_kit::root(
+        col()
+            .center()
+            .padding(24.0)
+            .child(
+                el().absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .fill(oklch(0.0, 0.0, 0.0).alpha(0.55))
+                    .a11y_hidden(),
+            )
+            .child(panel),
+        overlays,
+    )
 }
 
 fn lines() -> El {
-    col().gap(4.0)
+    col().gap(8.0)
 }
 
 fn bar() -> El {
-    row().center_y().gap(8.0)
+    row().center_y().gap(10.0)
 }
 
 fn line() -> El {
-    bar().padding(8.0).radius(6.0).fill(RAISED)
+    bar()
+        .min_h(44.0)
+        .px(14.0)
+        .py(8.0)
+        .child(
+            el().h(1.0)
+                .fill(INK.alpha(0.08))
+                .pin(Some(0.0), Some(0.0), Some(0.0), None),
+        )
+}
+
+fn card() -> El {
+    col().radius(12.0).fill(RAISED).clip_rounded(12.0)
+}
+
+fn segments() -> El {
+    row().w_fit().padding(3.0).radius(8.0).fill(crate::CONTROL)
 }
 
 fn label(value: impl Into<String>) -> El {
     text(value.into())
+        .font(TextStyle::new(14.0, 500.0))
         .color(INK)
         .grow(1.0)
         .min_w(0.0)
@@ -173,7 +238,12 @@ fn empty(value: &str) -> El {
 fn wait() -> El {
     let mut body = lines().label("Loading");
     for width in [260.0, 400.0, 340.0, 280.0] {
-        body = body.child(line().child(el().w(width).h(14.0).radius(4.0).fill(crate::CONTROL)));
+        body = body.child(
+            line()
+                .radius(12.0)
+                .fill(RAISED)
+                .child(el().w(width).h(14.0).radius(4.0).fill(crate::CONTROL)),
+        );
     }
     body
 }
@@ -187,29 +257,17 @@ enum Tone {
 }
 
 fn badge(value: impl Into<String>, tone: Tone) -> El {
-    let color = match tone {
-        Tone::Neutral => MUTED,
-        Tone::Ok => Color {
-            r: 0.32,
-            g: 0.65,
-            b: 0.28,
-            a: 1.0,
-        },
-        Tone::Warn => Color {
-            r: 0.87,
-            g: 0.58,
-            b: 0.18,
-            a: 1.0,
-        },
-        Tone::Danger => crate::ACCENT,
-    };
-    text(value.into())
-        .font(rune::TextStyle::new(12.0, 550.0))
-        .color(color)
-        .px(6.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(crate::CONTROL)
+    let value = value.into();
+    match tone {
+        Tone::Neutral => kit::chip(&value, kit::Tone::Neutral),
+        Tone::Warn => kit::format_badge(&value),
+        Tone::Danger => kit::chip(&value, kit::Tone::Danger),
+        Tone::Ok => kit::chip(&value, kit::Tone::Ok),
+    }
+}
+
+fn mark(value: impl Into<String>, tone: Tone) -> El {
+    row().w(84.0).child(badge(value, tone))
 }
 
 fn group(
@@ -219,16 +277,25 @@ fn group(
     k: &Kit,
     toggle: impl Fn(&mut State) + 'static,
 ) -> El {
-    let arrow = if open { "⌄" } else { "›" };
-    let display = format!("{arrow}  {title}");
+    let arrow = if open { "chevronDown" } else { "chevronRight" };
+    let display = title.to_owned();
     Button::new(title)
         .variant(ButtonVariant::Ghost)
         .expanded(open)
-        .label_with(move |font, ink| text(display).font(font).color(ink).truncate())
+        .label_with(move |_, ink| {
+            bar().min_w(0.0).child(kit::icon(arrow, 16.0, MUTED)).child(
+                text(display)
+                    .font(TextStyle::new(14.0, 600.0))
+                    .color(ink)
+                    .truncate(),
+            )
+        })
         .on_press(toggle)
         .build(k)
         .key(key)
         .justify_start()
+        .h(32.0)
+        .px(0.0)
 }
 
 fn toggle<T: Eq + std::hash::Hash + Clone>(items: &mut HashSet<T>, id: &T) {
@@ -245,16 +312,41 @@ fn action(
     disabled: bool,
     handler: impl Fn(&mut State) + 'static,
 ) -> El {
-    Button::new(name)
+    let name = name.into();
+    let key = key.into();
+    let icon = match key.as_str() {
+        "staging-discover" | "ytm-rescan" => Some("search"),
+        "ytm-refresh" | "stores-refresh" => Some("sync"),
+        "staging-selected-Approve" => Some("check"),
+        _ if name == "Undo" => Some("undo"),
+        _ => None,
+    };
+    let mut button = Button::new(&name)
         .variant(if primary {
             ButtonVariant::Submit
+        } else if key == "ytm-rescan"
+            || name == "Undo"
+            || key.starts_with("staging-") && key.ends_with("-Reject")
+        {
+            ButtonVariant::Ghost
+        } else if key == "staging-discover" {
+            ButtonVariant::Outline
         } else {
             ButtonVariant::Neutral
         })
+        .control_size(ControlSize::Large)
         .disabled(disabled)
-        .on_press(handler)
-        .build(k)
-        .key(key)
+        .on_press(handler);
+    if let Some(icon) = icon {
+        button = button.label_with(move |font, ink| {
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(kit::icon(icon, 16.0, ink))
+                .child(text(name).font(font).color(ink))
+        });
+    }
+    button.build(k).key(key)
 }
 
 fn segment(
@@ -270,6 +362,8 @@ fn segment(
         .on_press(handler)
         .build(k)
         .key(key)
+        .h(28.0)
+        .radius(6.0)
 }
 
 fn playlist_name(s: &State, id: Id) -> Option<&str> {
@@ -305,6 +399,14 @@ fn ago(timestamp: Option<u64>) -> String {
 fn export(name: &'static str, path: String, filename: String, k: &Kit) -> El {
     Button::new(name)
         .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Large)
+        .label_with(move |font, ink| {
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(kit::icon("export", 16.0, ink))
+                .child(text(name).font(font).color(ink))
+        })
         .on_press_tx(move |_: &mut State, tx| {
             let path = path.clone();
             let options = FileDialogOptions {

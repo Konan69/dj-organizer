@@ -108,13 +108,11 @@ fn duplicate_line(s: &State, track: &Copy, keep: bool) -> El {
     }
     let bitrate = track.bitrate.map_or("?".into(), |rate| rate.to_string());
     line()
-        .child(
-            badge(
-                if keep { "Keep" } else { "Remove" },
-                if keep { Tone::Ok } else { Tone::Warn },
-            )
-            .w(78.0),
-        )
+        .child(mark(
+            if keep { "Keep" } else { "Remove" },
+            if keep { Tone::Ok } else { Tone::Warn },
+        ))
+        .child(kit::cover(s, track.id, 32.0))
         .child(details)
         .child(muted(format!("{} · {bitrate} kbps", track.ext)))
 }
@@ -138,26 +136,27 @@ pub(super) fn duplicates(s: &State, k: &Kit) -> (El, Option<El>) {
             "twin" => "Same name",
             kind => kind,
         };
-        body = body.child(
+        let mut group_card = card().child(
             line()
+                .min_h(48.0)
                 .child(
                     group(title, open, format!("duplicate-{id}"), k, move |s| {
                         toggle(&mut s.tools.duplicates.open, &id)
                     })
-                    .grow(1.0),
+                    .grow(1.0)
+                    .help(&item.why),
                 )
                 .child(badge(kind, Tone::Neutral))
                 .child(badge(format!("{} extra", item.redundant.len()), Tone::Warn))
                 .child(muted(mb(item.reclaim))),
         );
         if open {
-            body = body
-                .child(muted(item.why.as_str()).wrap())
-                .child(duplicate_line(s, &item.keep, true));
+            group_card = group_card.child(duplicate_line(s, &item.keep, true));
             for track in &item.redundant {
-                body = body.child(duplicate_line(s, track, false));
+                group_card = group_card.child(duplicate_line(s, track, false));
             }
         }
+        body = body.child(group_card);
     }
     let action_label = if state.busy {
         "Marking…".into()
@@ -231,6 +230,7 @@ struct Modified {
 
 #[derive(Deserialize)]
 struct ChangedTrack {
+    id: Option<Id>,
     filename: String,
     title: Option<String>,
     artist: Option<String>,
@@ -309,7 +309,7 @@ fn apply(s: &mut State) {
     );
 }
 
-fn playlist_line(track: &ChangedTrack, added: bool) -> El {
+fn playlist_line(s: &State, track: &ChangedTrack, added: bool) -> El {
     let name = track.title.as_deref().unwrap_or_else(|| {
         track
             .filename
@@ -324,13 +324,11 @@ fn playlist_line(track: &ChangedTrack, added: bool) -> El {
         metadata = metadata.child(muted(artist.as_str()).truncate());
     }
     line()
-        .child(
-            badge(
-                if added { "Add" } else { "Remove" },
-                if added { Tone::Ok } else { Tone::Warn },
-            )
-            .w(78.0),
-        )
+        .child(mark(
+            if added { "Add" } else { "Remove" },
+            if added { Tone::Ok } else { Tone::Warn },
+        ))
+        .child(kit::cover(s, track.id.unwrap_or_default(), 32.0))
         .child(metadata)
 }
 
@@ -343,7 +341,7 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
         return (empty("Nothing to apply"), None);
     }
     let mut body = lines().child(
-        bar()
+        segments()
             .child(segment(
                 "Grouped",
                 "changes-grouped",
@@ -360,22 +358,28 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             )),
     );
     if state.show_plain {
-        body = body.child(text(&state.plain).color(INK).wrap());
+        body = body.child(
+            text(&state.plain)
+                .font(TextStyle::new(13.0, 400.0))
+                .color(INK)
+                .wrap()
+                .padding(14.0)
+                .radius(12.0)
+                .fill(crate::BG),
+        );
     } else {
+        let mut edited = card();
         for (items, added) in [
             (&data.playlists.created, true),
             (&data.playlists.deleted, false),
         ] {
             for playlist in items {
-                body = body.child(
+                edited = edited.child(
                     line()
-                        .child(
-                            badge(
-                                if added { "New" } else { "Remove" },
-                                if added { Tone::Ok } else { Tone::Danger },
-                            )
-                            .w(78.0),
-                        )
+                        .child(mark(
+                            if added { "New" } else { "Remove" },
+                            if added { Tone::Ok } else { Tone::Danger },
+                        ))
                         .child(label(playlist.name.as_str()))
                         .child(muted(format!(
                             "{}{}",
@@ -385,10 +389,13 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
                 );
             }
         }
+        if !data.playlists.created.is_empty() || !data.playlists.deleted.is_empty() {
+            body = body.child(edited);
+        }
         for item in &data.playlists.modified {
             let name = item.name.clone();
             let open = state.expanded.contains(&name);
-            let mut heading = line().child(
+            let mut heading = line().min_h(48.0).child(
                 group(&item.name, open, format!("changes-{name}"), k, move |s| {
                     toggle(&mut s.tools.changes.expanded, &name);
                 })
@@ -400,19 +407,22 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             if !item.removed.is_empty() {
                 heading = heading.child(badge(format!("−{}", item.removed.len()), Tone::Warn));
             }
-            body = body.child(heading.child(muted(format!("{} → {}", item.baseline, item.staged))));
+            let mut group_card =
+                card().child(heading.child(muted(format!("{} → {}", item.baseline, item.staged))));
             if open {
                 for track in &item.added {
-                    body = body.child(playlist_line(track, true));
+                    group_card = group_card.child(playlist_line(s, track, true));
                 }
                 for track in &item.removed {
-                    body = body.child(playlist_line(track, false));
+                    group_card = group_card.child(playlist_line(s, track, false));
                 }
             }
+            body = body.child(group_card);
         }
         if !data.deletes.is_empty() {
-            body = body.child(
+            let mut group_card = card().child(
                 line()
+                    .min_h(48.0)
                     .child(
                         group(
                             "Files to delete",
@@ -433,13 +443,14 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
                         .path
                         .strip_prefix("/mnt/c/Users/kixey/Music/tracks/")
                         .unwrap_or(&file.path);
-                    body = body.child(
+                    group_card = group_card.child(
                         line()
-                            .child(badge("Delete", Tone::Danger))
+                            .child(mark("Delete", Tone::Danger))
                             .child(label(path)),
                     );
                 }
             }
+            body = body.child(group_card);
         }
     }
     let footer = bar()
@@ -453,6 +464,7 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
         .child(
             Button::new("Copy list")
                 .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Large)
                 .on_press_tx(|s: &mut State, tx| {
                     tx.copy_then(s.tools.changes.plain.clone(), |s: &mut State, result, _| {
                         s.notice = Some(

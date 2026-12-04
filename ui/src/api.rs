@@ -24,6 +24,10 @@ pub struct Track {
     pub id: Id,
     pub filename: String,
     pub folder: String,
+    #[serde(default)]
+    pub ext: String,
+    pub size: Option<i64>,
+    pub added_at: Option<i64>,
     pub title: Option<String>,
     pub artist: Option<String>,
     pub duration: Option<f64>,

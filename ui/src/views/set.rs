@@ -14,6 +14,19 @@ use model::*;
 
 pub(crate) use ui::view;
 
+pub(crate) struct SetSummary {
+    pub name: String,
+    pub tracks: usize,
+    pub seconds: f64,
+}
+
+pub(crate) struct SetEntry {
+    pub id: String,
+    pub name: String,
+    pub tracks: usize,
+    pub active: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct SetState {
     draft: Option<Draft>,
@@ -41,29 +54,10 @@ pub(crate) struct SetState {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Overlay {
-    Sets,
-    Name(NameAction),
     Tracks,
     Track(Id),
     Transition(Id, Id),
     Export(Export),
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum NameAction {
-    New,
-    Rename,
-    Copy,
-}
-
-impl NameAction {
-    fn label(self) -> &'static str {
-        match self {
-            Self::New => "New set",
-            Self::Rename => "Rename",
-            Self::Copy => "Make a copy",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,6 +105,44 @@ impl Priority {
             Self::Key => "key",
         }
     }
+}
+
+pub(crate) fn ensure_loaded(s: &mut State) {
+    if s.set.draft.is_none() {
+        on_open(s);
+    }
+}
+
+pub(crate) fn summary(s: &State) -> Option<SetSummary> {
+    let draft = s.set.draft.as_ref()?;
+    let seconds = draft
+        .track_ids
+        .iter()
+        .filter_map(|&id| track(s, id)?.duration)
+        .sum();
+    Some(SetSummary {
+        name: draft.name.clone(),
+        tracks: draft.track_ids.len(),
+        seconds,
+    })
+}
+
+fn track(s: &State, id: Id) -> Option<&api::Track> {
+    s.data.as_ref()?.tracks.iter().find(|track| track.id == id)
+}
+
+pub(crate) fn sets(s: &State) -> Vec<SetEntry> {
+    let active = s.set.draft.as_ref().map(|draft| draft.set_id.as_str());
+    s.set
+        .sets
+        .iter()
+        .map(|set| SetEntry {
+            id: set.id.clone(),
+            name: set.name.clone(),
+            tracks: set.track_count,
+            active: active == Some(set.id.as_str()),
+        })
+        .collect()
 }
 
 pub(crate) fn on_open(s: &mut State) {
@@ -299,7 +331,18 @@ fn move_track(s: &mut State, id: Id, to: usize) {
     }
 }
 
-fn add_track(s: &mut State, id: Id, after_seed: bool) {
+pub(crate) fn add_track(s: &mut State, track: Id) {
+    insert_track(s, track, false);
+}
+
+pub(crate) fn contains_track(s: &State, track: Id) -> bool {
+    s.set
+        .draft
+        .as_ref()
+        .is_some_and(|draft| draft.track_ids.contains(&track))
+}
+
+fn insert_track(s: &mut State, id: Id, after_seed: bool) {
     let Some(draft) = &s.set.draft else { return };
     if draft.track_ids.contains(&id) || draft.track_ids.len() >= 500 {
         return;
@@ -321,7 +364,7 @@ fn add_track(s: &mut State, id: Id, after_seed: bool) {
     });
 }
 
-fn can_switch(s: &State) -> bool {
+pub(crate) fn can_switch(s: &State) -> bool {
     !s.set.busy
         && !s.set.save_failed
         && s.set
@@ -350,9 +393,16 @@ fn switch(
                     if let Some(sets) = opened.sets {
                         s.set.sets = sets;
                     }
-                    install(s, opened.draft);
-                    refresh_checks(s, false);
-                    refresh_suggestions(s);
+                    if s.set.draft.as_ref().is_some_and(|draft| {
+                        draft.set_id == opened.draft.set_id
+                            && draft.revision == opened.draft.revision
+                    }) {
+                        s.set.draft = Some(opened.draft);
+                    } else {
+                        install(s, opened.draft);
+                        refresh_checks(s, false);
+                        refresh_suggestions(s);
+                    }
                 }
                 Err(error) => s.notice = Some(error),
             }
@@ -360,7 +410,8 @@ fn switch(
     );
 }
 
-fn open_set(s: &mut State, id: String) {
+pub(crate) fn open_set(s: &mut State, id: &str) {
+    let id = id.to_owned();
     switch(s, move |api, draft| {
         api.post(
             &format!("/prep/sets/{id}/open"),
@@ -371,28 +422,28 @@ fn open_set(s: &mut State, id: String) {
     });
 }
 
-fn save_name(s: &mut State, action: NameAction) {
-    if !can_switch(s) {
-        return;
-    }
-    let name = s.set.field.text.trim().to_owned();
+pub(crate) fn create_set(s: &mut State, name: &str, from_current: bool) {
+    let name = name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 120 {
         return;
     }
-    if action != NameAction::Rename {
-        switch(s, move |api, draft| {
-            api.post(
-                "/prep/sets",
-                json!({
-                    "name": name, "fromCurrent": action == NameAction::Copy,
-                    "revision": draft.revision, "setId": draft.set_id,
-                }),
-            )
-        });
+    switch(s, move |api, draft| {
+        api.post(
+            "/prep/sets",
+            json!({
+                "name": name, "fromCurrent": from_current,
+                "revision": draft.revision, "setId": draft.set_id,
+            }),
+        )
+    });
+}
+
+pub(crate) fn rename_set(s: &mut State, id: &str, name: &str) {
+    let name = name.trim().to_owned();
+    if !can_switch(s) || name.is_empty() || name.chars().count() > 120 {
         return;
     }
-    let Some(draft) = &s.set.draft else { return };
-    let id = draft.set_id.clone();
+    let id = id.to_owned();
     s.set.busy = true;
     s.request(
         move |api| api.patch::<RenamedSet>(&format!("/prep/sets/{id}"), json!({ "name": name })),
@@ -400,7 +451,9 @@ fn save_name(s: &mut State, action: NameAction) {
             s.set.busy = false;
             match result {
                 Ok(response) => {
-                    if let Some(draft) = &mut s.set.draft {
+                    if let Some(draft) = &mut s.set.draft
+                        && draft.set_id == response.set.id
+                    {
                         draft.name.clone_from(&response.set.name);
                     }
                     if let Some(summary) =
@@ -408,12 +461,16 @@ fn save_name(s: &mut State, action: NameAction) {
                     {
                         *summary = response.set;
                     }
-                    s.set.overlay = None;
                 }
                 Err(error) => s.notice = Some(error),
             }
         },
     );
+}
+
+pub(crate) fn delete_set(s: &mut State, id: &str) {
+    let id = id.to_owned();
+    switch(s, move |api, _| api.delete(&format!("/prep/sets/{id}")));
 }
 
 fn steer(s: &mut State) {

@@ -1,11 +1,24 @@
 use std::path::PathBuf;
 
-use rune::{El, Key, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, TextArea, TextInput};
+use rune::{Align, Color, El, Key, ScrollSpec, TextStyle, col, el, oklch, row, text};
+use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle, TextArea, TextInput};
 
-use crate::{ACCENT, BG, INK, MUTED, RAISED, SURFACE, State, api::Track, keys, player};
+use crate::kit::{Tone, chip, cover, icon, key_badge};
+use crate::{
+    ACCENT, BG, CONTROL, INK, MUTED, RAISED, SECONDARY, SURFACE, State, WARN, api::Track, keys,
+    player,
+};
 
 use super::*;
+
+const LINE: Color = Color {
+    a: 0.08,
+    ..Color::WHITE
+};
+const LINE_STRONG: Color = Color {
+    a: 0.15,
+    ..Color::WHITE
+};
 
 fn action(
     k: &Kit,
@@ -26,12 +39,10 @@ fn small(k: &Kit, value: impl Into<String>) -> El {
     text(value).font(k.ty.text_small).color(MUTED)
 }
 
-fn heading(k: &Kit, value: &'static str) -> El {
-    text(value).font(k.ty.ui_medium).color(INK)
-}
-
-fn track(s: &State, id: Id) -> Option<&Track> {
-    s.data.as_ref()?.tracks.iter().find(|track| track.id == id)
+fn heading(value: &'static str) -> El {
+    text(value)
+        .font(TextStyle::new(13.0, 600.0).lh(16.9))
+        .color(SECONDARY)
 }
 
 fn title(track: Option<&Track>) -> &str {
@@ -46,44 +57,43 @@ fn bpm(s: &State, id: Id) -> Option<f64> {
     s.facts.get(&id).and_then(|f| f.bpm)
 }
 
-fn key_text(key: Option<keys::Camelot>) -> El {
-    match key {
-        Some(key) => text(key.label()).color(key.color()),
-        None => text("—").color(MUTED),
-    }
-}
-
-fn compat(from: Option<keys::Camelot>, to: Option<keys::Camelot>) -> &'static str {
+fn compat(from: Option<keys::Camelot>, to: Option<keys::Camelot>) -> El {
     let Some((a, b)) = from.zip(to).map(|(a, b)| (a.rank(), b.rank())) else {
-        return "Key unknown";
+        return chip("Key unknown", Tone::Neutral);
     };
-    match (
+    let (label, tone) = match (
         a / 2 == b / 2,
         a % 2 == b % 2,
         (b / 2 - a / 2).rem_euclid(12),
     ) {
-        (true, true, _) => "Same key",
-        (true, false, _) | (_, true, 1 | 11) => "Harmonic",
-        (_, true, 2 | 7) => "Energy boost",
-        _ => "Key clash",
-    }
+        (true, true, _) => ("Same key", Tone::Ok),
+        (true, false, _) | (_, true, 1 | 11) => ("Harmonic", Tone::Ok),
+        (_, true, 2 | 7) => ("Energy boost", Tone::Info),
+        _ => ("Key clash", Tone::Danger),
+    };
+    chip(label, tone)
 }
 
-fn tempo(from: Option<f64>, to: Option<f64>) -> String {
-    let Some((from, to)) = from.zip(to).filter(|(from, to)| *from > 0.0 && *to > 0.0) else {
-        return String::new();
-    };
+fn tempo(from: Option<f64>, to: Option<f64>) -> Option<El> {
+    let (from, to) = from.zip(to).filter(|(from, to)| *from > 0.0 && *to > 0.0)?;
     let ratio = to / from;
-    let shift = (ratio - 1.0) * 100.0;
-    if (ratio - 2.0).abs() < 0.12 {
-        "Double time".into()
+    let shift = (to - from) / from * 100.0;
+    let (label, ink) = if (ratio - 2.0).abs() < 0.12 {
+        ("Double time".into(), SECONDARY)
     } else if (ratio - 0.5).abs() < 0.03 {
-        "Half time".into()
+        ("Half time".into(), SECONDARY)
     } else if shift.abs() < 0.05 {
-        "Same tempo".into()
+        ("Same tempo".into(), SECONDARY)
     } else {
-        format!("{shift:+.1}%")
-    }
+        let sign = if shift > 0.0 { '+' } else { '−' };
+        let ink = if shift.abs() > 6.0 { WARN } else { SECONDARY };
+        (format!("{sign}{:.1}%", shift.abs()), ink)
+    };
+    Some(
+        text(label)
+            .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
+            .color(ink),
+    )
 }
 
 fn format_bpm(bpm: Option<f64>) -> String {
@@ -94,32 +104,68 @@ fn format_bpm(bpm: Option<f64>) -> String {
     }
 }
 
-fn preview(s: &State, k: &Kit, id: Id, size: f32, prefix: &str) -> El {
-    action(
-        k,
-        if s.player.is_playing(id) {
-            "Ⅱ"
-        } else {
-            "▶"
-        },
-        format!("set-{prefix}-play-{id}"),
-        track(s, id).is_some(),
-        move |s| s.player.play_or_toggle(id),
-    )
-    .label(format!("Preview {}", title(track(s, id))))
-    .size(size, size)
+fn preview(s: &State, id: Id, size: f32, prefix: &str, title: &str) -> El {
+    if track(s, id).is_none() {
+        return cover(s, id, size);
+    }
+    let playing = s.player.is_playing(id);
+    let mut tile = el()
+        .key(format!("set-{prefix}-play-{id}"))
+        .size(size, size)
+        .radius(6.0)
+        .hover_group()
+        .focusable(true)
+        .focus_ring(2.0, -2.0, ACCENT)
+        .role("button")
+        .label(format!(
+            "{} {title}",
+            if playing { "Pause" } else { "Play" }
+        ))
+        .on_press(move |s: &mut State| s.player.play_or_toggle(id))
+        .child(cover(s, id, size))
+        .child(
+            el().size(size, size)
+                .absolute(0.0, 0.0)
+                .radius(6.0)
+                .center()
+                .hover_passes_below()
+                .fill(Color::BLACK.alpha(0.5))
+                .group_opacity(if playing { 1.0 } else { 0.0 }, 1.0)
+                .child(icon(if playing { "pause" } else { "play" }, 18.0, INK)),
+        );
+    if s.player.id == Some(id) {
+        tile = tile.child(
+            el().size(size, size)
+                .absolute(0.0, 0.0)
+                .radius(6.0)
+                .border(2.0, ACCENT),
+        );
+    }
+    tile
 }
 
-fn add_tracks_button(k: &Kit, label: &'static str, enabled: bool) -> El {
+fn add_tracks_button(k: &Kit, label: &'static str, glyph: &'static str, enabled: bool) -> El {
     Button::new(label)
-        .variant(ButtonVariant::Submit)
+        .variant(ButtonVariant::Ghost)
+        .label_with(move |_, _| {
+            let ink = oklch(0.2, 0.03, 35.0);
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(icon(glyph, 16.0, ink))
+                .child(text(label).font(TextStyle::new(14.0, 650.0)).color(ink))
+        })
         .disabled(!enabled)
         .on_press(|s: &mut State| {
             s.set.field = TextEdit::default();
             s.set.overlay = Some(Overlay::Tracks);
         })
         .build(k)
+        .h(36.0)
+        .px(14.0)
+        .radius(8.0)
         .fill(ACCENT)
+        .hover_fill(oklch(0.79, 0.135, 35.0))
         .key("set-add-tracks")
 }
 
@@ -140,8 +186,8 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
     };
     let ready = !s.set.busy && !s.set.save_failed;
     let mut head = row()
-        .center_y()
-        .gap(8.0)
+        .items_end()
+        .gap(12.0)
         .px(28.0)
         .pt(24.0)
         .pb(16.0)
@@ -152,33 +198,47 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .gap(4.0)
                 .child(
                     text(&draft.name)
-                        .font(TextStyle::new(26.0, 650.0))
+                        .font(TextStyle::new(24.0, 650.0).lh(27.6).tracking(-0.36))
                         .color(INK)
                         .truncate(),
                 )
-                .child(small(k, metadata(s, draft))),
+                .child(
+                    small(k, metadata(s, draft))
+                        .font(TextStyle::new(13.0, 400.0).lh(18.85).features("'tnum' 1")),
+                ),
         )
-        .child(action(k, "Sets", "set-switcher", true, |s| {
-            s.set.overlay = Some(Overlay::Sets)
-        }))
-        .child(action(
-            k,
-            "Undo",
-            "set-undo",
-            ready && !s.set.undo.is_empty(),
-            undo,
-        ))
-        .child(action(
-            k,
-            "Export",
-            "set-export",
-            can_switch(s) && !draft.track_ids.is_empty(),
-            |s| {
-                start_export(s, Export::RunSheet);
-            },
-        ));
+        .child(
+            Button::new("Undo")
+                .variant(ButtonVariant::Ghost)
+                .label_with(|_, ink| icon("undo", 18.0, ink))
+                .disabled(!ready || s.set.undo.is_empty())
+                .on_press(undo)
+                .build(k)
+                .size(34.0, 34.0)
+                .px(0.0)
+                .key("set-undo"),
+        )
+        .child(
+            Button::new("Export")
+                .variant(ButtonVariant::Ghost)
+                .label_with(|_, _| {
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(icon("export", 16.0, INK))
+                        .child(text("Export").font(TextStyle::new(14.0, 550.0)).color(INK))
+                })
+                .disabled(!can_switch(s) || draft.track_ids.is_empty())
+                .on_press(|s: &mut State| start_export(s, Export::RunSheet))
+                .build(k)
+                .h(36.0)
+                .px(14.0)
+                .radius(8.0)
+                .border(1.0, LINE_STRONG)
+                .key("set-export"),
+        );
     if !draft.track_ids.is_empty() {
-        head = head.child(add_tracks_button(k, "Add tracks", ready));
+        head = head.child(add_tracks_button(k, "Add tracks", "plus", ready));
     }
 
     let mut main = col().grow(1.0).min_w(0.0).min_h(0.0).child(head);
@@ -203,7 +263,16 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
     if let Some(dialog) = s.set.overlay {
         main = main.child(overlay(s, k, draft, dialog));
     }
-    let mut order = col().key("set-order-content").px(16.0).pb(48.0);
+    let scrollbar = ScrollBarStyle::native(oklch(0.415, 0.004, 100.0), oklch(0.48, 0.004, 100.0))
+        .webkit_parts(12.0, 3.0, 0.0)
+        .inside()
+        .always_visible();
+    let mut order = col()
+        .key("set-order-content")
+        .pl(16.0)
+        .pr(28.0)
+        .pt(4.0)
+        .pb(48.0);
     if draft.track_ids.is_empty() {
         order = order.child(
             col()
@@ -215,7 +284,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .font(TextStyle::new(20.0, 650.0))
                         .color(INK),
                 )
-                .child(add_tracks_button(k, "Browse library", ready)),
+                .child(add_tracks_button(k, "Browse library", "library", ready)),
         );
     }
     for (index, &id) in draft.track_ids.iter().enumerate() {
@@ -230,7 +299,8 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .child(order),
+            .child(order)
+            .scroll_bar_styled(scrollbar),
     );
     row()
         .key("set-view")
@@ -238,7 +308,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(main)
-        .child(panel(s, k, draft))
+        .child(panel(s, k, draft, scrollbar))
 }
 
 fn metadata(s: &State, draft: &Draft) -> String {
@@ -300,24 +370,28 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
     let mut labels = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(1.0)
         .child(
             text(title(entry))
-                .font(k.ty.ui_medium)
-                .color(if current { ACCENT } else { INK })
+                .font(TextStyle::new(15.0, 600.0).lh(19.5))
+                .color(if current {
+                    ACCENT
+                } else if entry.is_none() {
+                    SECONDARY
+                } else {
+                    INK
+                })
                 .truncate(),
         )
-        .child(
-            small(
-                k,
-                match entry {
-                    None => "File missing",
-                    Some(track) if track.pending_delete => "Marked for deletion",
-                    Some(track) => track.artist.as_deref().unwrap_or("Unknown artist"),
-                },
-            )
-            .truncate(),
-        );
+        .child(match entry {
+            None => row().child(chip("File missing", Tone::Danger)),
+            Some(track) if track.pending_delete => {
+                row().child(chip("Marked for deletion", Tone::Danger))
+            }
+            Some(track) => small(k, track.artist.as_deref().unwrap_or("Unknown artist"))
+                .font(TextStyle::new(13.0, 400.0).lh(17.55))
+                .truncate(),
+        });
     if let Some(note) = draft
         .track_notes
         .get(&id)
@@ -330,9 +404,13 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
         .h(72.0)
         .center_y()
         .gap(12.0)
-        .px(8.0)
-        .radius(8.0)
+        .pl(4.0)
+        .pr(8.0)
+        .radius(12.0)
         .hover(RAISED)
+        .hover_group()
+        .focus_fill(RAISED)
+        .focus_border(ACCENT.alpha(0.6))
         .focusable(true)
         .focus_ring(2.0, -2.0, ACCENT)
         .label(format!("{}. {}", index + 1, title(entry)))
@@ -387,25 +465,56 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
                 .center()
                 .drag_payload(OrderedTrack(id))
                 .drag_preview_label(title(entry))
-                .child(small(k, "⠿")),
+                .child(icon("drag", 16.0, MUTED).group_opacity(0.0, 1.0)),
         )
-        .child(small(k, (index + 1).to_string()).w(24.0))
-        .child(preview(s, k, id, 52.0, "order"))
+        .child(
+            small(k, (index + 1).to_string())
+                .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
+                .align(Align::End)
+                .w(24.0),
+        )
+        .child(match entry {
+            Some(entry) => preview(s, id, 52.0, "order", entry.name()),
+            None => el()
+                .size(52.0, 52.0)
+                .radius(6.0)
+                .fill(CONTROL)
+                .border(1.0, LINE),
+        })
         .child(labels)
-        .child(key_text(key(s, id)).w(40.0))
-        .child(small(k, format_bpm(bpm(s, id))).w(44.0))
+        .child(el().w(44.0).center().child(key_badge(
+            s.facts.get(&id).and_then(|f| f.key.as_deref()),
+            false,
+        )))
+        .child(
+            text(format_bpm(bpm(s, id)))
+                .font(TextStyle::new(14.0, 400.0).features("'tnum' 1"))
+                .color(SECONDARY)
+                .align(Align::End)
+                .w(48.0),
+        )
         .child(
             small(
                 k,
-                player::time(entry.and_then(|track| track.duration).unwrap_or(0.0)),
+                entry
+                    .and_then(|track| track.duration)
+                    .filter(|&duration| duration > 0.0)
+                    .map_or_else(|| "—".into(), player::time),
             )
-            .w(44.0),
+            .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
+            .align(Align::End)
+            .w(48.0),
         )
         .child(
-            action(k, "⋯", format!("set-more-{id}"), true, move |s| {
-                open_track(s, id)
-            })
-            .label("More"),
+            Button::new(format!("More for {}", title(entry)))
+                .variant(ButtonVariant::Ghost)
+                .label_with(|_, _| icon("more", 18.0, SECONDARY))
+                .on_press(move |s: &mut State| open_track(s, id))
+                .build(k)
+                .key(format!("set-more-{id}"))
+                .size(34.0, 34.0)
+                .px(0.0)
+                .group_opacity(0.0, 1.0),
         )
 }
 
@@ -418,10 +527,11 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
         .ml(68.0)
         .h(40.0)
         .gap(12.0)
-        .px(8.0)
+        .pr(8.0)
         .center_y()
-        .radius(6.0)
+        .radius(8.0)
         .hover(RAISED)
+        .hover_group()
         .focusable(true)
         .focus_ring(2.0, -2.0, ACCENT)
         .label(format!(
@@ -430,9 +540,17 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
             title(track(s, to))
         ))
         .on_press(move |s: &mut State| open_transition(s, from, to))
-        .child(small(k, "↳").w(40.0));
+        .child(el().w(52.0).center().child(icon("transition", 16.0, MUTED)));
     if let Some((from, to)) = from_key.zip(to_key) {
-        line = line.child(small(k, format!("{} → {}", from.label(), to.label())));
+        line = line.child(
+            small(k, format!("{} → {}", from.label(), to.label()))
+                .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
+                .color(SECONDARY),
+        );
+    }
+    line = line.child(compat(from_key, to_key));
+    if let Some(tempo) = tempo(bpm(s, from), bpm(s, to)) {
+        line = line.child(tempo);
     }
     let plan = prep.and_then(|p| {
         if let Some(bars) = p.plan.get("bars").and_then(|bars| bars.as_u64()) {
@@ -455,25 +573,34 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
             None
         }
     });
-    line.child(small(k, compat(from_key, to_key)))
-        .child(small(k, tempo(bpm(s, from), bpm(s, to))))
-        .child(small(k, plan.unwrap_or_else(|| "Not planned".into())))
-        .child(small(
-            k,
-            prep.map_or(Rehearsal::NotTried, Transition::rehearsal)
-                .label(),
-        ))
-        .child(
-            small(
-                k,
-                prep.and_then(|p| p.notes.lines().find(|line| !line.trim().is_empty()))
-                    .unwrap_or(""),
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-        )
-        .child(small(k, "›"))
+    line = line.child(match plan {
+        Some(plan) => chip(&plan, Tone::Neutral),
+        None => chip("Not planned", Tone::Neutral)
+            .fill(Color::TRANSPARENT)
+            .border(1.0, LINE_STRONG),
+    });
+    let rehearsal = prep.map_or(Rehearsal::NotTried, Transition::rehearsal);
+    let mark = match rehearsal {
+        Rehearsal::NotTried => el().size(8.0, 8.0).radius(4.0).border(1.5, MUTED),
+        Rehearsal::NeedsWork => el().size(8.0, 8.0).radius(4.0).fill(WARN),
+        Rehearsal::Works => icon("check", 14.0, oklch(0.8, 0.16, 150.0)),
+    };
+    line = line.child(
+        el().size(16.0, 16.0)
+            .center()
+            .child(mark)
+            .label(rehearsal.label())
+            .help(rehearsal.label()),
+    );
+    if let Some(note) = prep.map(|p| p.notes.trim()).filter(|note| !note.is_empty()) {
+        line = line.child(
+            icon("notes", 15.0, MUTED)
+                .help(note)
+                .label(format!("Note: {note}")),
+        );
+    }
+    line.child(el().grow(1.0))
+        .child(icon("chevronRight", 16.0, SECONDARY).group_opacity(0.0, 1.0))
 }
 
 fn field(s: &State, k: &Kit, id: &'static str, label: &'static str) -> El {
@@ -490,59 +617,6 @@ fn field(s: &State, k: &Kit, id: &'static str, label: &'static str) -> El {
 fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
     let ready = !s.set.busy && !s.set.save_failed;
     let (label, content) = match dialog {
-        Overlay::Sets => {
-            let mut list = col().gap(4.0);
-            for set in &s.set.sets {
-                let id = set.id.clone();
-                let active = id == draft.set_id;
-                list = list.child(action(
-                    k,
-                    format!("{} · {} tracks", set.name, set.track_count),
-                    format!("set-open-{id}"),
-                    !active && can_switch(s),
-                    move |s| open_set(s, id.clone()),
-                ));
-            }
-            let mut actions = row().gap(8.0);
-            for action_kind in [NameAction::New, NameAction::Rename, NameAction::Copy] {
-                actions = actions.child(action(
-                    k,
-                    action_kind.label(),
-                    action_kind.label(),
-                    can_switch(s),
-                    move |s| {
-                        let current = s.set.draft.as_ref().map_or("", |draft| draft.name.as_str());
-                        s.set.field = TextEdit::new(match action_kind {
-                            NameAction::New => "New set".into(),
-                            NameAction::Rename => current.into(),
-                            NameAction::Copy => format!("{current} copy"),
-                        });
-                        s.set.overlay = Some(Overlay::Name(action_kind));
-                    },
-                ));
-            }
-            (
-                "Sets",
-                col()
-                    .gap(8.0)
-                    .child(list.max_h(130.0).scroll(ScrollSpec::default()))
-                    .child(actions),
-            )
-        }
-        Overlay::Name(kind) => (
-            kind.label(),
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(field(s, k, "set-name-field", "Set name").grow(1.0))
-                .child(action(
-                    k,
-                    "Save",
-                    "set-save-name",
-                    can_switch(s) && !s.set.field.text.trim().is_empty(),
-                    move |s| save_name(s, kind),
-                )),
-        ),
         Overlay::Tracks => {
             let query = s.set.field.text.trim().to_lowercase();
             let mut results = col().gap(4.0);
@@ -578,7 +652,7 @@ fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
                             "Add",
                             format!("set-add-library-{id}"),
                             ready,
-                            move |s| add_track(s, id, false),
+                            move |s| add_track(s, id),
                         )),
                 );
             }
@@ -884,52 +958,52 @@ fn start_export(s: &mut State, kind: Export) {
     s.set.overlay = Some(Overlay::Export(kind));
 }
 
-fn panel(s: &State, k: &Kit, draft: &Draft) -> El {
+fn panel(s: &State, k: &Kit, draft: &Draft, scrollbar: ScrollBarStyle) -> El {
     let ready = !s.set.busy && !s.set.save_failed;
     let dirty = s.set.notes.text != draft.notes;
-    let mut content = col().px(20.0).pt(24.0).pb(40.0).gap(32.0);
+    let mut content = col().pl(20.0).pr(32.0).pt(24.0).pb(40.0).gap(32.0);
     if let Some(seed) = draft.seed() {
         content = content.child(suggestions(s, k, draft, seed));
     }
-    content = content.child(
-        col()
-            .gap(10.0)
-            .child(heading(k, "Set notes"))
-            .child(
-                TextArea::new(&s.set.notes)
-                    .label("Set notes")
-                    .placeholder("Opening idea, backup plan…")
-                    .width(None)
-                    .rows(5)
-                    .read_only(!ready)
-                    .on_edit(|s: &mut State| &mut s.set.notes)
-                    .build(k)
-                    .key("set-notes"),
-            )
-            .child(action(
-                k,
-                "Save notes",
-                "set-save-notes",
-                ready && dirty,
-                |s| {
-                    let notes = s.set.notes.text.clone();
-                    edit(s, |draft| draft.notes = notes);
-                },
-            )),
+    let mut notes = col().gap(12.0).child(heading("Set notes")).child(
+        TextArea::new(&s.set.notes)
+            .label("Set notes")
+            .placeholder("Opening idea, backup plan…")
+            .width(None)
+            .rows(5)
+            .read_only(!ready)
+            .on_edit(|s: &mut State| &mut s.set.notes)
+            .build(k)
+            .h(120.0)
+            .radius(8.0)
+            .fill(RAISED)
+            .border(1.0, LINE)
+            .key("set-notes"),
     );
+    if dirty {
+        notes = notes.child(action(k, "Save notes", "set-save-notes", ready, |s| {
+            let notes = s.set.notes.text.clone();
+            edit(s, |draft| draft.notes = notes);
+        }));
+    }
+    content = content.child(notes);
     if !s.set.gap_list.is_empty() {
         let mut checks = col().gap(4.0).child(
             row()
                 .center_y()
                 .gap(8.0)
-                .child(heading(k, "Before you play").grow(1.0))
-                .child(action(
-                    k,
-                    "Check again",
-                    "set-refresh-gaps",
-                    !s.set.busy,
-                    |s| refresh_checks(s, true),
-                )),
+                .child(heading("Before you play").grow(1.0))
+                .child(
+                    Button::new("Check again")
+                        .variant(ButtonVariant::Ghost)
+                        .label_with(|_, ink| icon("sync", 16.0, ink))
+                        .disabled(s.set.busy)
+                        .on_press(|s: &mut State| refresh_checks(s, true))
+                        .build(k)
+                        .size(28.0, 28.0)
+                        .px(0.0)
+                        .key("set-refresh-gaps"),
+                ),
         );
         for gap in &s.set.gap_list {
             let id = gap.track_id;
@@ -938,74 +1012,142 @@ fn panel(s: &State, k: &Kit, draft: &Draft) -> El {
             } else {
                 gap.missing.join(" · ")
             };
+            let title = track(s, id).map_or(gap.title.as_str(), Track::name);
+            let ink = if gap.kind == "file" {
+                oklch(0.78, 0.15, 10.0)
+            } else {
+                WARN
+            };
             checks = checks.child(
-                Button::new(format!(
-                    "{} · {issue}",
-                    track(s, id).map_or(gap.title.as_str(), Track::name)
-                ))
-                .variant(ButtonVariant::Ghost)
-                .on_press_tx(move |_: &mut State, tx| {
-                    tx.focus(row_key(id), true);
-                    tx.scroll_into_view(row_key(id));
-                })
-                .build(k)
-                .key(format!("set-gap-{id}")),
+                row()
+                    .h(36.0)
+                    .px(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover(RAISED)
+                    .focusable(true)
+                    .focus_ring(2.0, -2.0, ACCENT)
+                    .role("button")
+                    .label(format!("{title}: {issue}"))
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(ink))
+                    .child(
+                        small(k, title)
+                            .color(SECONDARY)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(small(k, issue))
+                    .on_press_tx(move |_: &mut State, tx| {
+                        tx.focus(row_key(id), true);
+                        tx.scroll_into_view(row_key(id));
+                    })
+                    .key(format!("set-gap-{id}")),
             );
         }
         content = content.child(checks);
     }
-    col()
-        .key("set-panel")
+    row()
         .w(380.0)
         .min_h(0.0)
         .fill(SURFACE)
-        .scroll(ScrollSpec::default())
-        .child(content)
+        .border_sides([0.0, 0.0, 0.0, 1.0], LINE)
+        .border_layout()
+        .child(
+            col()
+                .key("set-panel")
+                .min_w(0.0)
+                .min_h(0.0)
+                .grow(1.0)
+                .scroll(ScrollSpec::default())
+                .child(content)
+                .scroll_bar_styled(scrollbar),
+        )
 }
 
 fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
-    let mut panel = col()
-        .gap(10.0)
-        .child(heading(k, "Up next"))
-        .child(small(k, format!("after {}", title(track(s, seed)))).truncate());
-    let mut filters = row().gap(4.0);
+    let mut panel = col().gap(12.0).child(
+        col().child(heading("Up next")).child(
+            row().gap(3.0).child(small(k, "after")).child(
+                text(title(track(s, seed)))
+                    .font(TextStyle::new(13.0, 550.0).lh(18.85))
+                    .color(SECONDARY)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        ),
+    );
+    let mut filters = row().gap(2.0).padding(3.0).radius(8.0).fill(RAISED);
     for (priority, label) in [
         (Priority::Balanced, "Balanced"),
         (Priority::Tempo, "Closer tempo"),
         (Priority::Key, "Closer key"),
     ] {
-        let item = action(
-            k,
-            label,
-            format!("set-priority-{}", priority.value()),
-            true,
-            move |s| {
+        let selected = priority == s.set.priority;
+        let item = Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .pressed(selected)
+            .label_with(move |_, _| {
+                text(label)
+                    .font(TextStyle::new(13.0, 550.0))
+                    .color(if selected { INK } else { SECONDARY })
+            })
+            .on_press(move |s: &mut State| {
                 s.set.priority = priority;
                 refresh_suggestions(s);
-            },
-        )
-        .grow(1.0);
-        filters = filters.child(if priority == s.set.priority {
-            item.label(format!("{label} (selected)")).border(1.0, MUTED)
+            })
+            .build(k)
+            .key(format!("set-priority-{}", priority.value()))
+            .h(30.0)
+            .px(0.0)
+            .grow(1.0)
+            .radius(6.0);
+        filters = filters.child(if selected {
+            item.fill(oklch(0.415, 0.004, 100.0))
+                .border(1.0, LINE_STRONG)
         } else {
             item
         });
     }
-    panel = panel.child(filters).child(row().child(action(
-        k,
-        if s.set.half_double {
-            "✓ Half/double tempo"
-        } else {
-            "Half/double tempo"
-        },
-        "set-half-double",
-        true,
-        |s| {
+    let half_double = s.set.half_double;
+    let toggle = row()
+        .key("set-half-double")
+        .h(28.0)
+        .gap(10.0)
+        .center_y()
+        .focusable(true)
+        .focus_ring(2.0, -2.0, ACCENT)
+        .role("switch")
+        .label("Half/double tempo")
+        .checked(half_double)
+        .on_press(|s: &mut State| {
             s.set.half_double = !s.set.half_double;
             refresh_suggestions(s);
-        },
-    )));
+        })
+        .child(
+            row()
+                .size(30.0, 18.0)
+                .px(3.0)
+                .center_y()
+                .radius(9.0)
+                .fill(if half_double {
+                    ACCENT.alpha(0.16)
+                } else {
+                    oklch(0.415, 0.004, 100.0)
+                })
+                .border(if half_double { 1.0 } else { 0.0 }, ACCENT.alpha(0.6))
+                .child(
+                    el().size(12.0, 12.0)
+                        .radius(6.0)
+                        .ml(if half_double { 12.0 } else { 0.0 })
+                        .fill(if half_double { ACCENT } else { SECONDARY }),
+                ),
+        )
+        .child(small(k, "Half/double tempo").color(SECONDARY));
+    panel = panel.child(col().gap(10.0).child(filters).child(row().child(toggle)));
 
+    let mut picks = col().gap(2.0).mx(-8.0);
     if let Some(insights) = &s.set.insights {
         panel = panel.child(action(k, "Clear", "set-clear-steering", true, |s| {
             s.set.insights = None
@@ -1019,7 +1161,7 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
             else {
                 continue;
             };
-            panel = panel.child(pick(
+            picks = picks.child(pick(
                 s,
                 k,
                 draft,
@@ -1049,7 +1191,7 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
         for candidate in &s.set.candidates {
             let id = candidate.track_id;
             let entry = track(s, id);
-            panel = panel.child(pick(
+            picks = picks.child(pick(
                 s,
                 k,
                 draft,
@@ -1067,10 +1209,14 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
             ));
         }
     }
+    if s.set.insights.is_some() || !s.set.candidates.is_empty() && !s.set.suggestions_loading {
+        panel = panel.child(picks);
+    }
     if let Some(status) = &s.set.ai
         && track(s, seed).is_some()
     {
-        if status.configured {
+        let configured = status.configured;
+        if configured {
             panel = panel.child(
                 row()
                     .gap(8.0)
@@ -1099,22 +1245,35 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
                     )),
             );
         }
-        panel = panel.child(action(
-            k,
-            if status.configured {
-                "AI settings"
-            } else {
-                "Set up AI"
-            },
-            "set-ai-setup",
-            true,
-            |s| {
-                s.set.ai_setup = !s.set.ai_setup;
-                if !s.set.ai_setup {
-                    s.set.ai_key = TextEdit::default();
-                }
-            },
-        ));
+        panel = panel.child(
+            row().child(
+                Button::new(if configured {
+                    "AI settings"
+                } else {
+                    "Set up AI"
+                })
+                .variant(ButtonVariant::Ghost)
+                .label_with(move |_, _| {
+                    text(if configured {
+                        "AI settings"
+                    } else {
+                        "Set up AI"
+                    })
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(SECONDARY)
+                })
+                .on_press(|s: &mut State| {
+                    s.set.ai_setup = !s.set.ai_setup;
+                    if !s.set.ai_setup {
+                        s.set.ai_key = TextEdit::default();
+                    }
+                })
+                .build(k)
+                .h(20.0)
+                .px(0.0)
+                .key("set-ai-setup"),
+            ),
+        );
         if s.set.ai_setup {
             panel = panel.child(ai_settings(s, k, status));
         }
@@ -1133,46 +1292,70 @@ struct Pick<'a> {
 
 fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
     let id = pick.id;
-    let mut info = col()
+    let info = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
+        .gap(1.0)
         .child(
             text(pick.title)
-                .font(k.ty.ui_medium)
+                .font(TextStyle::new(14.0, 600.0).lh(18.2))
                 .color(if s.player.id == Some(id) { ACCENT } else { INK })
                 .truncate(),
         )
-        .child(small(k, pick.artist.unwrap_or("Unknown artist")).truncate())
-        .child(small(k, compat(key(s, seed), pick.key)).truncate());
-    if let Some(reason) = pick.reason {
-        info = info.child(small(k, reason).truncate());
-    }
-    let added = draft.track_ids.contains(&id);
-    row()
-        .key(format!("set-candidate-{id}"))
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .hover(RAISED)
-        .child(preview(s, k, id, 40.0, "pick"))
-        .child(info)
-        .child(key_text(pick.key).w(34.0))
-        .child(small(k, format_bpm(pick.bpm)).w(38.0))
         .child(
-            action(
-                k,
-                if added { "✓" } else { "+" },
-                format!("set-add-pick-{id}"),
-                !added && !s.set.busy && !s.set.save_failed,
-                move |s| add_track(s, id, true),
-            )
-            .label(format!(
+            small(k, pick.artist.unwrap_or("Unknown artist"))
+                .font(TextStyle::new(13.0, 400.0).lh(17.55))
+                .truncate(),
+        )
+        .child(row().mt(4.0).child(compat(key(s, seed), pick.key)));
+    let added = draft.track_ids.contains(&id);
+    let enabled = !added && !s.set.busy && !s.set.save_failed;
+    let ink = if added {
+        oklch(0.80, 0.16, 150.0)
+    } else {
+        SECONDARY
+    };
+    let mut candidate = row()
+        .key(format!("set-candidate-{id}"))
+        .padding(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .hover(RAISED)
+        .child(preview(s, id, 40.0, "pick", pick.title))
+        .child(info)
+        .child(key_badge(
+            pick.key.map(keys::Camelot::label).as_deref(),
+            true,
+        ))
+        .child(
+            small(k, format_bpm(pick.bpm))
+                .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
+                .color(SECONDARY)
+                .align(Align::End)
+                .w(30.0),
+        )
+        .child(
+            Button::new(format!(
                 "{} {}",
                 if added { "In set" } else { "Add" },
                 pick.title
-            )),
-        )
+            ))
+            .variant(ButtonVariant::Ghost)
+            .label_with(move |_, _| icon(if added { "check" } else { "plus" }, 16.0, ink))
+            .on_press(move |s: &mut State| insert_track(s, id, true))
+            .disabled(!enabled)
+            .build(k)
+            .key(format!("set-add-pick-{id}"))
+            .size(32.0, 32.0)
+            .px(0.0)
+            .radius(8.0)
+            .border(if enabled { 1.0 } else { 0.0 }, LINE_STRONG),
+        );
+    if let Some(reason) = pick.reason {
+        candidate = candidate.help(reason);
+    }
+    candidate
 }
 
 fn ai_settings(s: &State, k: &Kit, status: &AiStatus) -> El {

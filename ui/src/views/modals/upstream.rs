@@ -255,7 +255,7 @@ fn section(
         Section::Links => "upstream-links",
     };
     let open = state.section == Some(section);
-    let mut header = line().child(
+    let mut header = line().min_h(48.0).child(
         group(name, open, key, k, move |s| {
             let state = &mut s.tools.upstream;
             state.section = (state.section != Some(section)).then_some(section);
@@ -264,9 +264,9 @@ fn section(
         .grow(1.0),
     );
     for count in warnings.iter().filter(|n| **n != 0) {
-        header = header.child(badge(count.to_string(), Tone::Warn));
+        header = header.child(muted(count.to_string()).color(crate::WARN));
     }
-    body.child(header.child(badge(count.to_string(), Tone::Neutral)))
+    body.child(card().child(header.child(muted(count.to_string()))))
 }
 
 fn only_upstream(items: &[RemotePlaylist], state: &Upstream, k: &Kit) -> El {
@@ -443,7 +443,7 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
     for item in items {
         let id = item.local_playlist_id;
         let open = state.diff_open.contains(&id);
-        let mut heading = line().child(
+        let mut heading = line().min_h(48.0).child(
             group(
                 &item.playlist,
                 open,
@@ -468,11 +468,13 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
                 Tone::Neutral,
             ));
         }
-        body = body.child(heading.child(muted(format!("{} matched", item.matched))));
+        let mut group_card =
+            card().child(heading.child(muted(format!("{} matched", item.matched))));
         if !open {
+            body = body.child(group_card);
             continue;
         }
-        body = body.child(muted(format!(
+        group_card = group_card.child(muted(format!(
             "{} on YouTube Music · {} here",
             item.ytm_count, item.local_count
         )));
@@ -483,7 +485,7 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
                 .map(|t| t.video_id.clone())
                 .collect();
             let folder = item.playlist.clone();
-            body = body.child(
+            group_card = group_card.child(
                 line()
                     .child(label(format!("{missing} not downloaded")))
                     .child(action(
@@ -505,7 +507,7 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
         }
         for track in &item.missing_locally {
             let title = title(track.artist.as_deref(), track.title.as_deref());
-            body = body.child(
+            group_card = group_card.child(
                 line()
                     .child(badge("YouTube only", Tone::Neutral).w(96.0))
                     .child(link(
@@ -517,7 +519,7 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
             );
         }
         for track in &item.extra_locally {
-            body = body.child(
+            group_card = group_card.child(
                 line()
                     .child(badge("Only here", Tone::Neutral).w(96.0))
                     .child(label(title(
@@ -527,21 +529,22 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
             );
         }
         if missing == 0 && item.extra_locally.is_empty() {
-            body = body.child(line().child(badge("Same tracks", Tone::Ok)));
+            group_card = group_card.child(line().child(badge("Same tracks", Tone::Ok)));
         }
+        body = body.child(group_card);
     }
     body
 }
 
 fn job_line(job: &DownloadJob) -> El {
-    let (state, tone) = match job.state {
-        JobState::Running => ("Downloading", Tone::Neutral),
-        JobState::Done => ("Done", Tone::Ok),
-        JobState::Error => ("Failed", Tone::Danger),
+    let icon = match job.state {
+        JobState::Running => "sync",
+        JobState::Done => "check",
+        JobState::Error => "warning",
     };
     let mut row = line()
         .key(format!("ytm-job-{}", job.job_id))
-        .child(badge(state, tone))
+        .child(kit::icon(icon, 16.0, MUTED))
         .child(label(job.folder.as_str()));
     if !job.skipped.is_empty() {
         row = row.child(badge(
@@ -648,17 +651,13 @@ pub(super) fn view(s: &State, k: &Kit, overlays: &mut Vec<El>) -> (El, Option<El
         .owner
         .as_deref()
         .map_or(String::new(), |name| format!("{name} · "));
+    let summary = format!(
+        "{owner}{} · {} linked",
+        plural(status.discovered, "playlist"),
+        status.linked
+    );
     let footer = bar()
-        .child(
-            muted(state.busy.map(str::to_owned).unwrap_or_else(|| {
-                format!(
-                    "{owner}{} · {} linked",
-                    plural(status.discovered, "playlist"),
-                    status.linked
-                )
-            }))
-            .grow(1.0),
-        )
+        .child(muted(state.busy.unwrap_or("")).grow(1.0))
         .child(action("Rescan", "ytm-rescan", k, false, busy, |s| {
             act(
                 s,
@@ -668,25 +667,28 @@ pub(super) fn view(s: &State, k: &Kit, overlays: &mut Vec<El>) -> (El, Option<El
                 Some("Channel rescanned".into()),
             );
         }))
-        .child(action(
-            if state.busy == Some(REFRESHING) {
-                REFRESHING.into()
-            } else {
-                format!("Refresh {}", status.linked)
-            },
-            "ytm-refresh",
-            k,
-            true,
-            busy,
-            |s| {
-                act(
-                    s,
-                    REFRESHING,
-                    "/ytm/refresh",
-                    json!({}),
-                    Some("Playlists refreshed".into()),
-                );
-            },
-        ));
+        .child(
+            action(
+                if state.busy == Some(REFRESHING) {
+                    REFRESHING.into()
+                } else {
+                    format!("Refresh {}", status.linked)
+                },
+                "ytm-refresh",
+                k,
+                true,
+                busy,
+                |s| {
+                    act(
+                        s,
+                        REFRESHING,
+                        "/ytm/refresh",
+                        json!({}),
+                        Some("Playlists refreshed".into()),
+                    );
+                },
+            )
+            .help(summary),
+        );
     (body, Some(footer))
 }

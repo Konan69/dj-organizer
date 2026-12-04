@@ -276,7 +276,12 @@ fn mark_buttons(ids: Vec<String>, numbered: bool, key: &str, busy: bool, k: &Kit
 
 fn track_line(track: &StagedTrack, state: &Staging, k: &Kit) -> El {
     let title = track.title.as_deref().unwrap_or("Untitled");
-    let mut heading = bar().child(label(title));
+    let mut heading = bar().child(
+        text(title)
+            .font(TextStyle::new(14.0, 600.0))
+            .color(INK)
+            .truncate(),
+    );
     for flag in track
         .flags
         .as_deref()
@@ -370,18 +375,20 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             .map(|t| t.video_id.clone())
             .collect();
         let mut heading = line()
+            .min_h(48.0)
             .child(group_button(name, open, &key, k))
-            .child(badge(visible.len().to_string(), Tone::Neutral))
+            .child(muted(visible.len().to_string()))
             .child(el().grow(1.0));
         if !pending.is_empty() {
             heading = heading.child(mark_buttons(pending, true, &key, busy, k));
         }
-        body = body.child(heading);
+        let mut group_card = card().child(heading);
         if open {
             for track in visible {
-                body = body.child(track_line(track, state, k));
+                group_card = group_card.child(track_line(track, state, k));
             }
         }
+        body = body.child(group_card);
     }
     if state.groups.is_none() {
         body = body.child(wait());

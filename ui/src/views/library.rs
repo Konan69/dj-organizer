@@ -1,12 +1,22 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableState, TableStyle, TextInput};
+use rune::{
+    Align, Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row,
+    text,
+};
+use rune_kit::{
+    Cell, Kit, ScrollBar, ScrollBarStyle, Select, SelectAppearance, SortDir, Table, TableColumn,
+    TableState, TableStyle, TextInput,
+};
 use serde_json::{Value, json};
 
 use crate::api::{Api, Id, LibraryState, Track, TrackFacts};
-use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, button, keys, player};
+use crate::views::{modals, set};
+use crate::{
+    ACCENT, BG, CONTROL, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab, WARN, button,
+    clickable, keys, kit, player,
+};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Collection {
@@ -24,6 +34,27 @@ enum Picker {
     Copy,
     Move,
 }
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    Compact,
+    #[default]
+    List,
+    Grid,
+}
+
+const SORTS: [(&str, &str, SortDir); 8] = [
+    ("artist", "By artist", SortDir::Ascending),
+    ("title", "By title", SortDir::Ascending),
+    ("duration", "By length", SortDir::Descending),
+    ("key", "By key", SortDir::Ascending),
+    ("bpm", "By BPM", SortDir::Ascending),
+    ("bitrate", "By quality", SortDir::Descending),
+    ("size", "By file size", SortDir::Descending),
+    ("added_at", "By date added", SortDir::Descending),
+];
+
+const QUALITY: [&str; 3] = ["Any quality", "Lossless only", "Compressed only"];
 
 #[derive(Clone)]
 struct Membership {
@@ -44,6 +75,10 @@ pub struct Library {
     collection: Collection,
     search: TextEdit,
     table: TableState,
+    mode: Mode,
+    grid_columns: usize,
+    sort_open: bool,
+    quality_open: bool,
     rows: Vec<(usize, String)>,
     playlist_names: HashMap<Id, String>,
     filters: Filters,
@@ -61,6 +96,10 @@ impl Default for Library {
             collection: Collection::All,
             search: TextEdit::default(),
             table,
+            mode: Mode::List,
+            grid_columns: 5,
+            sort_open: false,
+            quality_open: false,
             rows: Vec::new(),
             playlist_names: HashMap::new(),
             filters: Filters::default(),
@@ -136,6 +175,9 @@ impl Library {
                     (track.duration.unwrap_or(0.0) * 1000.0) as i64,
                     String::new(),
                 ),
+                "bitrate" => (false, track.bitrate.unwrap_or_default(), String::new()),
+                "size" => (false, track.size.unwrap_or_default(), String::new()),
+                "added_at" => (false, track.added_at.unwrap_or_default(), String::new()),
                 "key" => {
                     let key = fact.and_then(|f| keys::parse(f.key.as_deref()));
                     (
@@ -339,10 +381,123 @@ fn stage(s: &mut State, restore: bool) {
     }
 }
 
+fn track_tags(track: &Track) -> Vec<El> {
+    let mut tags = Vec::new();
+    if track.ext != "m4a" {
+        tags.push(kit::format_badge(&track.ext));
+    }
+    if track.pending_delete {
+        tags.push(kit::chip("Deleting", kit::Tone::Danger));
+    }
+    tags
+}
+
+fn track_title(s: &State, track: &Track, compact: bool) -> El {
+    let color = if s.player.id == Some(track.id) {
+        ACCENT
+    } else if track.pending_delete {
+        MUTED
+    } else {
+        INK
+    };
+    let mut title = row().shrink().gap(8.0).center_y().child(
+        text(track.name())
+            .font(TextStyle::new(if compact { 14.0 } else { 15.0 }, 600.0))
+            .color(color)
+            .truncate()
+            .shrink(),
+    );
+    if track.favorite != 0 {
+        title = title.child(kit::icon("starFill", 14.0, SECONDARY));
+    }
+    title.children(track_tags(track))
+}
+
+fn track_play(s: &State, track: &Track, size: f32, compact: bool) -> El {
+    let id = track.id;
+    let playing = s.player.is_playing(id);
+    let icon = if playing { "pause" } else { "play" };
+    let art = if compact {
+        el().size(size, size)
+            .center()
+            .radius(6.0)
+            .fill(if playing { ACCENT } else { CONTROL })
+            .child(kit::icon(icon, 18.0, INK))
+    } else {
+        let overlay = el()
+            .absolute(0.0, 0.0)
+            .size(size, size)
+            .radius(6.0)
+            .center()
+            .fill(BG.alpha(0.55))
+            .hover_passes_below()
+            .group_opacity(if playing { 1.0 } else { 0.0 }, 1.0)
+            .child(kit::icon(icon, 18.0, INK));
+        el().size(size, size)
+            .hover_group()
+            .child(kit::cover(s, id, size))
+            .child(overlay)
+    };
+    clickable(
+        art.opacity(if track.pending_delete { 0.45 } else { 1.0 }),
+        format!(
+            "{} {}",
+            if playing { "Pause" } else { "Play" },
+            track.name()
+        ),
+        format!("play-{id}"),
+        move |s| s.player.play_or_toggle(id),
+    )
+}
+
+fn track_add(s: &State, track: &Track) -> El {
+    let id = track.id;
+    let added = set::contains_track(s, id);
+    let ready = set::can_switch(s);
+    let button = el()
+        .size(32.0, 32.0)
+        .center()
+        .radius(8.0)
+        .border(
+            1.0,
+            if added {
+                ACCENT.alpha(0.6)
+            } else {
+                Color::WHITE.alpha(0.15)
+            },
+        )
+        .fill(if added {
+            ACCENT.alpha(0.16)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(kit::icon(
+            if added { "check" } else { "plus" },
+            18.0,
+            if added { ACCENT } else { SECONDARY },
+        ));
+    if added || !ready {
+        button.label(if added { "In your set" } else { "Add to set" })
+    } else {
+        clickable(
+            button.hover_fill(RAISED),
+            format!("Add {} to the set", track.name()),
+            format!("add-to-set-{id}"),
+            move |s| set::add_track(s, id),
+        )
+    }
+}
+
 fn table(s: &State, k: &Kit) -> El {
     let mut style = TableStyle::from_kit(k);
-    style.row_height = 64.0;
+    let compact = s.library.mode == Mode::Compact;
+    style.row_height = if compact { 40.0 } else { 64.0 };
     style.header_height = 40.0;
+    style.cell_pad = 8.0;
+    style.header_font = TextStyle::new(12.0, 550.0);
+    style.header_text = MUTED;
+    style.rule = Color::TRANSPARENT;
+    style.selected = ACCENT.alpha(0.16);
     let mut table = Table::new(
         |s: &State| &s.library.table,
         |s: &mut State| &mut s.library.table,
@@ -351,112 +506,135 @@ fn table(s: &State, k: &Kit) -> El {
     )
     .name("Tracks")
     .style(style)
+    .cursor_outline(false)
+    .virtual_overscan(0.5, 0.25)
+    .scroll_bar_styled(library_scrollbar(k))
     .scroll_wide(true)
-    .column(TableColumn::new("play", " ").width(58.0).resizable(false))
     .column(
-        TableColumn::new("title", "Track")
-            .flex(1.5)
-            .min(136.0)
-            .sortable(),
+        TableColumn::new("play", " ")
+            .width(if compact { 48.0 } else { 64.0 })
+            .resizable(false),
     )
     .column(
-        TableColumn::new("artist", "Artist")
+        TableColumn::new("track", " ")
             .flex(1.0)
-            .min(100.0)
-            .sortable(),
+            .min(136.0)
+            .resizable(false),
     );
     if !matches!(s.library.collection, Collection::Playlist(_)) {
         table = table.column(
             TableColumn::new("playlists", "Playlists")
-                .flex(1.0)
+                .flex(0.40)
                 .min(112.0)
-                .sortable(),
+                .resizable(false),
         );
     }
-    let k = k.clone();
+    let metric = s
+        .library
+        .table
+        .sort()
+        .map_or("duration", |(column, _)| match column {
+            "bitrate" => "bitrate",
+            "size" => "size",
+            _ => "duration",
+        });
     table
         .column(
-            TableColumn::new("duration", "Length")
-                .width(72.0)
-                .sortable(),
+            TableColumn::new(
+                metric,
+                match metric {
+                    "bitrate" => "Quality",
+                    "size" => "Size",
+                    _ => "Length",
+                },
+            )
+            .width(72.0)
+            .align(Align::End)
+            .sortable()
+            .resizable(false),
         )
-        .column(TableColumn::new("key", "Key").width(70.0).sortable())
-        .column(TableColumn::new("bpm", "BPM").width(72.0).sortable())
         .column(
-            TableColumn::new("favorite", " ")
-                .width(54.0)
+            TableColumn::new("key", "Key")
+                .width(64.0)
+                .align(Align::Center)
+                .sortable()
                 .resizable(false),
         )
-        .cell({
-            let k = k.clone();
-            move |s: &State, i, column| {
-                let t = track_at(s, i);
-                let id = t.id;
-                let facts = s.facts.get(&id);
-                match column {
-                    "play" => {
-                        let playing = s.player.is_playing(id);
-                        let label = if playing { "Pause" } else { "Play" };
+        .column(
+            TableColumn::new("bpm", "BPM")
+                .width(68.0)
+                .align(Align::End)
+                .sortable()
+                .resizable(false),
+        )
+        .column(TableColumn::new("add", " ").width(126.0).resizable(false))
+        .cell(move |s: &State, i, column| {
+            let track = track_at(s, i);
+            let facts = s.facts.get(&track.id);
+            match column {
+                "play" => Cell::el(track_play(
+                    s,
+                    track,
+                    if compact { 28.0 } else { 48.0 },
+                    compact,
+                )),
+                "track" => {
+                    let title = track_title(s, track, compact);
+                    let artist = track.artist.as_deref().map(|artist| {
+                        text(artist)
+                            .font(TextStyle::new(13.0, 500.0))
+                            .color(MUTED)
+                            .min_w(0.0)
+                            .truncate()
+                    });
+                    if compact {
                         Cell::el(
-                            button(
-                                if playing { "Ⅱ" } else { "▶" },
-                                format!("play-{id}"),
-                                &k,
-                                move |s| s.player.play_or_toggle(id),
-                            )
-                            .label(format!("{label} {}", t.name()))
-                            .size(40.0, 40.0),
+                            row()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(12.0)
+                                .child(title)
+                                .children(artist),
                         )
-                    }
-                    "title" => Cell::text(t.name()),
-                    "artist" => Cell::text(t.artist.as_deref().unwrap_or("—")).muted(),
-                    "playlists" => {
-                        let label = playlist_text(t, &s.library.playlist_names);
-                        Cell::text(if label.is_empty() {
-                            "—".into()
-                        } else {
-                            label
-                        })
-                        .muted()
-                    }
-                    "duration" => Cell::text(player::time(t.duration.unwrap_or(0.0)))
-                        .mono()
-                        .muted(),
-                    "key" => match facts.and_then(|f| keys::parse(f.key.as_deref())) {
-                        Some(key) => Cell::text(key.label()).color(key.color()),
-                        None => Cell::text("—").muted(),
-                    },
-                    "bpm" => Cell::text(
-                        facts
-                            .and_then(|f| f.bpm)
-                            .map_or("—".into(), |v| format!("{v}")),
-                    )
-                    .mono()
-                    .muted(),
-                    _ => {
-                        let starred = t.favorite != 0;
-                        Cell::el(
-                            button(
-                                if starred { "★" } else { "☆" },
-                                format!("favorite-{id}"),
-                                &k,
-                                move |s| {
-                                    mutate(s, move |api| {
-                                        api.post(
-                                            &format!("/track/{id}/favorite"),
-                                            json!({ "on": !starred }),
-                                        )
-                                    });
-                                },
-                            )
-                            .label(if starred {
-                                "Remove favourite"
-                            } else {
-                                "Favourite"
-                            }),
-                        )
+                    } else {
+                        Cell::el(col().min_w(0.0).gap(2.0).child(title).children(artist))
                     }
                 }
+                "playlists" => {
+                    let label = playlist_text(track, &s.library.playlist_names);
+                    Cell::text(if label.is_empty() {
+                        "—".into()
+                    } else {
+                        label
+                    })
+                    .muted()
+                }
+                "duration" => Cell::el(
+                    text(player::time(track.duration.unwrap_or(0.0)))
+                        .font(TextStyle::new(14.0, 500.0))
+                        .color(SECONDARY),
+                ),
+                "bitrate" => {
+                    Cell::text(track.bitrate.map_or("—".into(), |v| format!("{v}k"))).muted()
+                }
+                "size" => Cell::text(track.size.map_or("—".into(), |v| {
+                    if v >= 1 << 20 {
+                        format!("{:.0} MB", v as f64 / 1048576.0)
+                    } else {
+                        format!("{:.0} KB", v as f64 / 1024.0)
+                    }
+                }))
+                .muted(),
+                "key" => Cell::el(kit::key_badge(
+                    facts.and_then(|f| f.key.as_deref()),
+                    compact,
+                )),
+                "bpm" => Cell::el(
+                    text(keys::bpm(facts.and_then(|f| f.bpm)))
+                        .font(TextStyle::new(14.0, 550.0))
+                        .color(INK),
+                ),
+                _ => Cell::el(track_add(s, track)),
             }
         })
         .on_sort(|s: &mut State, _, _, _| s.refresh_rows())
@@ -465,9 +643,151 @@ fn table(s: &State, k: &Kit) -> El {
                 s.player.play(id);
             }
         })
-        .build(s, &k)
+        .build(s, k)
+        .child(
+            el().pin(Some(0.0), Some(39.0), Some(0.0), None)
+                .h(1.0)
+                .fill(LINE)
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .absolute(if compact { 48.0 } else { 64.0 }, 0.0)
+                .h(40.0)
+                .px(8.0)
+                .gap(16.0)
+                .center_y()
+                .children(
+                    [("title", "Title"), ("artist", "Artist")].map(|(key, label)| {
+                        let active = s
+                            .library
+                            .table
+                            .sort()
+                            .is_some_and(|(column, _)| column == key);
+                        clickable(
+                            row()
+                                .center_y()
+                                .gap(4.0)
+                                .child(
+                                    text(label)
+                                        .font(TextStyle::new(
+                                            12.0,
+                                            if active { 700.0 } else { 550.0 },
+                                        ))
+                                        .color(if active { INK } else { MUTED }),
+                                )
+                                .children(active.then(|| {
+                                    kit::icon("chevronDown", 14.0, INK).rotate(
+                                        if s.library.table.sort() == Some((key, SortDir::Ascending))
+                                        {
+                                            std::f32::consts::PI
+                                        } else {
+                                            0.0
+                                        },
+                                    )
+                                })),
+                            label,
+                            format!("sort-column-{key}"),
+                            move |s| {
+                                let dir =
+                                    if s.library.table.sort() == Some((key, SortDir::Ascending)) {
+                                        SortDir::Descending
+                                    } else {
+                                        SortDir::Ascending
+                                    };
+                                s.library.table.set_sort(key, dir);
+                                s.refresh_rows();
+                            },
+                        )
+                    }),
+                ),
+        )
         .grow(1.0)
         .min_h(0.0)
+}
+
+fn grid(s: &State) -> El {
+    let columns = s.library.grid_columns;
+    let rows = s.library.rows.len().div_ceil(columns);
+    col()
+        .key("track-grid")
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .on_layout(|s: &mut State, [_, _, width, _]| {
+            s.library.grid_columns = ((width - 8.0) / 184.0).floor().max(1.0) as usize;
+        })
+        .child(
+            col()
+                .key("grid-rows")
+                .growth(GrowthSpec::default())
+                .virtual_overscan(0.5, 0.25)
+                .virtual_rows(
+                    rows,
+                    266.0,
+                    move |_: &State, i| format!("grid-row-{columns}-{i}").into(),
+                    move |s: &State, index| {
+                        let mut items = row().gap(8.0).px(8.0).py(6.0);
+                        for i in index * columns..((index + 1) * columns).min(s.library.rows.len())
+                        {
+                            let track = track_at(s, i);
+                            let id = track.id;
+                            let facts = s.facts.get(&id);
+                            let selected = s
+                                .library
+                                .table
+                                .selected()
+                                .any(|value| value == s.library.rows[i].1);
+                            items = items.child(clickable(
+                                col()
+                                    .w(176.0)
+                                    .gap(5.0)
+                                    .radius(6.0)
+                                    .fill(if selected {
+                                        ACCENT.alpha(0.16)
+                                    } else {
+                                        Color::TRANSPARENT
+                                    })
+                                    .child(track_play(s, track, 176.0, false))
+                                    .child(track_add(s, track).absolute(134.0, 8.0))
+                                    .child(track_title(s, track, false))
+                                    .child(
+                                        text(track.artist.as_deref().unwrap_or(""))
+                                            .font(TextStyle::new(13.0, 500.0))
+                                            .color(MUTED)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        row()
+                                            .center_y()
+                                            .gap(8.0)
+                                            .child(kit::key_badge(
+                                                facts.and_then(|f| f.key.as_deref()),
+                                                true,
+                                            ))
+                                            .child(
+                                                text(keys::bpm(facts.and_then(|f| f.bpm)))
+                                                    .font(TextStyle::new(13.0, 550.0))
+                                                    .color(INK),
+                                            )
+                                            .child(el().grow(1.0))
+                                            .child(
+                                                text(player::time(track.duration.unwrap_or(0.0)))
+                                                    .font(TextStyle::new(13.0, 500.0))
+                                                    .color(MUTED),
+                                            ),
+                                    ),
+                                track.name(),
+                                format!("grid-track-{id}"),
+                                move |s| {
+                                    s.library.table.clear_selection();
+                                    s.library.table.select(id.to_string());
+                                },
+                            ));
+                        }
+                        items
+                    },
+                ),
+        )
 }
 
 fn rail_item(
@@ -479,85 +799,113 @@ fn rail_item(
     label: &str,
     count: usize,
 ) -> El {
-    k.interactive(
+    let active = s.library.collection == dest;
+    let color = if active {
+        ACCENT
+    } else {
+        match dest {
+            Collection::Unfiled => WARN,
+            Collection::Pending => rune::oklch(0.78, 0.15, 10.0),
+            _ => MUTED,
+        }
+    };
+    k.interactive(clickable(
         row()
-            .key(key)
-            .label(label)
-            .role("button")
-            .focusable(true)
             .h(36.0)
-            .px(10.0)
+            .pl(10.0)
+            .pr(8.0)
             .gap(10.0)
             .center_y()
-            .radius(6.0)
-            .fill(if s.library.collection == dest {
-                RAISED
-            } else {
-                SURFACE
-            })
+            .radius(8.0)
+            .fill(if active { CONTROL } else { SURFACE })
+            .child(kit::icon(icon, 18.0, if active { INK } else { MUTED }))
             .child(
-                text(icon)
-                    .color(if s.library.collection == dest {
-                        ACCENT
-                    } else {
-                        MUTED
-                    })
-                    .w(18.0),
+                text(label)
+                    .font(TextStyle::new(14.0, if active { 600.0 } else { 500.0 }))
+                    .color(if active { INK } else { SECONDARY })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
-            .child(text(label).color(INK).truncate().grow(1.0).min_w(0.0))
-            .child(text(count.to_string()).font(k.ty.text_small).color(MUTED))
-            .on_press(move |s: &mut State| {
-                s.library.collection = dest;
-                s.library.picker = None;
-                s.library.table.clear_selection();
-                s.refresh_rows();
-            }),
-    )
+            .children((count > 0 || dest == Collection::All).then(|| {
+                text(count.to_string())
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(color)
+            })),
+        label,
+        key,
+        move |s| {
+            s.library.collection = dest;
+            s.library.picker = None;
+            s.library.table.clear_selection();
+            s.refresh_rows();
+        },
+    ))
+}
+
+fn library_scrollbar(k: &Kit) -> ScrollBarStyle {
+    ScrollBarStyle::from_kit(k)
+        .always_visible()
+        .webkit_parts(12.0, 3.0, 0.0)
+        .thumb(rune::oklch(0.415, 0.004, 100.0))
 }
 
 fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     let n = &data.counts;
-    let mut nav = col().padding(10.0).gap(2.0).child(
-        text("Collections")
-            .font(k.ty.text_small_medium)
-            .color(MUTED)
+    let group = |label| {
+        row()
             .px(10.0)
-            .py(10.0),
-    );
+            .h(32.0)
+            .center_y()
+            .child(text(label).font(TextStyle::new(12.0, 600.0)).color(MUTED))
+    };
+    let mut nav = col()
+        .pl(10.0)
+        .pr(22.0)
+        .pt(12.0)
+        .pb(24.0)
+        .gap(2.0)
+        .child(group("Collections"));
     for (dest, key, icon, title, count) in [
-        (Collection::All, "all-tracks", "▤", "All tracks", n.tracks),
+        (
+            Collection::All,
+            "all-tracks",
+            "library",
+            "All tracks",
+            n.tracks,
+        ),
         (
             Collection::Favourites,
             "favourites",
-            "☆",
+            "star",
             "Favourites",
             n.favorites,
         ),
-        (Collection::Unfiled, "unfiled", "◇", "Unfiled", n.unfiled),
+        (
+            Collection::Unfiled,
+            "unfiled",
+            "folder",
+            "Unfiled",
+            n.unfiled,
+        ),
         (
             Collection::Pending,
             "pending-deletes",
-            "×",
+            "trash",
             "Pending deletes",
             n.pending_deletes,
         ),
     ] {
         nav = nav.child(rail_item(s, k, dest, key, icon, title, count));
     }
-    nav = nav.child(
-        text("Playlists")
-            .font(k.ty.text_small_medium)
-            .color(MUTED)
-            .px(10.0)
-            .py(10.0),
-    );
+    nav = nav.child(group("Playlists").mt(16.0));
     for p in &data.playlists {
         nav = nav.child(rail_item(
             s,
             k,
             Collection::Playlist(p.id),
             format!("playlist-{}", p.id),
-            if p.is_manual != 0 { "☆" } else { "≡" },
+            if p.is_manual != 0 { "star" } else { "playlist" },
             &p.name,
             p.count,
         ));
@@ -567,8 +915,10 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
         .w(260.0)
         .min_h(0.0)
         .fill(SURFACE)
+        .border_sides([0.0, 1.0, 0.0, 0.0], LINE)
         .scroll(ScrollSpec::default())
         .child(nav)
+        .scroll_bar_styled(library_scrollbar(k))
 }
 
 fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
@@ -612,7 +962,7 @@ fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
         )
 }
 
-fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>) -> El {
+fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &mut Vec<El>) -> El {
     let mut tools = row()
         .key("library-tools-row")
         .px(24.0)
@@ -620,73 +970,236 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>) -> El {
         .center_y()
         .gap(8.0);
     if selected.is_empty() {
+        let search = TextInput::new(&s.library.search)
+            .placeholder("Search")
+            .label("Search title, artist or folder")
+            .height(36.0)
+            .width(None)
+            .text_style(TextStyle::new(14.0, 500.0))
+            .plain()
+            .on_edit(|s: &mut State| &mut s.library.search)
+            .on_change(|s: &mut State, _| s.refresh_rows())
+            .on_key(|_: &mut State, e, tx| {
+                if e.key == Key::Escape {
+                    tx.blur();
+                    true
+                } else {
+                    false
+                }
+            })
+            .build(k)
+            .key("library-search")
+            .grow(1.0)
+            .min_w(0.0);
         tools = tools.child(
-            TextInput::new(&s.library.search)
-                .placeholder("Search")
-                .label("Search title, artist or folder")
-                .width(Some(250.0))
-                .on_edit(|s: &mut State| &mut s.library.search)
-                .on_change(|s: &mut State, _| s.refresh_rows())
-                .on_key(|_: &mut State, e, tx| {
-                    if e.key == Key::Escape {
-                        tx.blur();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .build(k)
-                .key("library-search"),
+            row()
+                .w(300.0)
+                .min_w(140.0)
+                .shrink()
+                .h(36.0)
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .radius(8.0)
+                .fill(RAISED)
+                .border(1.0, LINE)
+                .child(kit::icon("search", 16.0, MUTED))
+                .child(search)
+                .child(
+                    el().size(18.0, 18.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(CONTROL)
+                        .child(text("/").font(TextStyle::new(11.0, 500.0)).color(MUTED)),
+                ),
         );
         let f = &s.library.filters;
-        let duplicates = format!(
-            "Duplicates{}",
-            if data.counts.duplicates == 0 {
-                String::new()
-            } else {
-                format!("  {}", data.counts.duplicates)
-            }
-        );
-        for (label, key, active, toggle) in [
+        let mut pills = row().gap(8.0).center_y().mx(8.0);
+        for (label, key, count, active, toggle) in [
             (
-                duplicates.as_str(),
+                "Duplicates",
                 "filter-duplicates",
+                data.counts.duplicates,
                 f.duplicates,
                 (|f: &mut Filters| f.duplicates = !f.duplicates) as fn(&mut Filters),
             ),
-            ("In 2+ playlists", "filter-shared", f.shared, |f| {
+            ("In 2+ playlists", "filter-shared", 0, f.shared, |f| {
                 f.shared = !f.shared
             }),
-            ("Deleting", "filter-deleting", f.staged, |f| {
+            ("Deleting", "filter-deleting", 0, f.staged, |f| {
                 f.staged = !f.staged
             }),
         ] {
-            tools = tools.child(
-                button(label, key, k, move |s| {
+            let fill = if active {
+                ACCENT.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            };
+            let fg = if active { ACCENT } else { SECONDARY };
+            pills = pills.child(clickable(
+                row()
+                    .h(30.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(100.0)
+                    .fill(fill)
+                    .border(
+                        1.0,
+                        if active {
+                            ACCENT.alpha(0.6)
+                        } else {
+                            Color::WHITE.alpha(0.15)
+                        },
+                    )
+                    .child(text(label).font(TextStyle::new(13.0, 550.0)).color(fg))
+                    .children((count > 0).then(|| {
+                        text(count.to_string())
+                            .font(TextStyle::new(13.0, 550.0))
+                            .color(if active { ACCENT } else { MUTED })
+                    })),
+                label,
+                key,
+                move |s| {
                     toggle(&mut s.library.filters);
                     s.refresh_rows();
-                })
-                .fill(if active { RAISED } else { CONTROL }),
-            );
+                },
+            ));
         }
-        tools = tools.child(button(
-            match f.quality {
-                None => "Any quality",
-                Some(true) => "Lossless only",
-                Some(false) => "Compressed only",
-            },
-            "filter-quality",
-            k,
-            |s| {
-                let f = &mut s.library.filters;
-                f.quality = match f.quality {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-                s.refresh_rows();
-            },
-        ));
+        let formats = s
+            .library
+            .rows
+            .iter()
+            .filter(|(i, _)| data.tracks[*i].ext != "m4a")
+            .count();
+        if formats > 0 {
+            pills = pills.child(clickable(
+                kit::chip(&format!("{formats} webm"), kit::Tone::Warn),
+                "Open duplicates",
+                "filter-webm",
+                |s| {
+                    s.modal = Some(modals::Tool::Duplicates);
+                    modals::on_open(s, modals::Tool::Duplicates);
+                },
+            ));
+        }
+        let options = SORTS.map(|(_, label, _)| label);
+        let (column, dir) = s
+            .library
+            .table
+            .sort()
+            .unwrap_or(("artist", SortDir::Ascending));
+        let sort = SORTS
+            .iter()
+            .find(|(key, _, _)| *key == column)
+            .map_or(options[0], |(_, label, _)| *label);
+        let quality = match f.quality {
+            None => QUALITY[0],
+            Some(true) => QUALITY[1],
+            Some(false) => QUALITY[2],
+        };
+        tools = tools
+            .child(pills)
+            .child(
+                Select::new("filter-quality", &QUALITY)
+                    .current(Some(quality))
+                    .label("Quality")
+                    .appearance(SelectAppearance::Field)
+                    .width(150.0)
+                    .open(s.library.quality_open)
+                    .step_closed(true)
+                    .on_toggle(|s: &mut State| s.library.quality_open = !s.library.quality_open)
+                    .on_close(|s: &mut State| s.library.quality_open = false)
+                    .on_choose(|s: &mut State, label, _| {
+                        s.library.filters.quality = match label {
+                            "Lossless only" => Some(true),
+                            "Compressed only" => Some(false),
+                            _ => None,
+                        };
+                        s.library.quality_open = false;
+                        s.refresh_rows();
+                    })
+                    .build(k, layer)
+                    .h(30.0)
+                    .fill(RAISED)
+                    .border(1.0, LINE),
+            )
+            .children(
+                (f.duplicates || f.shared || f.staged || f.quality.is_some()).then(|| {
+                    clickable(
+                        row()
+                            .h(30.0)
+                            .gap(5.0)
+                            .center_y()
+                            .child(kit::icon("x", 14.0, MUTED))
+                            .child(text("Clear").font(TextStyle::new(13.0, 550.0)).color(MUTED)),
+                        "Clear filters",
+                        "clear-library-filters",
+                        |s| {
+                            s.library.filters = Filters::default();
+                            s.refresh_rows();
+                        },
+                    )
+                }),
+            )
+            .child(el().grow(1.0))
+            .child(
+                Select::new("library-sort", &options)
+                    .current(Some(sort))
+                    .label("Sort by")
+                    .appearance(SelectAppearance::Field)
+                    .width(130.0)
+                    .open(s.library.sort_open)
+                    .step_closed(true)
+                    .on_toggle(|s: &mut State| s.library.sort_open = !s.library.sort_open)
+                    .on_close(|s: &mut State| s.library.sort_open = false)
+                    .on_choose(|s: &mut State, label, _| {
+                        if let Some(&(key, _, dir)) =
+                            SORTS.iter().find(|(_, option, _)| *option == label)
+                        {
+                            s.library.table.set_sort(key, dir);
+                            s.refresh_rows();
+                        }
+                        s.library.sort_open = false;
+                    })
+                    .build(k, layer)
+                    .h(30.0)
+                    .fill(RAISED)
+                    .border(1.0, LINE),
+            )
+            .child(clickable(
+                el().size(28.0, 28.0)
+                    .center()
+                    .child(kit::icon("chevronDown", 16.0, MUTED).rotate(
+                        if dir == SortDir::Ascending {
+                            std::f32::consts::PI
+                        } else {
+                            0.0
+                        },
+                    )),
+                if dir == SortDir::Ascending {
+                    "Ascending — switch to descending"
+                } else {
+                    "Descending — switch to ascending"
+                },
+                "flip-library-sort",
+                |s| {
+                    let (column, dir) = s
+                        .library
+                        .table
+                        .sort()
+                        .unwrap_or(("artist", SortDir::Ascending));
+                    s.library.table.set_sort(
+                        column.to_owned(),
+                        if dir == SortDir::Ascending {
+                            SortDir::Descending
+                        } else {
+                            SortDir::Ascending
+                        },
+                    );
+                    s.refresh_rows();
+                },
+            ));
     } else {
         tools = tools
             .child(text(format!("{} selected", selected.len())).color(MUTED))
@@ -732,7 +1245,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>) -> El {
     tools
 }
 
-pub fn view(s: &State, k: &Kit) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let data = s.data.as_ref().expect("library loaded");
     let (title, total) = match s.library.collection {
         Collection::All => ("All tracks", data.counts.tracks),
@@ -746,6 +1259,56 @@ pub fn view(s: &State, k: &Kit) -> El {
             .map_or(("Playlist", 0), |p| (p.name.as_str(), p.count)),
     };
     let shown = s.library.rows.len();
+    let seconds = s
+        .library
+        .rows
+        .iter()
+        .filter_map(|(i, _)| data.tracks[*i].duration)
+        .sum::<f64>();
+    let count = if shown == total {
+        format!("{total} tracks")
+    } else {
+        format!("{shown} of {total} tracks")
+    };
+    let meta = if seconds > 0.0 {
+        format!("{count} · {}", crate::duration(seconds))
+    } else {
+        count
+    };
+    let mut modes = row()
+        .h(36.0)
+        .padding(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(8.0)
+        .fill(RAISED);
+    for (mode, label, icon) in [
+        (Mode::Compact, "Compact", "list"),
+        (Mode::List, "List", "rows"),
+        (Mode::Grid, "Grid", "grid"),
+    ] {
+        let active = s.library.mode == mode;
+        let fg = if active { INK } else { SECONDARY };
+        modes = modes.child(clickable(
+            row()
+                .h(30.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active {
+                    rune::oklch(0.415, 0.004, 100.0)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(if active { 1.0 } else { 0.0 }, Color::WHITE.alpha(0.15))
+                .child(kit::icon(icon, 16.0, fg))
+                .child(text(label).font(TextStyle::new(13.0, 550.0)).color(fg)),
+            label,
+            format!("library-mode-{label}"),
+            move |s| s.library.mode = mode,
+        ));
+    }
     let mut main = col()
         .grow(1.0)
         .min_w(0.0)
@@ -753,7 +1316,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(
             row()
                 .px(24.0)
-                .h(66.0)
+                .h(72.0)
                 .center_y()
                 .gap(12.0)
                 .child(
@@ -762,17 +1325,11 @@ pub fn view(s: &State, k: &Kit) -> El {
                         .color(INK)
                         .truncate(),
                 )
-                .child(
-                    text(if shown == total {
-                        format!("{total} tracks")
-                    } else {
-                        format!("{shown} of {total} tracks")
-                    })
-                    .font(k.ty.text_small)
-                    .color(MUTED),
-                ),
+                .child(text(meta).font(TextStyle::new(14.0, 500.0)).color(MUTED))
+                .child(el().grow(1.0))
+                .child(modes),
         )
-        .child(toolbar(s, k, data, s.library.selected()));
+        .child(toolbar(s, k, data, s.library.selected(), layer));
     if let Some(mode) = s.library.picker {
         main = main.child(picker(s, k, data, mode));
     }
@@ -785,6 +1342,8 @@ pub fn view(s: &State, k: &Kit) -> El {
             })
             .color(MUTED),
         )
+    } else if s.library.mode == Mode::Grid {
+        grid(s)
     } else {
         table(s, k)
     };
@@ -792,14 +1351,17 @@ pub fn view(s: &State, k: &Kit) -> El {
         .key("library")
         .min_h(0.0)
         .child(rail(s, k, data))
-        .child(main.child(content.grow(1.0).min_h(0.0)))
+        .child(main.child(content.grow(1.0).min_h(0.0).ml(16.0).mr(18.0)))
 }
 
 pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key != Key::Escape {
         return false;
     }
-    if s.modal.take().is_some() || std::mem::take(&mut s.menu) || s.library.picker.take().is_some()
+    if s.set_picker.take().is_some()
+        || s.modal.take().is_some()
+        || std::mem::take(&mut s.menu)
+        || s.library.picker.take().is_some()
     {
         return true;
     }

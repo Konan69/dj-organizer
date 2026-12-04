@@ -88,3 +88,11 @@ pub fn parse(raw: Option<&str>) -> Option<Camelot> {
     };
     Some(Camelot { number, major })
 }
+
+pub fn bpm(value: Option<f64>) -> String {
+    match value {
+        Some(value) if value > 0.0 && (value - value.round()).abs() < 0.05 => format!("{value:.0}"),
+        Some(value) if value > 0.0 => format!("{value:.1}"),
+        _ => "—".into(),
+    }
+}

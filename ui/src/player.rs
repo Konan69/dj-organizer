@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use rune::{El, Tx, Waker, col, el, row, text};
-use rune_kit::{Button, Kit, Slider};
+use rune::{El, TextStyle, Tx, Waker, col, el, row, text};
+use rune_kit::{Button, ControlSize, Kit, Slider};
 use rune_media::{Player, PlayerState};
 
-use crate::{CONTROL, INK, MUTED, SURFACE, State, api, keys};
+use crate::{ACCENT, CONTROL, INK, LINE, MUTED, SECONDARY, SURFACE, State, api, keys, kit};
 
 pub struct Preview {
     pub waker: Option<Waker>,
@@ -106,10 +106,12 @@ pub fn view(s: &State, k: &Kit) -> El {
         .and_then(|d| d.tracks.iter().find(|t| Some(t.id) == p.id));
     let label = track.map_or("Nothing playing", |t| t.name());
     let playing = p.id.is_some_and(|id| p.is_playing(id));
-    let mut now = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(text(label).color(INK).truncate());
+    let mut now = col().grow(1.0).min_w(0.0).child(
+        text(label)
+            .font(TextStyle::new(14.0, 600.0))
+            .color(INK)
+            .truncate(),
+    );
     if let Some(track) = track {
         now = now.child(
             text(track.artist.as_deref().unwrap_or("Unknown artist"))
@@ -121,18 +123,22 @@ pub fn view(s: &State, k: &Kit) -> El {
     let facts = p.id.and_then(|id| s.facts.get(&id));
     let mut playing_info = row()
         .center_y()
-        .gap(10.0)
-        .w(280.0)
+        .gap(12.0)
+        .w(320.0)
         .min_w(0.0)
-        .child(el().size(44.0, 44.0).radius(6.0).fill(CONTROL))
+        .child(track.map_or_else(
+            || el().size(44.0, 44.0).radius(6.0).fill(CONTROL),
+            |t| kit::cover(s, t.id, 44.0),
+        ))
         .child(now);
-    if let Some(facts) = facts {
-        if let Some(key) = keys::parse(facts.key.as_deref()) {
-            playing_info = playing_info.child(text(key.label()).color(key.color()));
-        }
-        if let Some(bpm) = facts.bpm {
-            playing_info = playing_info.child(text(format!("{bpm} BPM")).color(MUTED));
-        }
+    if track.is_some() {
+        playing_info = playing_info
+            .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), true))
+            .child(
+                text(format!("{} BPM", keys::bpm(facts.and_then(|f| f.bpm))))
+                    .font(TextStyle::new(13.0, 500.0))
+                    .color(SECONDARY),
+            );
     }
 
     let duration = p.duration;
@@ -151,61 +157,111 @@ pub fn view(s: &State, k: &Kit) -> El {
             }
         })
         .build(k);
+    let mut volume_style = k.clone();
+    volume_style.c.knob = ACCENT;
+    volume_style.c.layer_03 = CONTROL;
     let volume = Slider::new("preview-volume", p.volume)
         .label("Preview volume")
         .hide_label()
         .range(0.0..=1.0)
         .step(0.01)
-        .width(86.0)
+        .width(124.0)
+        .control_size(ControlSize::Small)
         .on_change(|s: &mut State, volume, _| {
             s.player.volume = volume;
             if let Some(clip) = &s.player.clip {
                 clip.set_volume(volume);
             }
         })
-        .build(k);
+        .build(&volume_style);
     let toggle_label = if playing {
         "Pause preview"
     } else {
         "Play preview"
     };
-    let play_icon = if playing { "Ⅱ" } else { "▶" };
+    let play_icon = if playing { "pause" } else { "play" };
     let idle = p.id.is_none();
-    let toggle = Button::new(toggle_label)
-        .label_with(move |font, _| {
-            text(play_icon)
-                .font(font)
-                .color(if idle { MUTED } else { SURFACE })
-        })
-        .disabled(idle)
-        .on_press(|s: &mut State| s.player.toggle())
-        .build(k)
-        .key("preview-toggle")
-        .size(44.0, 44.0)
-        .radius(22.0)
-        .fill(if idle { CONTROL } else { INK });
+    let toggle = if idle {
+        el().role("button")
+            .label(toggle_label)
+            .disabled(true)
+            .key("preview-toggle")
+            .size(44.0, 44.0)
+            .fill(CONTROL)
+            .center()
+            .radius(22.0)
+            .child(kit::icon(play_icon, 18.0, SECONDARY))
+    } else {
+        Button::new(toggle_label)
+            .label_with(move |_, _| kit::icon(play_icon, 18.0, SURFACE))
+            .on_press(|s: &mut State| s.player.toggle())
+            .build(k)
+            .key("preview-toggle")
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(INK)
+    };
     let mut player = row()
         .key("player")
         .h(72.0)
         .fill(SURFACE)
-        .px(16.0)
-        .gap(14.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], LINE)
+        .pl(12.0)
+        .pr(20.0)
+        .gap(24.0)
         .center_y()
         .child(playing_info)
-        .child(toggle)
-        .child(text(time(p.position)).font(k.ty.mono).color(MUTED))
+        .child(
+            row().center_y().gap(6.0).child(toggle).child(
+                el().size(38.0, 38.0)
+                    .center()
+                    .role("button")
+                    .label("Visualize")
+                    .child(kit::icon("visualize", 18.0, SECONDARY)),
+            ),
+        )
         .child(
             row()
-                .key("seek-slot")
                 .grow(1.0)
                 .min_w(0.0)
-                .clip_soft(0.0)
-                .on_layout(|s: &mut State, [_, _, width, _]| s.player.seek_width = width)
-                .child(seek),
+                .gap(12.0)
+                .center_y()
+                .child(
+                    el().w(40.0).center().child(
+                        text(time(p.position))
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(MUTED),
+                    ),
+                )
+                .child(
+                    row()
+                        .key("seek-slot")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_soft(0.0)
+                        .on_layout(|s: &mut State, [_, _, width, _]| s.player.seek_width = width)
+                        .child(if idle {
+                            el().w_full().h(4.0).radius(4.0).fill(CONTROL)
+                        } else {
+                            seek
+                        }),
+                )
+                .child(
+                    el().w(40.0).center().child(
+                        text(time(duration))
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(MUTED),
+                    ),
+                ),
         )
-        .child(text(time(duration)).font(k.ty.mono).color(MUTED))
-        .child(text("Volume").font(k.ty.text_small).color(MUTED))
-        .child(volume);
+        .child(
+            row()
+                .w(150.0)
+                .center_y()
+                .gap(8.0)
+                .child(kit::icon("volume", 18.0, MUTED))
+                .child(volume),
+        );
     if let Some(PlayerState::Failed(error)) = &p.status {
         player = player.child(
             text(error)
