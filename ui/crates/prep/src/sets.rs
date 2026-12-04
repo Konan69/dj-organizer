@@ -1,51 +1,47 @@
 use anyhow::{Result, anyhow, ensure};
 use dj_core::model::TrackId;
 use dj_store::Store;
+use icu_collator::Collator;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+use crate::Transition;
 
 const SETS_KEY: &str = "prep_sets_v1";
 const LEGACY_KEY: &str = "prep_draft_v1";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Draft {
+#[serde(rename_all = "camelCase", default)]
+pub struct Draft {
+    #[serde(skip)]
+    pub set_id: String,
+    #[serde(skip)]
+    pub name: String,
     pub revision: u64,
     pub track_ids: Vec<TrackId>,
     pub notes: String,
     pub seed_track_id: Option<TrackId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transitions: Option<BTreeMap<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub track_notes: Option<BTreeMap<String, String>>,
+    pub transitions: BTreeMap<String, Transition>,
+    pub track_notes: BTreeMap<TrackId, String>,
 }
 
 impl Draft {
-    fn empty() -> Self {
-        Self {
-            transitions: Some(BTreeMap::new()),
-            track_notes: Some(BTreeMap::new()),
-            ..Self::default()
-        }
-    }
-
-    fn full(mut self) -> Self {
-        self.transitions.get_or_insert_default();
-        self.track_notes.get_or_insert_default();
-        self
+    pub fn seed(&self) -> Option<TrackId> {
+        self.seed_track_id
+            .filter(|id| self.track_ids.contains(id))
+            .or_else(|| self.track_ids.last().copied())
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SavedSet {
+struct SavedSet {
     id: String,
-    pub name: String,
+    name: String,
     updated_at: u64,
-    pub draft: Draft,
+    draft: Draft,
 }
 
 impl SavedSet {
@@ -58,26 +54,40 @@ impl SavedSet {
         }
     }
 
-    pub fn document(&self, full: bool) -> Value {
-        let mut doc = if full {
-            json!(self.draft.clone().full())
-        } else {
-            json!(self.draft)
-        };
-        doc["setId"] = json!(self.id);
-        doc["name"] = json!(self.name);
-        doc
+    fn draft(&self) -> Draft {
+        Draft {
+            set_id: self.id.clone(),
+            name: self.name.clone(),
+            ..self.draft.clone()
+        }
     }
 
-    fn summary(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "trackCount": self.draft.track_ids.len(),
-            "updatedAt": self.updated_at})
+    fn summary(&self) -> SetSummary {
+        SetSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            track_count: self.draft.track_ids.len(),
+            updated_at: self.updated_at,
+        }
     }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct SetSummary {
+    pub id: String,
+    pub name: String,
+    pub track_count: usize,
+    pub updated_at: u64,
+}
+
+pub struct OpenedSet {
+    pub draft: Draft,
+    pub sets: Option<Vec<SetSummary>>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Registry {
+pub struct Registry {
     version: u8,
     active_set_id: String,
     sets: Vec<SavedSet>,
@@ -92,16 +102,10 @@ impl Registry {
         {
             return Ok(saved);
         }
-
         let draft = store
             .meta_get(LEGACY_KEY)?
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|raw| {
-                let mut draft = json!(Draft::empty());
-                draft.as_object_mut()?.extend(raw.as_object()?.clone());
-                serde_json::from_value(draft).ok()
-            })
-            .unwrap_or_else(Draft::empty);
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let first = SavedSet::new("My first set".to_owned(), draft);
         let registry = Self {
             version: 1,
@@ -116,65 +120,64 @@ impl Registry {
         store.meta_set(SETS_KEY, &serde_json::to_string(self)?)
     }
 
-    fn index(&self, id: Option<&str>) -> Result<usize> {
-        let id = id
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&self.active_set_id);
+    fn index(&self, id: &str) -> Result<usize> {
         self.sets
             .iter()
             .position(|set| set.id == id)
             .ok_or_else(|| anyhow!("Set not found."))
     }
 
-    pub fn get(&self, id: Option<&str>) -> Result<&SavedSet> {
-        Ok(&self.sets[self.index(id)?])
+    pub fn draft(&self, id: Option<&str>) -> Result<Draft> {
+        Ok(self.sets[self.index(id.unwrap_or(&self.active_set_id))?].draft())
     }
 
-    pub fn get_named(&self, name: &str) -> Result<&SavedSet> {
-        if name.is_empty() {
-            return self.get(None);
-        }
-        self.get(Some(name)).or_else(|_| {
-            self.sets
-                .iter()
-                .find(|set| set.name == name)
-                .ok_or_else(|| anyhow!("Set not found."))
-        })
-    }
-
-    pub fn list(&self) -> Value {
-        let mut sorted: Vec<_> = self.sets.iter().collect();
-        sorted.sort_by(|a, b| {
+    pub fn list(&self) -> Vec<SetSummary> {
+        let collator = Collator::try_new(Default::default(), Default::default())
+            .expect("compiled collation data");
+        let mut sets: Vec<_> = self.sets.iter().map(SavedSet::summary).collect();
+        sets.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| collator.compare(&a.name, &b.name))
         });
-        let sets: Vec<_> = sorted.into_iter().map(SavedSet::summary).collect();
-        json!({"sets": sets, "activeSetId": self.active_set_id})
+        sets
     }
 
-    pub fn save(&mut self, store: &Store, name: &str, doc: Value) -> Result<Value> {
-        let target = match doc.get("setId").and_then(Value::as_str) {
-            Some(id) => self.get(Some(id))?,
-            None => self.get_named(name)?,
-        };
-        let mut draft: Draft = serde_json::from_value(doc)?;
-        if draft.revision != target.draft.revision {
-            return Ok(conflict(target, "saving"));
-        }
+    pub fn save(&mut self, store: &Store, mut draft: Draft) -> Result<Draft> {
+        let index = self.index(&draft.set_id)?;
+        let target = &mut self.sets[index];
+        ensure!(
+            draft.revision == target.draft.revision,
+            "This set changed in another tab. Reload before saving."
+        );
+        ensure!(
+            draft.track_ids.len() <= 500,
+            "A set can contain at most 500 tracks."
+        );
+        ensure!(
+            draft.notes.encode_utf16().count() <= 20_000,
+            "Set notes are too long."
+        );
         for &id in draft.track_ids.iter().chain(draft.seed_track_id.iter()) {
             ensure!(
                 store.track(id)?.is_some(),
                 "A selected track no longer exists. Reload your library."
             );
         }
-
-        let index = self.index(Some(&target.id))?;
         draft.revision += 1;
-        self.sets[index].draft = draft;
-        self.sets[index].updated_at = now();
+        target.draft = draft;
+        target.updated_at = now();
         self.write(store)?;
-        Ok(self.sets[index].document(false))
+        Ok(self.sets[index].draft())
+    }
+
+    fn source(&self, (id, revision): (&str, u64)) -> Result<&Draft> {
+        let draft = &self.sets[self.index(id)?].draft;
+        ensure!(
+            draft.revision == revision,
+            "This set changed in another tab. Reload before switching."
+        );
+        Ok(draft)
     }
 
     pub fn create(
@@ -182,77 +185,56 @@ impl Registry {
         store: &Store,
         name: &str,
         from_current: bool,
-        set_id: Option<&str>,
-        revision: Option<u64>,
-    ) -> Result<Value> {
-        let source = self.get(set_id)?;
-        if revision.is_some_and(|revision| revision != source.draft.revision) {
-            return Ok(conflict(source, "switching"));
-        }
+        source: (&str, u64),
+    ) -> Result<OpenedSet> {
+        let source = self.source(source)?;
         let draft = if from_current {
             Draft {
                 revision: 0,
-                ..source.draft.clone()
+                ..source.clone()
             }
         } else {
-            Draft::empty()
+            Draft::default()
         };
         let set = SavedSet::new(clean_name(name)?, draft);
-        let doc = set.document(true);
+        let draft = set.draft();
         self.active_set_id.clone_from(&set.id);
         self.sets.push(set);
         self.write(store)?;
-        let mut result = self.list();
-        result["draft"] = doc;
-        Ok(result)
+        Ok(OpenedSet {
+            draft,
+            sets: Some(self.list()),
+        })
     }
 
-    pub fn open(
-        &mut self,
-        store: &Store,
-        id: &str,
-        set_id: Option<&str>,
-        revision: Option<u64>,
-    ) -> Result<Value> {
-        if let Some(revision) = revision {
-            let source = self.get(set_id)?;
-            if revision != source.draft.revision {
-                return Ok(conflict(source, "switching"));
-            }
-        }
-        let target = self.get(Some(id))?;
-        let doc = target.document(true);
-        self.active_set_id = target.id.clone();
+    pub fn open(&mut self, store: &Store, id: &str, source: (&str, u64)) -> Result<OpenedSet> {
+        self.source(source)?;
+        let draft = self.draft(Some(id))?;
+        self.active_set_id = id.into();
         self.write(store)?;
-        Ok(json!({"draft": doc, "activeSetId": self.active_set_id}))
+        Ok(OpenedSet { draft, sets: None })
     }
 
-    pub fn rename(&mut self, store: &Store, id: &str, name: &str) -> Result<Value> {
-        let index = self.index(Some(id))?;
+    pub fn rename(&mut self, store: &Store, id: &str, name: &str) -> Result<SetSummary> {
+        let index = self.index(id)?;
         self.sets[index].name = clean_name(name)?;
         self.sets[index].updated_at = now();
         self.write(store)?;
-        Ok(json!({"set": self.sets[index].summary(), "activeSetId": self.active_set_id}))
+        Ok(self.sets[index].summary())
     }
 
-    pub fn delete(&mut self, store: &Store, id: &str) -> Result<Value> {
+    pub fn delete(&mut self, store: &Store, id: &str) -> Result<OpenedSet> {
         ensure!(self.sets.len() > 1, "Keep at least one saved set.");
-        let index = self.index(Some(id))?;
+        let index = self.index(id)?;
         if self.sets.remove(index).id == self.active_set_id {
             self.active_set_id.clone_from(&self.sets[0].id);
         }
         self.write(store)?;
-        let mut result = self.list();
-        result["draft"] = self.get(None)?.document(false);
-        Ok(result)
+        Ok(OpenedSet {
+            draft: self.draft(None)?,
+            sets: Some(self.list()),
+        })
     }
-}
-
-fn conflict(set: &SavedSet, operation: &str) -> Value {
-    json!({
-        "error": format!("This set changed in another tab. Reload before {operation}."),
-        "draft": set.document(false),
-    })
 }
 
 fn clean_name(name: &str) -> Result<String> {

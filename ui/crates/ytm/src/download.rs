@@ -1,181 +1,66 @@
+use crate::model::{
+    DownloadFailure, DownloadFile, DownloadJob, DownloadSkip, DownloadSource, JobState,
+};
 use anyhow::{Context, Result, bail, ensure};
-use dj_core::paths::{data_dir, wsl_to_windows};
+use dj_core::paths::{data_dir, library_dir, wsl_to_windows};
 use dj_store::Store;
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use indexmap::IndexMap;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::{Arc, LazyLock, Mutex, mpsc},
+    time::Duration,
 };
 
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Report {
-    downloaded: usize,
-    memberships_added: usize,
-    skipped: Vec<Skipped>,
-    failed: Vec<Failed>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Skipped {
-    video_id: String,
-    reason: &'static str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Failed {
-    video_id: String,
-    error: String,
-}
-
-struct Downloaded {
-    video_id: String,
-    playlist: String,
-    title: String,
-    path: PathBuf,
-}
-
-pub fn approved(store: &mut Store) -> Result<Report> {
-    let mut by_playlist: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut report = Report::default();
-    for row in store
-        .staged()?
-        .into_iter()
-        .filter(|r| r.status == "approved")
-    {
-        if let Some(playlist) = row.local_playlist {
-            by_playlist.entry(playlist).or_default().push(row.video_id);
-        } else {
-            report.failed.push(Failed {
-                video_id: row.video_id,
-                error: "missing local playlist".into(),
-            });
-        }
+fn destination(root: &Path, folder: &str) -> Result<PathBuf> {
+    ensure!(!folder.is_empty(), "folder required");
+    ensure!(
+        !folder
+            .split(['/', '\\'])
+            .any(|part| matches!(part, "." | "..")),
+        "folder must not contain . or .. path segments"
+    );
+    let name = Path::new(folder);
+    ensure!(
+        name.components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "download folder must be inside the tracks directory"
+    );
+    let mut path = root.to_owned();
+    for requested in name.iter() {
+        let matching = fs::read_dir(&path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                name.to_string_lossy().to_lowercase() == requested.to_string_lossy().to_lowercase()
+            })
+            .min_by_key(|name| name != requested);
+        path.push(matching.as_deref().unwrap_or(requested));
     }
-    if by_playlist.is_empty() {
-        return Ok(report);
-    }
-    let root = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("USERPROFILE").context("USERPROFILE missing")?)
-            .join("Music/tracks")
-    } else {
-        PathBuf::from("/mnt/c/Users/kixey/Music/tracks")
-    };
-    let cookies = data_dir().join("cookies/ytm-premium.txt");
-
-    let mut files = Vec::new();
-    for (playlist, ids) in by_playlist {
-        for id in ids {
-            match download_one(store, &id, &playlist, &root, &cookies) {
-                Ok(Ok(file)) => files.push(file),
-                Ok(Err(reason)) => {
-                    super::staging::add_flag(&store.conn, &id, "in-library")?;
-                    report.skipped.push(Skipped {
-                        video_id: id,
-                        reason,
-                    });
-                }
-                Err(error) => {
-                    let error = format!("{error:#}");
-                    let lower = error.to_ascii_lowercase();
-                    if lower.contains("video unavailable") || lower.contains("private video") {
-                        super::staging::add_flag(&store.conn, &id, "unavailable")?;
-                    } else if lower.contains("premium members") {
-                        super::staging::add_flag(&store.conn, &id, "premium")?;
-                    }
-                    report.failed.push(Failed {
-                        video_id: id,
-                        error,
-                    });
-                }
-            }
-        }
-    }
-    if !files.is_empty() {
-        store.scan(&root)?;
-        let tx = store.conn.transaction()?;
-        for file in files {
-            let path = wsl_to_windows(&file.path.to_string_lossy());
-            let indexed: Option<(i64, String, String)> = tx
-                .query_row(
-                    "SELECT id,path,content_hash FROM tracks
-                 WHERE missing=0 AND content_hash IS NOT NULL
-                   AND lower(replace(path,char(92),'/'))=lower(replace(?1,char(92),'/'))
-                 ORDER BY id LIMIT 1",
-                    [&path],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let Some((track_id, path, hash)) = indexed else {
-                report.failed.push(Failed {
-                    video_id: file.video_id,
-                    error: format!("download was not indexed: {path}"),
-                });
-                continue;
-            };
-            let now = super::now();
-            tx.execute(
-                "UPDATE tracks SET video_id=? WHERE id=?",
-                params![file.video_id, track_id],
-            )?;
-            tx.execute(
-                "INSERT INTO ops(at,kind,playlist,track_hash,track_path,track_label,payload,
-                    applied_rekordbox,applied_fs)
-                 VALUES(?1,'download_track',?2,?3,?4,?5,?6,?1,?1)",
-                params![
-                    now,
-                    file.playlist,
-                    hash,
-                    path,
-                    file.title,
-                    serde_json::json!({ "videoId": file.video_id }).to_string()
-                ],
-            )?;
-            report.memberships_added += super::staging::add_download_memberships(
-                &tx,
-                &file.playlist,
-                &file.video_id,
-                track_id,
-            )?;
-            report.downloaded += tx.execute(
-                "UPDATE ytm_staged SET status='downloaded' WHERE video_id=? AND status='approved'",
-                [&file.video_id],
-            )?;
-        }
-        tx.commit()?;
-    }
-    Ok(report)
+    Ok(path)
 }
 
 fn download_one(
-    store: &Store,
     id: &str,
-    playlist: &str,
-    root: &Path,
+    dir: &Path,
     cookies: &Path,
-) -> Result<Result<Downloaded, &'static str>> {
-    super::validate_video_id(id)?;
-    let exists: bool = store.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tracks WHERE video_id=?)",
-        [id],
-        |r| r.get(0),
-    )?;
-    if exists {
-        return Ok(Err("already in library"));
-    }
-
-    let name = Path::new(playlist.trim());
+) -> Result<Result<DownloadFile, (&'static str, Option<String>)>> {
     ensure!(
-        name.components().count() > 0
-            && name.components().all(|p| matches!(p, Component::Normal(_))),
-        "download folder must be inside the tracks directory"
+        id.len() == 11
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "invalid YouTube video ID"
     );
-    let dir = root.join(name);
     ensure!(
         cookies.is_file(),
         "YouTube Premium cookies missing: {}",
@@ -185,6 +70,7 @@ fn download_one(
     #[derive(Deserialize)]
     struct Probe {
         filename: PathBuf,
+        title: String,
     }
     #[derive(Deserialize)]
     struct FileInfo {
@@ -193,18 +79,18 @@ fn download_one(
     }
 
     let probe: Probe = yt_dlp(
-        &dir,
+        dir,
         cookies,
         &url,
-        &["--skip-download", "--print", "%(.{filename})j"],
+        &["--skip-download", "--print", "%(.{filename,title})j"],
     )?;
     if probe.filename.with_extension("m4a").exists() {
-        return Ok(Err("target exists"));
+        return Ok(Err(("target exists", Some(probe.title))));
     }
 
     fs::create_dir_all(&dir)?;
     let file: FileInfo = yt_dlp(
-        &dir,
+        dir,
         cookies,
         &url,
         &[
@@ -223,17 +109,23 @@ fn download_one(
         path.starts_with(dir.canonicalize()?) && path.is_file(),
         "yt-dlp produced a path outside the destination"
     );
-    Ok(Ok(Downloaded {
+    Ok(Ok(DownloadFile {
         video_id: id.into(),
-        playlist: playlist.into(),
         title: file.title,
         path: file.filepath,
     }))
 }
 
 fn yt_dlp<T: DeserializeOwned>(dir: &Path, cookies: &Path, url: &str, args: &[&str]) -> Result<T> {
-    let output = Command::new("yt-dlp")
-        .args(["--no-playlist", "--js-runtimes", "node", "--cookies"])
+    let executable = std::env::var_os("DJ_YTDLP").unwrap_or_else(|| "yt-dlp".into());
+    let node = std::env::var("DJ_NODE").unwrap_or_else(|_| "node".into());
+    let output = Command::new(executable)
+        .args([
+            "--no-playlist",
+            "--js-runtimes",
+            &format!("node:{node}"),
+            "--cookies",
+        ])
         .arg(cookies)
         .args([
             "--extractor-args",
@@ -263,4 +155,269 @@ fn yt_dlp<T: DeserializeOwned>(dir: &Path, cookies: &Path, url: &str, args: &[&s
         .find(|line| line.trim_start().starts_with('{'))
         .context("yt-dlp returned no file details")?;
     Ok(serde_json::from_str(line)?)
+}
+
+type JobRef = Arc<Mutex<DownloadJob>>;
+type JobKey = (PathBuf, String);
+static JOBS: LazyLock<Mutex<IndexMap<JobKey, JobRef>>> = LazyLock::new(Mutex::default);
+
+struct Work {
+    job: JobRef,
+    database: PathBuf,
+    source: DownloadSource,
+    folder: String,
+    root: PathBuf,
+    dir: PathBuf,
+    staged: bool,
+}
+
+static QUEUE: LazyLock<mpsc::Sender<Work>> = LazyLock::new(|| {
+    let (sender, receiver) = mpsc::channel::<Work>();
+    std::thread::spawn(move || {
+        for work in receiver {
+            let result = run(&work);
+            let mut job = work.job.lock().unwrap();
+            job.finished_at = Some(super::now());
+            job.state = match result {
+                Ok(()) => JobState::Done,
+                Err(error) => {
+                    job.error = Some(error.to_string());
+                    JobState::Error
+                }
+            };
+        }
+    });
+    sender
+});
+
+pub fn jobs(database: &Path) -> Vec<DownloadJob> {
+    JOBS.lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .filter(|((path, _), _)| path == database)
+        .map(|(_, job)| job.lock().unwrap().clone())
+        .collect()
+}
+
+pub fn job(database: &Path, id: &str) -> Result<DownloadJob> {
+    let jobs = JOBS.lock().unwrap();
+    let job = jobs
+        .get(&(database.to_owned(), id.to_owned()))
+        .context("download job not found")?;
+    Ok(job.lock().unwrap().clone())
+}
+
+pub fn enqueue_staged(store: &Store, database: PathBuf, folder: String) -> Result<DownloadJob> {
+    let mut query = store.conn.prepare(
+        "SELECT video_id FROM ytm_staged WHERE status='approved' AND local_playlist=?
+         ORDER BY title,artist,video_id",
+    )?;
+    let ids: Vec<String> = query
+        .query_map([&folder], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    ensure!(!ids.is_empty(), "no approved staged tracks");
+    enqueue(database, folder, DownloadSource::Videos(ids), true)
+}
+
+pub fn enqueue(
+    database: PathBuf,
+    folder: String,
+    source: DownloadSource,
+    staged: bool,
+) -> Result<DownloadJob> {
+    let total = match &source {
+        DownloadSource::Playlist(id) => {
+            ensure!(!id.trim().is_empty(), "upstream playlist required");
+            0
+        }
+        DownloadSource::Videos(ids) => {
+            ensure!(!ids.is_empty(), "at least one video required");
+            ids.len()
+        }
+    };
+    let folder = folder.trim().to_owned();
+    let root = std::path::absolute(library_dir()?)?;
+    let dir = destination(&root, &folder)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let initial = DownloadJob {
+        job_id: id.clone(),
+        folder: folder.clone(),
+        state: JobState::Running,
+        total,
+        completed: 0,
+        skipped: Vec::new(),
+        failed: Vec::new(),
+        files: Vec::new(),
+        started_at: super::now(),
+        finished_at: None,
+        error: None,
+    };
+    let job = Arc::new(Mutex::new(initial.clone()));
+    let mut jobs = JOBS.lock().unwrap();
+    let key = (database.clone(), id);
+    QUEUE
+        .send(Work {
+            job: Arc::clone(&job),
+            database,
+            source,
+            folder,
+            root,
+            dir,
+            staged,
+        })
+        .map_err(|_| anyhow::anyhow!("download queue stopped"))?;
+    jobs.insert(key, job);
+    if jobs.len() > 50 {
+        jobs.shift_remove_index(0);
+    }
+    Ok(initial)
+}
+
+fn source(conn: &mut Connection, source: &DownloadSource) -> Result<Vec<(String, Option<String>)>> {
+    let id = match source {
+        DownloadSource::Playlist(id) => id,
+        DownloadSource::Videos(ids) => {
+            return Ok(ids.iter().cloned().map(|id| (id, None)).collect());
+        }
+    };
+    let fetched: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT fetched_at FROM ytm_playlists WHERE ytm_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if fetched
+        .context(format!("unknown upstream playlist {id}"))?
+        .unwrap_or_default()
+        == 0
+    {
+        let reply = super::upstream::refresh(conn, Some(vec![id.clone()]), false)?;
+        if let Some(error) = reply.errors.first() {
+            bail!("{}", error.error);
+        }
+    }
+    let mut query =
+        conn.prepare("SELECT video_id,title FROM ytm_tracks WHERE ytm_id=? ORDER BY sort")?;
+    Ok(query
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn run(work: &Work) -> Result<()> {
+    let mut store = Store::open(&work.database)?;
+    let tracks = source(&mut store.conn, &work.source)?;
+    work.job.lock().unwrap().total = tracks.len();
+    fs::create_dir_all(&work.dir)?;
+    let mut seen = HashSet::new();
+    let mut attempted = false;
+    let cookies = std::env::var_os("DJ_YTM_COOKIES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir().join("cookies/ytm-premium.txt"));
+    for (id, title) in tracks {
+        let result = if !seen.insert(id.clone()) {
+            Ok(Err(("duplicate request", title)))
+        } else if let Some(title) = store.conn.query_row(
+            "SELECT COALESCE(title,filename) FROM tracks WHERE video_id=? ORDER BY missing,id LIMIT 1",
+            [&id],
+            |row| row.get(0),
+        ).optional()? {
+            Ok(Err(("already in library", Some(title))))
+        } else {
+            if attempted {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            attempted = true;
+            download_one(&id, &work.dir, &cookies)
+        };
+        let mut job = work.job.lock().unwrap();
+        match result {
+            Ok(Ok(file)) => job.files.push(file),
+            Ok(Err((reason, title))) => job.skipped.push(DownloadSkip {
+                video_id: id,
+                title,
+                reason,
+            }),
+            Err(error) => job.failed.push(DownloadFailure {
+                video_id: id,
+                error: error.to_string(),
+            }),
+        }
+        job.completed += 1;
+    }
+    let has_files = !work.job.lock().unwrap().files.is_empty();
+    if has_files {
+        store.scan(&work.root)?;
+    }
+    if has_files || work.staged {
+        let folder = &work.folder;
+        let tx = store.conn.transaction()?;
+        let playlist_id: Option<i64> = tx
+            .query_row("SELECT id FROM playlists WHERE name=?", [folder], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        for file in &mut work.job.lock().unwrap().files {
+            let downloaded_path = wsl_to_windows(&file.path.to_string_lossy());
+            let (track_id, path, hash): (i64, String, String) = tx
+                .query_row(
+                    "SELECT id,path,content_hash FROM tracks
+                     WHERE missing=0 AND content_hash IS NOT NULL
+                       AND lower(replace(path,char(92),'/'))=lower(replace(?1,char(92),'/'))
+                     ORDER BY id LIMIT 1",
+                    [&downloaded_path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .with_context(|| format!("download was not indexed: {}", file.path.display()))?;
+            let now = super::now();
+            tx.execute(
+                "UPDATE tracks SET video_id=? WHERE id=?",
+                params![file.video_id, track_id],
+            )?;
+            tx.execute(
+                "INSERT INTO ops(at,kind,playlist,track_hash,track_path,track_label,payload,
+                    applied_rekordbox,applied_fs)
+                 VALUES(?1,'download_track',?2,?3,?4,?5,?6,?1,?1)",
+                params![
+                    now,
+                    folder,
+                    hash,
+                    path,
+                    file.title,
+                    json!({ "videoId": file.video_id }).to_string()
+                ],
+            )?;
+            file.path = PathBuf::from(path);
+            if let Some(playlist_id) = playlist_id {
+                super::staging::add_membership(&tx, playlist_id, track_id)?;
+            }
+        }
+        if work.staged
+            && let DownloadSource::Videos(ids) = &work.source
+        {
+            ensure!(playlist_id.is_some(), "unknown local playlist {folder}");
+            for id in ids {
+                let track_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM tracks WHERE video_id=? AND missing=0 ORDER BY id LIMIT 1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(track_id) = track_id {
+                    let updated = tx.execute(
+                        "UPDATE ytm_staged SET status='downloaded' WHERE video_id=? AND local_playlist=? AND status='approved'",
+                        params![id, folder],
+                    )?;
+                    if updated > 0 {
+                        super::staging::add_download_memberships(&tx, folder, id, track_id)?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }

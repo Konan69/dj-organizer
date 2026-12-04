@@ -9,7 +9,9 @@ use std::sync::Arc;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, api::Id, button, kit};
+use dj_backend::Id;
+
+use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, button, kit};
 
 use model::{Analysis, Draft, Prep, Timeline, clock};
 use paint::Viewport;
@@ -42,7 +44,7 @@ pub(crate) fn on_open(s: &mut State) {
     s.studio.loading = true;
     s.studio.error = None;
     s.request(
-        |api| api.get::<Draft>("/prep/draft"),
+        |backend| backend.draft(None),
         |s, result| {
             let draft = match result {
                 Ok(draft) => draft,
@@ -81,17 +83,21 @@ pub(crate) fn on_open(s: &mut State) {
                 return;
             }
             s.request(
-                move |api| {
-                    // Uncached analyses take 1-2 s each on the server; fetch them together as React does.
+                move |backend| {
                     Ok(std::thread::scope(|scope| {
                         pending
                             .into_iter()
-                            .map(|id| {
-                                (id, scope.spawn(move || api.get::<Analysis>(&format!("/prep/analysis/{id}"))))
-                            })
+                            .map(|id| (id, scope.spawn(move || backend.analysis(id))))
                             .collect::<Vec<_>>()
                             .into_iter()
-                            .map(|(id, job)| (id, job.join().unwrap_or_else(|_| Err("analysis worker panicked".into()))))
+                            .map(|(id, job)| {
+                                (
+                                    id,
+                                    job.join().unwrap_or_else(|_| {
+                                        Err(anyhow::anyhow!("Analysis worker panicked"))
+                                    }),
+                                )
+                            })
                             .collect::<Vec<_>>()
                     }))
                 },
@@ -148,17 +154,10 @@ fn edit_transition(s: &mut State, f: impl FnOnce(&mut Prep)) {
     };
     let mut draft = draft.clone();
     f(draft.transitions.entry(key.clone()).or_default());
-    let body = match serde_json::to_value(draft) {
-        Ok(body) => body,
-        Err(error) => {
-            s.studio.error = Some(error.to_string());
-            return;
-        }
-    };
     s.studio.saving = true;
     s.studio.error = None;
     s.request(
-        move |api| api.put::<Draft>("/prep/draft", body),
+        move |backend| backend.save_draft(draft),
         |s, result| {
             s.studio.saving = false;
             match result {
@@ -348,17 +347,29 @@ fn toggle(s: &mut State, tx: &mut Tx) {
     let d = &mut s.studio;
     if !d.loading && d.timeline.duration > 0.0 && !d.audition.pause() {
         let loop_range = d.loop_range();
-        d.audition
-            .start(tx.clock(), &d.timeline, loop_range, waker, tx);
+        d.audition.start(
+            tx.clock(),
+            &d.timeline,
+            loop_range,
+            waker,
+            s.backend.clone(),
+            tx,
+        );
     }
 }
 
 pub(crate) fn view(s: &State, k: &Kit) -> El {
     let d = &s.studio;
     if d.draft.is_none() && d.error.is_some() {
-        return empty("Couldn't open this set", button("Retry", "studio-retry", k, on_open));
+        return empty(
+            "Couldn't open this set",
+            button("Retry", "studio-retry", k, on_open),
+        );
     }
-    if d.draft.as_ref().is_some_and(|draft| draft.track_ids.is_empty()) {
+    if d.draft
+        .as_ref()
+        .is_some_and(|draft| draft.track_ids.is_empty())
+    {
         return empty("No tracks in this set", add_tracks(k));
     }
     let selected = d.selection();
@@ -529,7 +540,6 @@ fn stage(s: &State, k: &Kit) -> El {
 enum Scrub {
     Ruler,
     Minimap,
-    /// A press inside a transition selects it, as in React; elsewhere it seeks.
     Lane,
 }
 
@@ -549,7 +559,11 @@ fn scrub(target: El, kind: Scrub) -> El {
             d.viewport().time(drag.x)
         };
         if kind == Scrub::Lane
-            && let Some(i) = d.timeline.transitions.iter().position(|tr| (tr.start..tr.end).contains(&time))
+            && let Some(i) = d
+                .timeline
+                .transitions
+                .iter()
+                .position(|tr| (tr.start..tr.end).contains(&time))
         {
             if down {
                 d.select(i, false);
@@ -568,7 +582,11 @@ fn empty(title: &str, action: El) -> El {
         .key("studio-empty")
         .gap(12.0)
         .center()
-        .child(text(title).font(rune::TextStyle::new(20.0, 650.0)).color(INK))
+        .child(
+            text(title)
+                .font(rune::TextStyle::new(20.0, 650.0))
+                .color(INK),
+        )
         .child(action)
 }
 
@@ -584,7 +602,12 @@ fn add_tracks(k: &Kit) -> El {
 }
 
 fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
-    let mut left = row().grow(1.0).min_w(0.0).gap(8.0).center_y().child(add_tracks(k));
+    let mut left = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(add_tracks(k));
     if let Some(issue) = d
         .error
         .as_deref()

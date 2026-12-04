@@ -4,7 +4,7 @@ use rune_kit::{Button, Kit, Select, SelectAppearance, Slider, TextArea};
 use crate::{ACCENT, BG, CONTROL, INK, MUTED, State};
 
 use super::edit_transition;
-use super::model::{Band, Mode, Point, Preset, Rehearsal, Transition, clock};
+use super::model::{Band, Mode, Point, Preset, Rehearsal, Transition, clock, points};
 use super::paint::tinted;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,7 +232,7 @@ fn point_select(
     let auto = format!("Auto · {resolved}");
     let mut options = vec![(auto.clone(), None)];
     if let Some(a) = d.analyses.get(&d.timeline.clips[clip].id) {
-        for p in a.points() {
+        for p in points(a) {
             options.push((point_name(&p), Some(p)));
         }
     }

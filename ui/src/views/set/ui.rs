@@ -5,8 +5,7 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle, TextArea, 
 
 use crate::kit::{Tone, chip, cover, icon, key_badge};
 use crate::{
-    ACCENT, BG, CONTROL, INK, MUTED, RAISED, SECONDARY, SURFACE, State, WARN, api::Track, keys,
-    player,
+    ACCENT, BG, CONTROL, INK, MUTED, RAISED, SECONDARY, SURFACE, State, WARN, keys, player,
 };
 
 use super::*;
@@ -121,7 +120,7 @@ fn preview(s: &State, id: Id, size: f32, prefix: &str, title: &str) -> El {
             "{} {title}",
             if playing { "Pause" } else { "Play" }
         ))
-        .on_press(move |s: &mut State| s.player.play_or_toggle(id))
+        .on_press(move |s: &mut State| s.player.play_or_toggle(id, s.backend.as_deref()))
         .child(cover(s, id, size))
         .child(
             el().size(size, size)
@@ -417,7 +416,7 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
         .on_press_tx(move |_: &mut State, tx| tx.focus(row_key(id), false))
         .on_double_press(move |s: &mut State| {
             if track(s, id).is_some() {
-                s.player.play_or_toggle(id);
+                s.player.play_or_toggle(id, s.backend.as_deref());
             }
         })
         .on_secondary_press(move |s: &mut State, _, _| open_track(s, id))
@@ -433,7 +432,7 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
                     if key == " " && !event.mods.alt && !event.mods.ctrl && !event.mods.cmd =>
                 {
                     if track(s, id).is_some() {
-                        s.player.play_or_toggle(id);
+                        s.player.play_or_toggle(id, s.backend.as_deref());
                     }
                     return true;
                 }
@@ -553,16 +552,8 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
         line = line.child(tempo);
     }
     let plan = prep.and_then(|p| {
-        if let Some(bars) = p.plan.get("bars").and_then(|bars| bars.as_u64()) {
-            let name = match p.plan.get("preset").and_then(|preset| preset.as_str()) {
-                Some("bass-swap") => "Bass swap",
-                Some("crossfade") => "Crossfade",
-                Some("high-to-low") => "High to low",
-                Some("low-to-high") => "Low to high",
-                Some("echo-out") => "Echo out",
-                Some("cut") => "Cut",
-                _ => "Custom",
-            };
+        if let Some(bars) = p.bars {
+            let name = p.preset.unwrap_or(Preset::Custom).label();
             Some(format!(
                 "{name} · {bars} {}",
                 if bars == 1 { "bar" } else { "bars" }
@@ -744,7 +735,7 @@ fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
         }
         Overlay::Transition(from, to) => ("Transition", transition_editor(s, k, draft, from, to)),
         Overlay::Export(kind) => {
-            let playlist = !s.set.gap_list.iter().any(|gap| gap.kind == "file")
+            let playlist = !s.set.gap_list.iter().any(|gap| gap.kind == GapKind::File)
                 && draft
                     .track_ids
                     .iter()
@@ -1007,13 +998,13 @@ fn panel(s: &State, k: &Kit, draft: &Draft, scrollbar: ScrollBarStyle) -> El {
         );
         for gap in &s.set.gap_list {
             let id = gap.track_id;
-            let issue = if gap.kind == "file" {
+            let issue = if gap.kind == GapKind::File {
                 "File missing".to_owned()
             } else {
                 gap.missing.join(" · ")
             };
             let title = track(s, id).map_or(gap.title.as_str(), Track::name);
-            let ink = if gap.kind == "file" {
+            let ink = if gap.kind == GapKind::File {
                 oklch(0.78, 0.15, 10.0)
             } else {
                 WARN
@@ -1079,10 +1070,10 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
         ),
     );
     let mut filters = row().gap(2.0).padding(3.0).radius(8.0).fill(RAISED);
-    for (priority, label) in [
-        (Priority::Balanced, "Balanced"),
-        (Priority::Tempo, "Closer tempo"),
-        (Priority::Key, "Closer key"),
+    for (priority, label, key) in [
+        (Priority::Balanced, "Balanced", "set-priority-balanced"),
+        (Priority::Tempo, "Closer tempo", "set-priority-tempo"),
+        (Priority::Key, "Closer key", "set-priority-key"),
     ] {
         let selected = priority == s.set.priority;
         let item = Button::new(label)
@@ -1098,7 +1089,7 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
                 refresh_suggestions(s);
             })
             .build(k)
-            .key(format!("set-priority-{}", priority.value()))
+            .key(key)
             .h(30.0)
             .px(0.0)
             .grow(1.0)
@@ -1148,35 +1139,7 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
     panel = panel.child(col().gap(10.0).child(filters).child(row().child(toggle)));
 
     let mut picks = col().gap(2.0).mx(-8.0);
-    if let Some(insights) = &s.set.insights {
-        panel = panel.child(action(k, "Clear", "set-clear-steering", true, |s| {
-            s.set.insights = None
-        }));
-        for insight in &insights.suggestions {
-            let Some((id, entry)) = insight
-                .candidate_id
-                .parse::<Id>()
-                .ok()
-                .and_then(|id| track(s, id).map(|entry| (id, entry)))
-            else {
-                continue;
-            };
-            picks = picks.child(pick(
-                s,
-                k,
-                draft,
-                seed,
-                Pick {
-                    id,
-                    title: entry.name(),
-                    artist: entry.artist.as_deref(),
-                    bpm: bpm(s, id),
-                    key: key(s, id),
-                    reason: Some(&insight.reason),
-                },
-            ));
-        }
-    } else if s.set.suggestions_loading {
+    if s.set.suggestions_loading {
         panel = panel.child(small(k, "Loading suggestions…"));
     } else if s.set.candidates.is_empty() {
         panel = panel.child(small(
@@ -1204,79 +1167,12 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
                         .or(candidate.artist.as_deref()),
                     bpm: candidate.bpm,
                     key: keys::parse(candidate.key.as_deref()),
-                    reason: None,
                 },
             ));
         }
     }
-    if s.set.insights.is_some() || !s.set.candidates.is_empty() && !s.set.suggestions_loading {
+    if !s.set.candidates.is_empty() && !s.set.suggestions_loading {
         panel = panel.child(picks);
-    }
-    if let Some(status) = &s.set.ai
-        && track(s, seed).is_some()
-    {
-        let configured = status.configured;
-        if configured {
-            panel = panel.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.set.intent)
-                            .label("Describe the vibe")
-                            .placeholder("Describe the vibe…")
-                            .width(None)
-                            .on_edit(|s: &mut State| &mut s.set.intent)
-                            .on_submit(|s: &mut State, _| steer(s))
-                            .build(k)
-                            .key("set-steer-intent")
-                            .grow(1.0),
-                    )
-                    .child(action(
-                        k,
-                        if s.set.steering {
-                            "Steering…"
-                        } else {
-                            "Steer"
-                        },
-                        "set-steer",
-                        !s.set.steering && !s.set.intent.text.trim().is_empty(),
-                        steer,
-                    )),
-            );
-        }
-        panel = panel.child(
-            row().child(
-                Button::new(if configured {
-                    "AI settings"
-                } else {
-                    "Set up AI"
-                })
-                .variant(ButtonVariant::Ghost)
-                .label_with(move |_, _| {
-                    text(if configured {
-                        "AI settings"
-                    } else {
-                        "Set up AI"
-                    })
-                    .font(TextStyle::new(13.0, 400.0))
-                    .color(SECONDARY)
-                })
-                .on_press(|s: &mut State| {
-                    s.set.ai_setup = !s.set.ai_setup;
-                    if !s.set.ai_setup {
-                        s.set.ai_key = TextEdit::default();
-                    }
-                })
-                .build(k)
-                .h(20.0)
-                .px(0.0)
-                .key("set-ai-setup"),
-            ),
-        );
-        if s.set.ai_setup {
-            panel = panel.child(ai_settings(s, k, status));
-        }
     }
     panel
 }
@@ -1287,7 +1183,6 @@ struct Pick<'a> {
     artist: Option<&'a str>,
     bpm: Option<f64>,
     key: Option<keys::Camelot>,
-    reason: Option<&'a str>,
 }
 
 fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
@@ -1315,7 +1210,7 @@ fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
     } else {
         SECONDARY
     };
-    let mut candidate = row()
+    row()
         .key(format!("set-candidate-{id}"))
         .padding(8.0)
         .gap(10.0)
@@ -1351,56 +1246,5 @@ fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
             .px(0.0)
             .radius(8.0)
             .border(if enabled { 1.0 } else { 0.0 }, LINE_STRONG),
-        );
-    if let Some(reason) = pick.reason {
-        candidate = candidate.help(reason);
-    }
-    candidate
-}
-
-fn ai_settings(s: &State, k: &Kit, status: &AiStatus) -> El {
-    let mut settings = col().gap(8.0).child(small(
-        k,
-        if status.configured {
-            "Steering on"
-        } else {
-            "Steering off"
-        },
-    ));
-    if status.source.as_deref() != Some("environment") {
-        let mut controls = row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                TextInput::new(&s.set.ai_key)
-                    .secure()
-                    .label("OpenRouter API key")
-                    .placeholder(if status.configured {
-                        "Replace key"
-                    } else {
-                        "OpenRouter API key"
-                    })
-                    .width(None)
-                    .read_only(s.set.busy)
-                    .on_edit(|s: &mut State| &mut s.set.ai_key)
-                    .on_submit(|s: &mut State, _| update_ai(s, false))
-                    .build(k)
-                    .key("set-ai-key")
-                    .grow(1.0),
-            )
-            .child(action(
-                k,
-                "Save key",
-                "set-save-ai-key",
-                !s.set.busy && !s.set.ai_key.text.trim().is_empty(),
-                |s| update_ai(s, false),
-            ));
-        if status.source.as_deref() == Some("saved") {
-            controls = controls.child(action(k, "Remove", "set-remove-ai-key", !s.set.busy, |s| {
-                update_ai(s, true)
-            }));
-        }
-        settings = settings.child(controls);
-    }
-    settings
+        )
 }

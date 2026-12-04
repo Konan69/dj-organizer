@@ -10,6 +10,5 @@ pub enum PlayerAction {
     Resume,
     Seek { seconds: f64 },
     SetVolume { volume: f32 },
-    /// Rekordbox analysis (waveform, beats, cues) for one track.
     Analysis { track: TrackId },
 }

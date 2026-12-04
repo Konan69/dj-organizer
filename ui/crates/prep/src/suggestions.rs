@@ -1,205 +1,189 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use dj_core::model::{PlaylistId, TrackId};
 use dj_core::paths::wsl_to_windows;
+use dj_rekordbox::Dump;
 use dj_store::Store;
-use serde::Serialize;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use icu_collator::Collator;
+use std::collections::{HashMap, HashSet};
 
 use crate::sets::Draft;
 use crate::{filename, pending_deletes};
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Facts {
-    track_id: TrackId,
-    source_id: Option<String>,
-    path: String,
-    title: String,
-    artist: Option<String>,
-    bpm: Option<f64>,
-    key: Option<String>,
-    comment: Option<String>,
-    analysis_available: Option<bool>,
-    cue_count: Option<i64>,
-    #[serde(skip)]
+#[derive(Clone)]
+pub struct TrackFacts {
+    pub track_id: TrackId,
+    pub source_id: Option<String>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+    pub analysis_available: Option<bool>,
+    pub cue_count: Option<usize>,
     hash: Option<String>,
 }
 
-#[derive(Default)]
-pub(crate) struct Model {
-    tracks: Vec<Facts>,
-    playlists: BTreeMap<String, Vec<TrackId>>,
-    reason: Option<String>,
-    native_count: usize,
-    native_analysed: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GapKind {
+    File,
+    Analysis,
 }
 
-impl Model {
+pub struct Gap {
+    pub kind: GapKind,
+    pub track_id: TrackId,
+    pub title: String,
+    pub missing: Vec<&'static str>,
+}
+
+pub struct NativeScope {
+    pub source_id: String,
+    pub name: String,
+    pub parent_source_id: Option<String>,
+    pub track_ids: Vec<TrackId>,
+}
+
+#[derive(Default)]
+pub struct SuggestionModel {
+    pub tracks: Vec<TrackFacts>,
+    pub playlists: Vec<NativeScope>,
+    pub reason: Option<String>,
+}
+
+impl SuggestionModel {
     pub fn load(store: &Store) -> Result<Self> {
         let mut model = Self::default();
-        let catalog = match dj_rekordbox::catalog(None) {
-            Ok(catalog) if !catalog.is_empty() => catalog,
-            Ok(_) => {
-                model.reason =
-                    Some("Rekordbox metadata unavailable; showing local preparation gaps".into());
-                Vec::new()
-            }
+        let catalog = match dj_rekordbox::dump(None) {
+            Ok(catalog) => catalog,
             Err(error) => {
-                model.reason = Some(format!("Rekordbox metadata unavailable: {error}"));
-                Vec::new()
+                model.reason = Some(error.to_string());
+                Dump {
+                    tracks: Vec::new(),
+                    playlist_records: Vec::new(),
+                }
             }
         };
-        model.native_count = catalog.len();
-        model.native_analysed = catalog.iter().filter(|track| track.analysed).count();
+        if catalog.tracks.is_empty() && model.reason.is_none() {
+            model.reason =
+                Some("Rekordbox metadata unavailable; showing local preparation gaps".into());
+        }
         let by_path: HashMap<_, _> = catalog
+            .tracks
             .iter()
             .map(|track| (path_key(&track.path), track))
             .collect();
-        for track in &catalog {
-            for name in &track.playlists {
-                model.playlists.entry(name.clone()).or_default();
-            }
-        }
         let pending = pending_deletes(store)?;
         let mut tracks = store.tracks()?;
         tracks.retain(|track| !pending.contains(&track.id));
         tracks.sort_by_key(|track| track.id);
         for track in tracks {
             let native = by_path.get(&path_key(&track.path)).copied();
-            if let Some(native) = native {
-                for name in &native.playlists {
-                    model
-                        .playlists
-                        .entry(name.clone())
-                        .or_default()
-                        .push(track.id);
-                }
-            }
-            let facts = Facts {
+            let facts = TrackFacts {
                 track_id: track.id,
-                source_id: native.map(|rb| rb.content_id.clone()),
+                source_id: native.map(|rb| rb.source_id.clone()),
                 title: track
                     .title
-                    .or_else(|| native.and_then(|rb| rb.title.clone()))
+                    .or_else(|| {
+                        native.and_then(|rb| {
+                            rb.title.as_deref().and_then(nonempty).map(str::to_owned)
+                        })
+                    })
                     .unwrap_or_else(|| filename(&track.path).to_owned()),
-                artist: track
-                    .artist
-                    .or_else(|| native.and_then(|rb| rb.artist.clone())),
-                path: track.path,
+                artist: track.artist.or_else(|| {
+                    native.and_then(|rb| rb.artist.as_deref().and_then(nonempty).map(str::to_owned))
+                }),
                 bpm: native.and_then(|rb| rb.bpm),
-                key: native.and_then(|rb| rb.key.clone()),
-                comment: native.and_then(|rb| rb.comment.clone()),
-                analysis_available: native.map(|rb| rb.analysed),
-                cue_count: native.map(|rb| rb.cue_count),
+                key: native.and_then(|rb| rb.key.as_deref().and_then(nonempty).map(str::to_owned)),
+                analysis_available: native.map(|rb| {
+                    rb.analysis_data_path
+                        .as_deref()
+                        .and_then(nonempty)
+                        .is_some()
+                }),
+                cue_count: native.map(|rb| rb.cues.iter().filter(|cue| cue.time >= 0.0).count()),
                 hash: track.content_hash,
             };
             model.tracks.push(facts);
         }
+        let ids_by_source: HashMap<_, _> = model
+            .tracks
+            .iter()
+            .filter_map(|track| Some((track.source_id.as_deref()?, track.track_id)))
+            .collect();
+        model.playlists = catalog
+            .playlist_records
+            .into_iter()
+            .map(|playlist| NativeScope {
+                source_id: playlist.source_id,
+                name: playlist.name,
+                parent_source_id: playlist.parent_source_id.filter(|id| !id.trim().is_empty()),
+                track_ids: playlist
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        ids_by_source.get(member.track_source_id.as_str()).copied()
+                    })
+                    .collect(),
+            })
+            .collect();
         Ok(model)
     }
 
-    pub fn document(&self) -> Value {
-        let matched = self
-            .tracks
-            .iter()
-            .filter(|track| track.source_id.is_some())
-            .count();
-        let analysis_linked = self
-            .tracks
-            .iter()
-            .filter(|track| track.analysis_available == Some(true))
-            .count();
-        let cue_tracks = self
-            .tracks
-            .iter()
-            .filter(|track| track.cue_count.unwrap_or(0) > 0)
-            .count();
-        let total_cues: i64 = self.tracks.iter().filter_map(|track| track.cue_count).sum();
-        let playlists: Vec<_> = self
-            .playlists
-            .iter()
-            .map(|(name, ids)| {
-                json!({
-                    "sourceId": name, "name": name, "parentSourceId": null, "trackIds": ids,
-                })
-            })
-            .collect();
-        json!({
-            "available": !self.tracks.is_empty(),
-            "reason": self.reason,
-            "observedAt": null,
-            "source": if self.native_count > 0 { "rekordbox" } else { "filesystem" },
-            "tracks": self.tracks,
-            "playlists": playlists,
-            "coverage": {
-                "localTracks": self.tracks.len(),
-                "matchedTracks": matched,
-                "analysisLinkedTracks": analysis_linked,
-                "cueTracks": cue_tracks,
-                "totalCues": total_cues,
-                "unmatchedTracks": self.tracks.len() - matched,
-                "nativeTracks": self.native_count,
-                "nativeAnalysisTracks": self.native_analysed,
-            },
-        })
-    }
-
-    pub fn gaps(&self, draft: &Draft) -> Value {
+    pub fn gaps(&self, draft: &Draft) -> Vec<Gap> {
         let mut seen = HashSet::new();
         let wanted = if draft.track_ids.is_empty() {
             draft.seed_track_id.as_slice()
         } else {
             &draft.track_ids
         };
-        let gaps: Vec<_> = wanted.iter().filter(|&&id| seen.insert(id)).filter_map(|&id| {
-            let Some(track) = self.tracks.iter().find(|track| track.track_id == id) else {
-                return Some(json!({
-                    "id": format!("file-{id}"), "kind": "file", "trackId": id,
-                    "label": format!("Track {id} is unavailable"), "title": format!("Track {id}"),
-                    "detail": "This track is missing or queued for deletion.",
-                    "missing": ["available audio file"],
-                    "action": format!("Restore or remove unavailable track {id} before exporting"),
-                }));
-            };
-            let missing: Vec<_> = [
-                track.bpm.is_none().then_some("BPM"),
-                track.key.is_none().then_some("key"),
-                (track.analysis_available == Some(false)).then_some("saved phrase/waveform analysis"),
-            ].into_iter().flatten().collect();
-            if missing.is_empty() {
-                return None;
-            }
-            let title = &track.title;
-            let fields = missing.join(" and ");
-            let action = if track.source_id.is_none() {
-                format!("Match {title} in Rekordbox, then refresh facts")
-            } else {
-                format!("Refresh facts for {title}; check {fields} in Rekordbox if still missing")
-            };
-            Some(json!({
-                "id": format!("analysis-{id}"), "kind": "analysis", "trackId": id,
-                "label": format!("Check {fields} for {title}"), "title": title,
-                "detail": action, "missing": missing, "action": action,
-            }))
-        }).collect();
-        json!({"available": !self.tracks.is_empty(), "reason": self.reason, "gaps": gaps})
+        wanted
+            .iter()
+            .filter(|&&id| seen.insert(id))
+            .filter_map(|&id| {
+                let Some(track) = self.tracks.iter().find(|track| track.track_id == id) else {
+                    return Some(Gap {
+                        kind: GapKind::File,
+                        track_id: id,
+                        title: format!("Track {id}"),
+                        missing: vec!["available audio file"],
+                    });
+                };
+                let missing: Vec<_> = [
+                    track.bpm.is_none().then_some("BPM"),
+                    track.key.is_none().then_some("key"),
+                    (track.analysis_available == Some(false))
+                        .then_some("saved phrase/waveform analysis"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!missing.is_empty()).then(|| Gap {
+                    kind: GapKind::Analysis,
+                    track_id: id,
+                    title: track.title.clone(),
+                    missing,
+                })
+            })
+            .collect()
     }
 
-    pub fn suggest(&self, store: &Store, draft: &Draft, request: Request<'_>) -> Result<Value> {
+    pub fn suggest(
+        &self,
+        store: &Store,
+        draft: &Draft,
+        request: SuggestionRequest<'_>,
+    ) -> Result<Vec<TrackFacts>> {
         let Some(seed) = request
             .seed
             .and_then(|id| self.tracks.iter().find(|t| t.track_id == id))
         else {
-            return Ok(
-                json!({"available": false, "reason": "Select a local track first",
-                "seed": null, "candidates": [], "unknowns": []}),
-            );
+            return Ok(Vec::new());
         };
 
-        let playlist = request
-            .playlist
-            .and_then(|name| self.playlists.get_key_value(name));
+        let playlist = request.playlist.and_then(|id| {
+            self.playlists
+                .iter()
+                .find(|playlist| playlist.source_id == id)
+        });
         let allowed: Option<HashSet<_>> = match request.local_playlist {
             Some(id) => Some(
                 store
@@ -210,7 +194,7 @@ impl Model {
                     .flat_map(|p| p.track_ids)
                     .collect(),
             ),
-            None => playlist.map(|(_, ids)| ids.iter().copied().collect()),
+            None => playlist.map(|playlist| playlist.track_ids.iter().copied().collect()),
         };
         let excluded: HashSet<_> = draft
             .track_ids
@@ -240,58 +224,34 @@ impl Model {
                         .is_none_or(|ids| ids.contains(&track.track_id))
             })
             .filter_map(|track| {
-                score(
-                    seed,
-                    track,
-                    &request,
-                    playlist.map(|(name, _)| name.as_str()),
-                )
+                score(seed, track, &request, playlist.is_some()).map(|score| (score, track))
             })
             .collect();
-        candidates.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| {
-                    a.track
-                        .title
-                        .to_lowercase()
-                        .cmp(&b.track.title.to_lowercase())
-                })
-                .then_with(|| a.track.track_id.cmp(&b.track.track_id))
+        let collator = Collator::try_new(Default::default(), Default::default())?;
+        candidates.sort_by(|(a_score, a), (b_score, b)| {
+            b_score
+                .total_cmp(a_score)
+                .then_with(|| collator.compare(&a.title, &b.title))
+                .then_with(|| a.track_id.cmp(&b.track_id))
         });
         let limit = request.limit.unwrap_or(3).clamp(1, 20);
-        let candidates: Vec<_> = candidates
+        Ok(candidates
             .into_iter()
-            .filter(|candidate| {
-                candidate
-                    .track
+            .map(|(_, track)| track)
+            .filter(|track| {
+                track
                     .hash
                     .as_ref()
                     .is_none_or(|hash| hash.is_empty() || hashes.insert(hash.clone()))
             })
             .take(limit)
-            .collect();
-        let mut seen = HashSet::new();
-        let unknowns: Vec<_> = candidates
-            .iter()
-            .flat_map(|candidate| &candidate.evidence)
-            .filter(|e| e.kind == "unknown" && seen.insert(e.detail.as_str()))
-            .map(|e| &e.detail)
-            .collect();
-        let reason = if candidates.is_empty() {
-            Some("No other local tracks match this scope")
-        } else {
-            self.reason.as_deref()
-        };
-        Ok(
-            json!({"available": !candidates.is_empty(), "reason": reason, "seed": seed,
-            "candidates": candidates, "unknowns": unknowns}),
-        )
+            .cloned()
+            .collect())
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Request<'a> {
+pub struct SuggestionRequest<'a> {
     pub seed: Option<TrackId>,
     pub local_playlist: Option<PlaylistId>,
     pub playlist: Option<&'a str>,
@@ -300,47 +260,20 @@ pub(crate) struct Request<'a> {
     pub half_double: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) enum Priority {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Priority {
     #[default]
     Balanced,
     Tempo,
     Key,
 }
 
-impl Priority {
-    pub fn parse(value: Option<&str>) -> Result<Self> {
-        Ok(match value.unwrap_or("balanced") {
-            "balanced" => Self::Balanced,
-            "tempo" => Self::Tempo,
-            "key" => Self::Key,
-            other => bail!("Unknown suggestion priority: {other}"),
-        })
-    }
-}
-
-#[derive(Serialize)]
-struct Evidence {
-    kind: &'static str,
-    signal: &'static str,
-    detail: String,
-}
-
-#[derive(Serialize)]
-struct Candidate<'a> {
-    #[serde(flatten)]
-    track: &'a Facts,
-    score: f64,
-    reasons: Vec<String>,
-    evidence: Vec<Evidence>,
-}
-
-fn score<'a>(
-    seed: &Facts,
-    track: &'a Facts,
-    request: &Request<'_>,
-    playlist: Option<&str>,
-) -> Option<Candidate<'a>> {
+fn score(
+    seed: &TrackFacts,
+    track: &TrackFacts,
+    request: &SuggestionRequest<'_>,
+    playlist: bool,
+) -> Option<f64> {
     let bpm = seed.bpm.zip(track.bpm);
     let keys = seed
         .key
@@ -356,92 +289,26 @@ fn score<'a>(
         Priority::Tempo => (1.75, 0.5),
         Priority::Key => (0.5, 2.5),
     };
-    let mut evidence = Vec::new();
     let mut score = 0.0;
-    let (kind, detail) = if let Some((left, right)) = bpm {
-        let (delta, factor) = tempo_difference(left, right, request.half_double);
+    if let Some((left, right)) = bpm {
+        let mut delta = (left - right).abs();
+        if request.half_double {
+            delta = delta
+                .min((left - right * 0.5).abs())
+                .min((left - right * 2.0).abs());
+        }
         score += (24.0 - delta * 3.0).max(0.0) * tempo_weight;
-        let mut detail = format!("{delta:.1} BPM difference");
-        if factor != 1.0 {
-            let label = if factor == 2.0 { "double" } else { "half" };
-            detail.push_str(&format!(
-                " with {label}-tempo counting ({right} → {})",
-                right * factor
-            ));
-        }
-        ("measured", detail)
-    } else {
-        ("unknown", "BPM unavailable for one or both tracks".into())
-    };
-    evidence.push(Evidence {
-        kind,
-        signal: "tempo",
-        detail,
-    });
-
-    let (kind, detail) = if let Some((left, right)) = keys {
-        let mut detail = format!("Rekordbox keys {left} → {right}");
-        match key_relationship_distance(left, right) {
-            Some(distance) => {
-                score += (8.0 - distance * 3.0).max(0.0) * key_weight;
-                if distance == 0.0 {
-                    detail = format!("same Rekordbox key ({right})");
-                }
-            }
-            None => detail.push_str("; relationship not interpreted"),
-        }
-        ("observed", detail)
-    } else {
-        ("unknown", "Key unavailable for one or both tracks".into())
-    };
-    evidence.push(Evidence {
-        kind,
-        signal: "key",
-        detail,
-    });
-
-    if let Some(name) = playlist {
+    }
+    if let Some(distance) = keys.and_then(|(left, right)| key_relationship_distance(left, right)) {
+        score += (8.0 - distance * 3.0).max(0.0) * key_weight;
+    }
+    if playlist {
         score += 2.0;
-        evidence.push(Evidence {
-            kind: "observed",
-            signal: "playlist",
-            detail: format!("in Rekordbox playlist {name}"),
-        });
     }
-    if let Some(count) = track.cue_count.filter(|&count| count > 0) {
-        evidence.push(Evidence {
-            kind: "observed",
-            signal: "analysis",
-            detail: format!("{count} saved Rekordbox cues to audition"),
-        });
-    }
-    let reasons = evidence
-        .iter()
-        .filter(|e| e.kind != "unknown")
-        .map(|e| e.detail.clone())
-        .collect();
-    Some(Candidate {
-        track,
-        score: (score * 10.0).round() / 10.0,
-        evidence,
-        reasons,
-    })
+    Some((score * 10.0).round() / 10.0)
 }
 
-pub fn tempo_difference(left: f64, right: f64, half_double: bool) -> (f64, f64) {
-    let mut best = ((left - right).abs(), 1.0);
-    if half_double {
-        for factor in [0.5, 2.0] {
-            let delta = (left - right * factor).abs();
-            if delta < best.0 {
-                best = (delta, factor);
-            }
-        }
-    }
-    best
-}
-
-pub fn key_relationship_distance(left: &str, right: &str) -> Option<f64> {
+fn key_relationship_distance(left: &str, right: &str) -> Option<f64> {
     let (left_number, left_mode) = camelot(left)?;
     let (right_number, right_mode) = camelot(right)?;
     let delta = left_number.abs_diff(right_number);
@@ -511,4 +378,8 @@ fn camelot(key: &str) -> Option<(u8, char)> {
 
 fn path_key(path: &str) -> String {
     wsl_to_windows(path).replace('/', "\\").to_lowercase()
+}
+
+fn nonempty(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
 }

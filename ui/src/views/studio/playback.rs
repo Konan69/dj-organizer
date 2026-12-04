@@ -1,9 +1,11 @@
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Tx, Waker};
 use rune_media::{Player, PlayerState};
 
-use crate::api::{self, Id};
+use dj_backend::{Backend, Id};
 
 use super::model::{Clip, Timeline};
 
@@ -17,6 +19,7 @@ pub(super) struct Audition {
     ticked_at: Option<f64>,
     seek_pending: bool,
     waker: Option<Waker>,
+    backend: Option<Arc<Backend>>,
 }
 
 struct Deck {
@@ -27,8 +30,8 @@ struct Deck {
 }
 
 impl Deck {
-    fn new(index: usize, clip: &Clip, waker: Option<&Waker>) -> Self {
-        let player = Player::audio(format!("{}/audio/{}", api::ROOT, clip.id));
+    fn new(index: usize, clip: &Clip, path: PathBuf, waker: Option<&Waker>) -> Self {
+        let player = Player::audio(path);
         if let Some(waker) = waker {
             player.set_waker(waker.clone());
         }
@@ -74,6 +77,7 @@ impl Audition {
         timeline: &Timeline,
         loop_range: Option<(f64, f64)>,
         waker: Option<Waker>,
+        backend: Option<Arc<Backend>>,
         tx: &mut Tx,
     ) {
         self.issue = None;
@@ -81,6 +85,7 @@ impl Audition {
             self.time = loop_range.map_or(0.0, |range| range.0);
         }
         self.waker = waker;
+        self.backend = backend;
         self.ticked_at = Some(now);
         self.seek_pending = true;
         self.tick(now, timeline, loop_range, tx);
@@ -140,9 +145,19 @@ impl Audition {
                 .as_ref()
                 .is_none_or(|deck| deck.id != clip.id || deck.index != index);
             if replaced {
-                *slot = Some(Deck::new(index, clip, self.waker.as_ref()));
+                let path = self
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.audio_path(clip.id));
+                *slot = path.map(|path| Deck::new(index, clip, path, self.waker.as_ref()));
             }
-            let deck = slot.as_mut().unwrap();
+            let Some(deck) = slot.as_mut() else {
+                if active.is_some() {
+                    self.issue = Some(format!("Audio file unavailable for {}", clip.name));
+                    return self.pause();
+                }
+                continue;
+            };
             let player = &deck.player;
             let shifted = (deck.origin - clip.source_at(0.0)).abs() > 1e-6;
             deck.origin = clip.source_at(0.0);

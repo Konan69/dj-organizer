@@ -1,7 +1,8 @@
+use dj_backend::{
+    Backend, DownloadJob, DownloadSource, JobState, YtmClassification, YtmDiff, YtmLocalPlaylist,
+    YtmPlaylist, YtmStatus,
+};
 use rune_kit::Select;
-use serde_json::{Value, json};
-
-use crate::api::{Api, Result};
 
 use super::*;
 
@@ -17,79 +18,10 @@ pub(super) struct Upstream {
 }
 
 struct UpstreamData {
-    status: Status,
-    diff: Vec<Diff>,
-    candidates: Vec<Candidate>,
-    classification: Classification,
-}
-
-#[derive(Deserialize)]
-struct Status {
-    reachable: bool,
-    reason: Option<String>,
-    owner: Option<String>,
-    discovered: usize,
-    linked: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Classification {
-    upstream_only: Vec<RemotePlaylist>,
-    local_only: Vec<LocalPlaylist>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemotePlaylist {
-    ytm_id: String,
-    title: String,
-    fetched_at: Option<u64>,
-    count: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocalPlaylist {
-    name: String,
-    local_count: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Candidate {
-    ytm_id: String,
-    title: String,
-    local_playlist_id: Option<Id>,
-    fetched_at: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Diff {
-    playlist: String,
-    local_playlist_id: Id,
-    sources: Vec<serde::de::IgnoredAny>,
-    ytm_count: usize,
-    local_count: usize,
-    matched: usize,
-    missing_locally: Vec<RemoteTrack>,
-    extra_locally: Vec<LocalTrack>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteTrack {
-    video_id: String,
-    title: Option<String>,
-    artist: Option<String>,
-    url: String,
-}
-
-#[derive(Deserialize)]
-struct LocalTrack {
-    title: Option<String>,
-    artist: Option<String>,
+    status: YtmStatus,
+    diff: Vec<YtmDiff>,
+    candidates: Vec<YtmPlaylist>,
+    classification: YtmClassification,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,12 +31,12 @@ enum Section {
     Links,
 }
 
-fn fetch(api: &Api) -> Result<UpstreamData> {
+fn fetch(backend: &Backend) -> anyhow::Result<UpstreamData> {
     Ok(UpstreamData {
-        status: api.get("/ytm/status")?,
-        diff: api.get("/ytm/diff")?,
-        candidates: api.get("/ytm/candidates")?,
-        classification: api.get("/ytm/classify")?,
+        status: backend.ytm_status()?,
+        diff: backend.ytm_diff()?,
+        candidates: backend.ytm_candidates()?,
+        classification: backend.ytm_classify()?,
     })
 }
 
@@ -117,13 +49,7 @@ pub(super) fn load(s: &mut State) {
             let discover = data.status.reachable && data.status.discovered == 0;
             s.tools.upstream.data = Some(data);
             if discover && s.modal == Some(Tool::Upstream) {
-                act(
-                    s,
-                    "Finding your playlists…",
-                    "/ytm/discover",
-                    json!({}),
-                    None,
-                );
+                act(s, "Finding your playlists…", Backend::discover, None);
             }
         }
         Err(error) => s.notice = Some(error),
@@ -132,11 +58,10 @@ pub(super) fn load(s: &mut State) {
 
 const REFRESHING: &str = "Refreshing…";
 
-fn act(
+fn act<T>(
     s: &mut State,
     label: &'static str,
-    path: &'static str,
-    body: Value,
+    work: impl FnOnce(&Backend) -> anyhow::Result<T> + Send + 'static,
     message: Option<String>,
 ) {
     if s.tools.upstream.busy.is_some() {
@@ -144,9 +69,9 @@ fn act(
     }
     s.tools.upstream.busy = Some(label);
     s.request(
-        move |api| {
-            api.post::<Value>(path, body)?;
-            Ok(fetch(api))
+        move |backend| {
+            work(backend)?;
+            Ok(fetch(backend).map_err(|error| error.to_string()))
         },
         move |s, result| {
             s.tools.upstream.busy = None;
@@ -172,22 +97,22 @@ fn running(state: &Upstream) -> bool {
     state.jobs.iter().any(|job| job.state == JobState::Running)
 }
 
-fn download(s: &mut State, folder: String, body: Value, adopt: Option<String>) {
+fn download(s: &mut State, folder: String, source: DownloadSource, adopt: bool) {
     if running(&s.tools.upstream) || s.tools.upstream.busy.is_some() {
         return;
     }
-    s.tools.upstream.busy = Some(if adopt.is_some() {
+    s.tools.upstream.busy = Some(if adopt {
         "Creating playlist…"
     } else {
         "Starting…"
     });
     let message = format!("Downloading into “{folder}”");
     s.request(
-        move |api| {
-            if let Some(id) = adopt {
-                api.post::<Value>("/ytm/adopt", json!({ "ytmId": id }))?;
+        move |backend| {
+            if adopt && let DownloadSource::Playlist(id) = &source {
+                backend.ytm_adopt(id)?;
             }
-            api.post::<DownloadJob>("/download", body)
+            backend.download(folder, source)
         },
         move |s, result| {
             s.tools.upstream.busy = None;
@@ -209,9 +134,9 @@ fn download(s: &mut State, folder: String, body: Value, adopt: Option<String>) {
 
 fn poll_downloads(s: &mut State) {
     s.request(
-        |api| {
+        |backend| {
             std::thread::sleep(JOB_POLL);
-            api.get("/download")
+            backend.download_jobs()
         },
         |s, result| match result {
             Ok(jobs) => {
@@ -269,7 +194,7 @@ fn section(
     body.child(card().child(header.child(muted(count.to_string()))))
 }
 
-fn only_upstream(items: &[RemotePlaylist], state: &Upstream, k: &Kit) -> El {
+fn only_upstream(items: &[YtmPlaylist], state: &Upstream, k: &Kit) -> El {
     let busy = state.busy.is_some();
     let mut body = lines();
     if items.is_empty() {
@@ -295,11 +220,11 @@ fn only_upstream(items: &[RemotePlaylist], state: &Upstream, k: &Kit) -> El {
                 false,
                 busy,
                 move |s| {
+                    let id = id.clone();
                     act(
                         s,
                         "Loading…",
-                        "/ytm/refresh",
-                        json!({ "ytmIds": [id] }),
+                        move |backend| backend.ytm_refresh(Some(vec![id]), false),
                         Some(format!("Loaded “{title}”")),
                     );
                 },
@@ -312,34 +237,29 @@ fn only_upstream(items: &[RemotePlaylist], state: &Upstream, k: &Kit) -> El {
             false,
             busy || running(state),
             move |s| {
-                download(
-                    s,
-                    title.clone(),
-                    json!({ "folder": title, "ytmId": id }),
-                    Some(id.clone()),
-                );
+                download(s, title.clone(), DownloadSource::Playlist(id.clone()), true);
             },
         )));
     }
     body
 }
 
-fn only_local(items: &[LocalPlaylist]) -> El {
+fn only_local(items: &[YtmLocalPlaylist]) -> El {
     let mut body = lines();
     if items.is_empty() {
         return body.child(line().child(label("None")));
     }
     for item in items {
-        let mut row = line().child(label(item.name.as_str()));
-        if let Some(count) = item.local_count {
-            row = row.child(muted(plural(count, "track")));
-        }
-        body = body.child(row);
+        body = body.child(
+            line()
+                .child(label(item.name.as_str()))
+                .child(muted(plural(item.local_count, "track"))),
+        );
     }
     body
 }
 
-fn links(items: &[Candidate], s: &State, k: &Kit, overlays: &mut Vec<El>) -> El {
+fn links(items: &[YtmPlaylist], s: &State, k: &Kit, overlays: &mut Vec<El>) -> El {
     let state = &s.tools.upstream;
     let busy = state.busy.is_some();
     let mut body = lines();
@@ -369,11 +289,11 @@ fn links(items: &[Candidate], s: &State, k: &Kit, overlays: &mut Vec<El>) -> El 
                 false,
                 busy,
                 move |s| {
+                    let id = id.clone();
                     act(
                         s,
                         "Creating playlist…",
-                        "/ytm/adopt",
-                        json!({ "ytmId": id }),
+                        move |backend| backend.ytm_adopt(&id),
                         Some(format!("Created “{title}”")),
                     );
                 },
@@ -397,20 +317,19 @@ fn links(items: &[Candidate], s: &State, k: &Kit, overlays: &mut Vec<El>) -> El 
                     .data
                     .as_ref()
                     .and_then(|data| data.playlists.iter().find(|p| p.name == value));
-                if let Some(playlist) = playlist {
+                let id = id.clone();
+                if let Some(local_id) = playlist.map(|p| p.id) {
                     act(
                         s,
                         "Linking…",
-                        "/ytm/link",
-                        json!({ "ytmId": id, "localPlaylistId": playlist.id }),
+                        move |backend| backend.ytm_link(local_id, &id),
                         Some(format!("Linked to {value}")),
                     );
                 } else {
                     act(
                         s,
                         "Unlinking…",
-                        "/ytm/unlink",
-                        json!({ "ytmId": id }),
+                        move |backend| backend.ytm_unlink(&id),
                         Some("Unlinked".into()),
                     );
                 }
@@ -431,7 +350,7 @@ fn title(artist: Option<&str>, title: Option<&str>) -> String {
     }
 }
 
-fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) -> El {
+fn linked_playlists(items: &[YtmDiff], state: &Upstream, linked: usize, k: &Kit) -> El {
     if items.is_empty() {
         return empty(if linked == 0 {
             "Nothing linked yet"
@@ -455,8 +374,8 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
             )
             .grow(1.0),
         );
-        if item.sources.len() > 1 {
-            heading = heading.child(badge(plural(item.sources.len(), "source"), Tone::Neutral));
+        if item.source_count > 1 {
+            heading = heading.child(badge(plural(item.source_count, "source"), Tone::Neutral));
         }
         let missing = item.missing_locally.len();
         if missing > 0 {
@@ -498,8 +417,8 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
                             download(
                                 s,
                                 folder.clone(),
-                                json!({ "folder": folder, "videoIds": ids }),
-                                None,
+                                DownloadSource::Videos(ids.clone()),
+                                false,
                             );
                         },
                     )),
@@ -512,7 +431,7 @@ fn linked_playlists(items: &[Diff], state: &Upstream, linked: usize, k: &Kit) ->
                     .child(badge("YouTube only", Tone::Neutral).w(96.0))
                     .child(link(
                         &title,
-                        track.url.clone(),
+                        format!("https://music.youtube.com/watch?v={}", track.video_id),
                         format!("ytm-track-{id}-{}", track.video_id),
                         k,
                     )),
@@ -662,8 +581,7 @@ pub(super) fn view(s: &State, k: &Kit, overlays: &mut Vec<El>) -> (El, Option<El
             act(
                 s,
                 "Scanning your channel…",
-                "/ytm/discover",
-                json!({}),
+                Backend::discover,
                 Some("Channel rescanned".into()),
             );
         }))
@@ -682,8 +600,7 @@ pub(super) fn view(s: &State, k: &Kit, overlays: &mut Vec<El>) -> (El, Option<El
                     act(
                         s,
                         REFRESHING,
-                        "/ytm/refresh",
-                        json!({}),
+                        |backend| backend.ytm_refresh(None, false),
                         Some("Playlists refreshed".into()),
                     );
                 },

@@ -12,3 +12,5 @@ dj-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }
+html-escape = "0.2.13"
+icu_collator = "2.4"

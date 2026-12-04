@@ -1,12 +1,13 @@
-use anyhow::{Result, bail};
-use dj_core::{action::Outcome, model::StagedTrack};
+use crate::model::{
+    StageReport, StagedDecision, StagedFlag, StagedGroup, StagedStatus, StagedTrack,
+};
+use anyhow::{Context, Result, bail};
 use dj_store::Store;
+use indexmap::{IndexMap, map::Entry};
 use rusqlite::{Connection, params};
-use serde::Serialize;
-use serde_json::json;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet};
 
-pub const SYNC_EXCLUSIONS: &str = "'Chill house','Dubstep'";
+pub(crate) const SYNC_EXCLUSIONS: &str = "'Chill house','Dubstep'";
 const MEMBERSHIP_EXCLUSIONS: &str = "'BANGERS !!!!','Chill house','Dubstep','OG Grime'";
 
 struct Candidate {
@@ -18,8 +19,8 @@ struct Candidate {
     flags: Vec<&'static str>,
 }
 
-pub fn stage(conn: &mut Connection) -> Outcome {
-    let mut unique = BTreeMap::new();
+pub fn stage(conn: &mut Connection) -> Result<StageReport> {
+    let mut unique = IndexMap::new();
     let mut stmt = conn.prepare(&format!(
         "SELECT t.video_id,t.ytm_id,p.name,t.title,t.artist,
                 COALESCE(y.count,0),COALESCE(t.unavailable,0)
@@ -96,67 +97,77 @@ pub fn stage(conn: &mut Connection) -> Outcome {
         }
     }
     tx.commit()?;
-    Ok(json!({ "staged": staged, "skipped": skipped, "byPlaylist": by_playlist }))
+    Ok(StageReport {
+        staged,
+        skipped,
+        by_playlist,
+    })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Group {
-    local_playlist: Option<String>,
-    rows: Vec<serde_json::Value>,
-    counts: BTreeMap<String, usize>,
-}
-
-pub fn list(store: &Store) -> Outcome {
+pub fn list(store: &Store) -> Result<Vec<StagedGroup>> {
     let mut groups = BTreeMap::new();
-    for StagedTrack {
-        video_id,
-        ytm_id,
-        local_playlist,
-        title,
-        artist,
-        status,
-        flags,
-        staged_at,
-    } in store.staged()?
-    {
+    for row in store.staged()? {
+        let local_playlist = row
+            .local_playlist
+            .context("staged track has no destination")?;
+        let status = match row.status.as_str() {
+            "pending" => StagedStatus::Pending,
+            "approved" => StagedStatus::Approved,
+            "rejected" => StagedStatus::Rejected,
+            "downloaded" => StagedStatus::Downloaded,
+            status => bail!("unknown staged status {status}"),
+        };
         let group = groups
             .entry(local_playlist.clone())
-            .or_insert_with(|| Group {
-                local_playlist: local_playlist.clone(),
+            .or_insert_with(|| StagedGroup {
+                local_playlist,
                 rows: Vec::new(),
-                counts: ["pending", "approved", "rejected", "downloaded"]
-                    .into_iter()
-                    .map(|status| (status.to_owned(), 0))
-                    .collect(),
             });
-        *group.counts.entry(status.clone()).or_default() += 1;
-        group.rows.push(json!({
-            "videoId": video_id, "ytmId": ytm_id, "localPlaylist": local_playlist,
-            "title": title, "artist": artist, "status": status,
-            "flags": flags.unwrap_or_default(), "stagedAt": staged_at,
-        }));
+        group.rows.push(StagedTrack {
+            video_id: row.video_id,
+            title: row.title,
+            artist: row.artist,
+            status,
+            flags: row.flags,
+        });
     }
-    Ok(serde_json::to_value(
-        groups.into_values().collect::<Vec<_>>(),
-    )?)
+    Ok(groups.into_values().collect())
 }
 
-pub fn set_status(conn: &Connection, video_id: &str, status: &str) -> Outcome {
-    let other = match status {
-        "approved" => "rejected",
-        "rejected" => "approved",
-        _ => bail!("staged status must be approved or rejected"),
+pub fn change_status(conn: &Connection, ids: &[String], decision: StagedDecision) -> Result<usize> {
+    let (status, other) = match decision {
+        StagedDecision::Approve => ("approved", "rejected"),
+        StagedDecision::Reject => ("rejected", "approved"),
     };
-    let updated = conn.execute(
-        "UPDATE ytm_staged SET status=?1 WHERE video_id=?2 AND status IN ('pending',?3)",
-        params![status, video_id, other],
-    )?;
-    Ok(json!({ "updated": updated, "skipped": 1 - updated }))
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0;
+    for id in ids.iter().collect::<HashSet<_>>() {
+        updated += tx.execute(
+            "UPDATE ytm_staged SET status=?1 WHERE video_id=?2 AND status IN ('pending',?3)",
+            params![status, id, other],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated)
 }
 
-pub fn add_flag(conn: &Connection, video_id: &str, flag: &str) -> Result<()> {
-    conn.execute(
+pub fn flag(conn: &Connection, ids: &[String], flag: StagedFlag) -> Result<usize> {
+    let flag = match flag {
+        StagedFlag::Unavailable => "unavailable",
+        StagedFlag::Premium => "premium",
+        StagedFlag::InLibrary => "in-library",
+    };
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0;
+    for id in ids.iter().collect::<HashSet<_>>() {
+        updated += add_flag(&tx, id, flag)?;
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
+fn add_flag(conn: &Connection, video_id: &str, flag: &str) -> Result<usize> {
+    Ok(conn.execute(
         "UPDATE ytm_staged SET
             flags=CASE WHEN COALESCE(flags,'')='' THEN ?1
                        WHEN instr(','||flags||',',','||?1||',')>0 THEN flags
@@ -164,8 +175,7 @@ pub fn add_flag(conn: &Connection, video_id: &str, flag: &str) -> Result<()> {
             status='pending'
          WHERE video_id=?2 AND status IN ('pending','approved')",
         params![flag, video_id],
-    )?;
-    Ok(())
+    )?)
 }
 
 pub fn backfill_memberships(conn: &mut Connection) -> Result<usize> {
@@ -195,7 +205,7 @@ pub fn backfill_memberships(conn: &mut Connection) -> Result<usize> {
     Ok(added)
 }
 
-pub fn add_download_memberships(
+pub(crate) fn add_download_memberships(
     conn: &Connection,
     primary: &str,
     video_id: &str,
@@ -216,7 +226,7 @@ pub fn add_download_memberships(
     Ok(added)
 }
 
-fn add_membership(conn: &Connection, playlist_id: i64, track_id: i64) -> Result<usize> {
+pub(crate) fn add_membership(conn: &Connection, playlist_id: i64, track_id: i64) -> Result<usize> {
     let added = conn.execute(
         "INSERT OR IGNORE INTO memberships(playlist_id,track_id,sort)
          SELECT ?1,?2,COALESCE(MAX(sort),0)+1 FROM memberships WHERE playlist_id=?1",

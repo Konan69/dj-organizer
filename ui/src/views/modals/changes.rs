@@ -1,5 +1,6 @@
 use super::*;
-use serde_json::json;
+use dj_backend::rekordbox::{ChangeList, ChangedTrack, library_relative};
+use dj_backend::{DuplicateList, DuplicateTrack};
 
 #[derive(Default)]
 pub(super) struct Duplicates {
@@ -8,36 +9,9 @@ pub(super) struct Duplicates {
     busy: bool,
 }
 
-#[derive(Deserialize)]
-struct DuplicateList {
-    count: usize,
-    reclaim: u64,
-    groups: Vec<DuplicateGroup>,
-}
-
-#[derive(Deserialize)]
-struct DuplicateGroup {
-    kind: String,
-    why: String,
-    keep: Copy,
-    redundant: Vec<Copy>,
-    reclaim: u64,
-}
-
-#[derive(Deserialize)]
-struct Copy {
-    id: Id,
-    title: Option<String>,
-    filename: String,
-    folder: String,
-    ext: String,
-    bitrate: Option<u64>,
-    playlists: Vec<Id>,
-}
-
 pub(super) fn load_duplicates(s: &mut State) {
     s.request(
-        |api| api.get("/duplicates"),
+        Backend::duplicates,
         |s, result| match result {
             Ok(data) => s.tools.duplicates.data = Some(data),
             Err(error) => s.notice = Some(error),
@@ -46,16 +20,9 @@ pub(super) fn load_duplicates(s: &mut State) {
 }
 
 fn resolve(s: &mut State) {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Resolved {
-        staged: usize,
-        memberships_merged: usize,
-        skipped_manual: usize,
-    }
     s.tools.duplicates.busy = true;
     s.request(
-        |api| api.post::<Resolved>("/duplicates/resolve", json!({})),
+        Backend::resolve_duplicates,
         |s, result| {
             s.tools.duplicates.busy = false;
             match result {
@@ -92,7 +59,7 @@ fn mb(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / 1e6)
 }
 
-fn duplicate_line(s: &State, track: &Copy, keep: bool) -> El {
+fn duplicate_line(s: &State, track: &DuplicateTrack, keep: bool) -> El {
     let name = format!("{}/{}", track.folder, track.filename);
     let mut details = col()
         .grow(1.0)
@@ -130,7 +97,7 @@ pub(super) fn duplicates(s: &State, k: &Kit) -> (El, Option<El>) {
         let id = item.keep.id;
         let title = item.keep.title.as_deref().unwrap_or(&item.keep.filename);
         let open = state.open.contains(&id);
-        let kind = match item.kind.as_str() {
+        let kind = match item.kind {
             "identical" => "Identical",
             "source" => "Same source",
             "twin" => "Same name",
@@ -194,63 +161,16 @@ pub(super) struct Changes {
     applying: bool,
 }
 
-#[derive(Deserialize)]
-struct ChangeList {
-    summary: Summary,
-    playlists: PlaylistChanges,
-    deletes: Vec<DeletedFile>,
-}
-
-#[derive(Deserialize)]
-struct Summary {
-    clean: bool,
-}
-
-#[derive(Deserialize)]
-struct PlaylistChanges {
-    created: Vec<PlaylistCount>,
-    deleted: Vec<PlaylistCount>,
-    modified: Vec<Modified>,
-}
-
-#[derive(Deserialize)]
-struct PlaylistCount {
-    name: String,
-    tracks: usize,
-}
-
-#[derive(Deserialize)]
-struct Modified {
-    name: String,
-    baseline: usize,
-    staged: usize,
-    added: Vec<ChangedTrack>,
-    removed: Vec<ChangedTrack>,
-}
-
-#[derive(Deserialize)]
-struct ChangedTrack {
-    id: Option<Id>,
-    filename: String,
-    title: Option<String>,
-    artist: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DeletedFile {
-    path: String,
-}
-
 pub(super) fn load(s: &mut State) {
     s.request(
-        |api| api.get("/changes"),
+        Backend::changes,
         |s, result| match result {
             Ok(data) => s.tools.changes.data = Some(data),
             Err(error) => s.notice = Some(error),
         },
     );
     s.request(
-        |api| api.get_text("/changes.txt"),
+        Backend::changes_text,
         |s, result| match result {
             Ok(plain) => s.tools.changes.plain = plain,
             Err(error) => s.notice = Some(error),
@@ -259,54 +179,30 @@ pub(super) fn load(s: &mut State) {
 }
 
 fn apply(s: &mut State) {
-    #[derive(Deserialize)]
-    struct Applied {
-        ok: bool,
-        output: String,
-        reopened: bool,
-    }
     s.tools.changes.applying = true;
-    s.request(
-        |api| {
-            let r: Applied = api.post("/apply/rekordbox", json!({}))?;
-            if r.ok {
-                return Ok(r.reopened);
+    s.request(Backend::apply, |s, result| {
+        s.tools.changes.applying = false;
+        match result {
+            Ok(applied) if applied.ok => {
+                s.notice = Some("Applied to rekordbox".into());
+                s.reload();
+                load(s);
             }
-            let errors = r
-                .output
-                .lines()
-                .filter(|line| {
-                    ["FAILED", "REFUSED", "REVIEW"]
-                        .iter()
-                        .any(|word| line.contains(word))
-                })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            Err(if errors.is_empty() {
-                "rekordbox import failed".into()
-            } else {
-                errors
-            })
-        },
-        |s, result| {
-            s.tools.changes.applying = false;
-            match result {
-                Ok(reopened) => {
-                    s.notice = Some(
-                        if reopened {
-                            "Applied to rekordbox, reopening it"
-                        } else {
-                            "Applied to rekordbox"
-                        }
-                        .into(),
-                    );
-                    s.reload();
-                    load(s);
+            Ok(applied) => {
+                let mut errors = applied.report.failed;
+                if applied.duplicate_paths > 0 {
+                    errors.push(format!("{} duplicate paths", applied.duplicate_paths));
                 }
-                Err(error) => s.notice = Some(error),
+                if applied.bad_mnt_paths > 0 {
+                    errors.push(format!("{} /mnt paths", applied.bad_mnt_paths));
+                }
+                s.notice = Some(errors.join(" · "));
+                s.reload();
+                load(s);
             }
-        },
-    );
+            Err(error) => s.notice = Some(error),
+        }
+    });
 }
 
 fn playlist_line(s: &State, track: &ChangedTrack, added: bool) -> El {
@@ -439,14 +335,11 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             );
             if state.show_deletes {
                 for file in &data.deletes {
-                    let path = file
-                        .path
-                        .strip_prefix("/mnt/c/Users/kixey/Music/tracks/")
-                        .unwrap_or(&file.path);
+                    let path = library_relative(&file.path);
                     group_card = group_card.child(
                         line()
                             .child(mark("Delete", Tone::Danger))
-                            .child(label(path)),
+                            .child(label(path.as_str())),
                     );
                 }
             }
@@ -457,7 +350,7 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
         .justify_end()
         .child(export(
             "Download",
-            "/changes.txt".into(),
+            Backend::changes_text,
             "changeset.txt".into(),
             k,
         ))

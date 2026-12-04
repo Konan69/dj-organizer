@@ -12,3 +12,7 @@ serde_json.workspace = true
 dj-store.workspace = true
 rusqlite.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+indexmap = "2"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+icu_collator = "2"

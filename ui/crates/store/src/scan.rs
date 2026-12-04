@@ -5,7 +5,7 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::Accessor;
 use regex::Regex;
 use rusqlite::params;
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -29,9 +29,20 @@ struct Known {
     hashed: bool,
 }
 
+#[derive(Serialize)]
+pub struct ScanSummary {
+    pub added: usize,
+    pub missing: usize,
+    pub total: i64,
+    pub hashed: usize,
+}
+
 impl Store {
-    /// Scan files and persist new or changed metadata and missing-file flags.
-    pub fn scan(&mut self, root: &Path) -> anyhow::Result<Value> {
+    pub fn scan(&mut self, root: &Path) -> anyhow::Result<ScanSummary> {
+        self.rescan(root, false)
+    }
+
+    pub fn rescan(&mut self, root: &Path, full: bool) -> anyhow::Result<ScanSummary> {
         let root = std::path::absolute(root)?;
         let files = fs::read_dir(&root).with_context(|| format!("open {}", root.display()))?;
         let tx = self.conn.transaction()?;
@@ -99,7 +110,8 @@ impl Store {
                     continue;
                 };
                 let size = metadata.len() as i64;
-                let unchanged = existing.is_some_and(|track| track.size == Some(size));
+                let same_size = existing.is_some_and(|track| track.size == Some(size));
+                let unchanged = !full && same_size;
                 let id = if let Some(track) = existing.filter(|_| unchanged) {
                     tx.execute(
                         "UPDATE tracks SET path=?,filename=?,folder=?,missing=0 WHERE id=?
@@ -158,7 +170,9 @@ impl Store {
                          folder=excluded.folder,ext=excluded.ext,title=excluded.title,artist=excluded.artist,
                          album=excluded.album,genre=excluded.genre,duration=excluded.duration,bitrate=excluded.bitrate,
                          size=excluded.size,video_id=excluded.video_id,missing=0,
-                         content_hash=NULL,hash_scope=NULL,hashed_at=NULL RETURNING id",
+                         content_hash=CASE WHEN tracks.size=excluded.size THEN tracks.content_hash END,
+                         hash_scope=CASE WHEN tracks.size=excluded.size THEN tracks.hash_scope END,
+                         hashed_at=CASE WHEN tracks.size=excluded.size THEN tracks.hashed_at END RETURNING id",
                         params![existing.map(|t| t.id), stored_path, filename, folder, ext, title, artist,
                             album, genre, duration, bitrate, size, video_id, at],
                         |row| row.get::<_, i64>(0),
@@ -168,7 +182,7 @@ impl Store {
                     }
                     id
                 };
-                if (!unchanged || !existing.is_some_and(|track| track.hashed))
+                if (!same_size || !existing.is_some_and(|track| track.hashed))
                     && let Ok((hash, scope)) = content_hash(&path, metadata.len(), &mut hash_buffer)
                 {
                     tx.execute(
@@ -192,7 +206,12 @@ impl Store {
                 row.get(0)
             })?;
         tx.commit()?;
-        Ok(json!({"added": added, "missing": missing, "total": total, "hashed": hashed}))
+        Ok(ScanSummary {
+            added,
+            missing,
+            total,
+            hashed,
+        })
     }
 }
 
@@ -210,7 +229,6 @@ struct ProbeTags {
 
 fn probe_tags(path: &Path) -> ProbeTags {
     let mut tags = ProbeTags::default();
-    // Lofty cannot read WebM or expose a FLAC PURL tag.
     let Ok(output) = Command::new("ffprobe")
         .args([
             "-v",
@@ -276,7 +294,6 @@ fn content_hash(path: &Path, size: u64, buffer: &mut [u8]) -> io::Result<(String
     file.seek(SeekFrom::Start(start))?;
     let mut remaining = end - start;
     let mut hash = 0;
-    // Legacy identity seeds each 1 MiB chunk with the previous chunk's hash.
     while remaining != 0 {
         let length = remaining.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..length])?;

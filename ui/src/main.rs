@@ -1,6 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod api;
 mod keys;
 mod kit;
 mod player;
@@ -8,10 +7,13 @@ mod views;
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use api::{Api, Facts, Id, LibraryState, TrackFacts};
+use dj_backend::{Backend, Id, LibraryState, prep::TrackFacts};
 use player::Preview;
 use rune::{
     App, AppSpec, Color, Cx, El, TextEdit, TextStyle, Tx, Waker, col, el, oklch, row, text,
@@ -91,10 +93,11 @@ enum Tab {
 }
 
 type Update = Box<dyn FnOnce(&mut State) + Send>;
-type Request = Box<dyn FnOnce(&Api) -> Update + Send>;
+type Request = Box<dyn FnOnce(&Backend) -> Update + Send>;
 
 #[derive(Default)]
 struct State {
+    backend: Option<Arc<Backend>>,
     data: Option<LibraryState>,
     facts: HashMap<Id, TrackFacts>,
     library: Library,
@@ -114,19 +117,18 @@ struct State {
     studio: views::studio::StudioState,
     learn: views::learn::LearnState,
     tools: views::modals::ToolsState,
-    /// Requests sent to the API worker and not yet completed; `--settle` waits for zero.
     inflight: u32,
 }
 
 impl State {
     fn request<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&Api) -> api::Result<T> + Send + 'static,
-        done: impl FnOnce(&mut State, api::Result<T>) + Send + 'static,
+        work: impl FnOnce(&Backend) -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
     ) {
         self.inflight += 1;
-        let request: Request = Box::new(|api| {
-            let result = work(api);
+        let request: Request = Box::new(|backend| {
+            let result = work(backend).map_err(|error| error.to_string());
             Box::new(|s: &mut State| {
                 s.inflight -= 1;
                 done(s, result)
@@ -144,28 +146,22 @@ impl State {
 
     fn reload(&mut self) {
         self.loading = true;
-        self.request(
-            |api| api.get("/state"),
-            |s, result| {
-                s.loading = false;
-                match result {
-                    Ok(data) => s.install(data),
-                    Err(error) => s.notice = Some(error),
-                }
-            },
-        );
+        self.request(Backend::state, |s, result| {
+            s.loading = false;
+            match result {
+                Ok(data) => s.install(data),
+                Err(error) => s.notice = Some(error),
+            }
+        });
         if self.facts.is_empty() {
             self.facts_loading = true;
-            self.request(
-                |api| api.get::<Facts>("/suggestions/model"),
-                |s, result| {
-                    s.facts_loading = false;
-                    if let Ok(facts) = result {
-                        s.facts = facts.tracks.into_iter().map(|t| (t.id, t)).collect();
-                        s.refresh_rows();
-                    }
-                },
-            );
+            self.request(Backend::suggestion_model, |s, result| {
+                s.facts_loading = false;
+                if let Ok(facts) = result {
+                    s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
+                    s.refresh_rows();
+                }
+            });
         }
     }
 
@@ -186,9 +182,9 @@ fn setup(s: &mut State, wake: Waker) {
     s.covers.setup(wake.clone());
     let (requests, jobs) = mpsc::channel::<Request>();
     let (results, updates) = mpsc::channel();
-    let api = Api::new();
-    if let Err(error) = rune::task::serve("dj-api", jobs, move |job| {
-        if results.send(job(&api)).is_err() {
+    let backend = s.backend.clone().expect("backend opened at startup");
+    if let Err(error) = rune::task::serve("dj-backend", jobs, move |job| {
+        if results.send(job(&backend)).is_err() {
             return ControlFlow::Break(());
         }
         wake();
@@ -326,21 +322,20 @@ fn top(s: &State) -> El {
         .data
         .as_ref()
         .map_or(("".to_owned(), Tool::Ops, false), |d| {
-            let plan = &d.plan.rekordbox;
-            if plan.pending > 0 {
+            if d.pending_rekordbox > 0 {
                 (
                     format!(
                         "{}{} to apply",
-                        if plan.stale { "About " } else { "" },
-                        plan.pending
+                        if d.rekordbox_stale { "About " } else { "" },
+                        d.pending_rekordbox
                     ),
                     Tool::Changes,
-                    plan.stale,
+                    d.rekordbox_stale,
                 )
-            } else if !d.changes.clean {
-                ("Changes staged".into(), Tool::Changes, plan.stale)
+            } else if !d.changes_clean {
+                ("Changes staged".into(), Tool::Changes, d.rekordbox_stale)
             } else {
-                ("In sync".into(), Tool::Ops, plan.stale)
+                ("In sync".into(), Tool::Ops, d.rekordbox_stale)
             }
         });
     let ok = oklch(0.8, 0.16, 150.0);
@@ -780,10 +775,31 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     rune_kit::root(shell, layer)
 }
 
-fn main() {
-    if !rune::is_headless() && !rune::single_instance("dj-organizer") {
-        return;
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--import-legacy") {
+        let Some(path) = args.next().filter(|_| args.next().is_none()) else {
+            eprintln!("Usage: dj-organizer --import-legacy <path>");
+            return ExitCode::FAILURE;
+        };
+        return match Backend::open().and_then(|backend| backend.import_legacy(Path::new(&path))) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Could not import the legacy library: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
+    if !rune::is_headless() && !rune::single_instance("dj-organizer") {
+        return ExitCode::SUCCESS;
+    }
+    let backend = match Backend::open() {
+        Ok(backend) => Arc::new(backend),
+        Err(error) => {
+            eprintln!("Could not open the library: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let spec = AppSpec {
         fonts: &[include_bytes!("../assets/Manrope-Variable.ttf")],
         families: ("Manrope ExtraLight", "Manrope ExtraLight"),
@@ -793,9 +809,14 @@ fn main() {
         ..AppSpec::new("dj-organizer", (1280.0, 800.0), State::default, view)
     };
     App::new(spec)
+        .init(move || State {
+            backend: Some(backend),
+            ..State::default()
+        })
         .on_key_capture(views::library::on_escape)
         .settle_ready(Duration::from_secs(10), |s| {
             !s.loading && !s.facts_loading && !s.library.busy && s.inflight == 0 && s.covers.idle()
         })
         .run();
+    ExitCode::SUCCESS
 }

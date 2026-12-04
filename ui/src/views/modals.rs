@@ -6,11 +6,11 @@ mod upstream;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dj_backend::{Backend, Id};
 use rune::{El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, oklch, row, text};
 use rune_kit::{Button, ButtonVariant, CheckboxColors, ControlSize, Kit};
-use serde::Deserialize;
 
-use crate::{INK, MUTED, RAISED, SURFACE, State, api::Id, button, kit};
+use crate::{INK, MUTED, RAISED, SURFACE, State, button, kit};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -396,7 +396,12 @@ fn ago(timestamp: Option<u64>) -> String {
     }
 }
 
-fn export(name: &'static str, path: String, filename: String, k: &Kit) -> El {
+fn export(
+    name: &'static str,
+    contents: impl Fn(&Backend) -> anyhow::Result<String> + Clone + Send + 'static,
+    filename: String,
+    k: &Kit,
+) -> El {
     Button::new(name)
         .variant(ButtonVariant::Outline)
         .control_size(ControlSize::Large)
@@ -408,7 +413,7 @@ fn export(name: &'static str, path: String, filename: String, k: &Kit) -> El {
                 .child(text(name).font(font).color(ink))
         })
         .on_press_tx(move |_: &mut State, tx| {
-            let path = path.clone();
+            let contents = contents.clone();
             let options = FileDialogOptions {
                 title: name.into(),
                 file_name: Some(filename.clone()),
@@ -417,10 +422,7 @@ fn export(name: &'static str, path: String, filename: String, k: &Kit) -> El {
             .filter("Text", &["txt"]);
             tx.save_file(options, move |s: &mut State, answer, _| match answer {
                 Ok(Some(file)) => s.request(
-                    move |api| {
-                        let contents = api.get_text(&path)?;
-                        std::fs::write(file, contents).map_err(|e| e.to_string())
-                    },
+                    move |backend| Ok(std::fs::write(file, contents(backend)?)?),
                     |s, result| s.notice = Some(result.err().unwrap_or_else(|| "Saved".into())),
                 ),
                 Ok(None) => (),
@@ -443,27 +445,4 @@ fn link(name: &str, url: String, key: impl Into<String>, k: &Kit) -> El {
         .key(key)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DownloadJob {
-    job_id: String,
-    folder: String,
-    state: JobState,
-    total: usize,
-    completed: usize,
-    skipped: Vec<serde::de::IgnoredAny>,
-    failed: Vec<serde::de::IgnoredAny>,
-    files: Vec<serde::de::IgnoredAny>,
-    error: Option<String>,
-}
-
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum JobState {
-    Running,
-    Done,
-    Error,
-}
-
-// The download API has no progress stream. Match the web client's 1.5-second polling cadence.
 const JOB_POLL: std::time::Duration = std::time::Duration::from_millis(1500);

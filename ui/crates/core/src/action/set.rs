@@ -5,14 +5,12 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SetAction {
     ListSets,
-    /// Full saved draft, looked up by stable ID or name.
     GetSet {
         name: String,
     },
     GetDraft {
         set_id: Option<String>,
     },
-    /// Save the full draft at its expected revision. An empty name targets the active draft.
     SaveSet {
         name: String,
         doc: serde_json::Value,
@@ -50,10 +48,8 @@ pub enum SetAction {
         seed: Option<i64>,
         set_id: Option<String>,
         local_playlist_id: Option<i64>,
-        /// A native playlist name from the rekordbox catalog.
         playlist_id: Option<String>,
         limit: Option<usize>,
-        /// "balanced", "tempo" or "key".
         priority: Option<String>,
         #[serde(default)]
         allow_half_double: bool,

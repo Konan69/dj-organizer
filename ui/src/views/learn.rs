@@ -1,85 +1,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, button};
+use dj_backend::{
+    AddedVideo as Added, Backend, LearnKind as Kind, LearnPatch, LearnQueue as Queue,
+    LearnStatus as Status, LearnVideo as Video,
+};
 use rune::{
     El, Image, ImageCache, Key, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextArea, TextInput};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-
-use crate::api::{Api, Result};
-use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, button};
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Tutorial,
-    Set,
-}
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Queued,
-    Watching,
-    Done,
-    Skipped,
-}
-
-impl Status {
-    const OPTIONS: [Self; 4] = [Self::Queued, Self::Watching, Self::Done, Self::Skipped];
-
-    fn is_open(self) -> bool {
-        matches!(self, Self::Queued | Self::Watching)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Video {
-    video_id: String,
-    title: String,
-    channel: Option<String>,
-    duration: Option<u64>,
-    kind: Kind,
-    topic: Option<String>,
-    status: Status,
-    notes: String,
-    chapters: Vec<Chapter>,
-    position: u64,
-}
-
-impl Video {
-    fn channel(&self) -> &str {
-        self.channel.as_deref().unwrap_or("Unknown channel")
-    }
-
-    fn progress(&self) -> u64 {
-        match self.duration {
-            Some(n) if n > 0 => ((self.position as f64 / n as f64 * 100.0).round() as u64).min(100),
-            _ => 0,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Chapter {
-    start: u64,
-    title: String,
-}
-
-#[derive(Deserialize)]
-struct Queue {
-    videos: Vec<Video>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Added {
-    video: Video,
-    already_had: bool,
-}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Show {
@@ -165,19 +95,16 @@ pub(crate) fn on_open(s: &mut State) {
         return;
     }
     s.learn.loading = true;
-    s.request(
-        |api| api.get::<Queue>("/learn"),
-        |s, result| {
-            s.learn.loading = false;
-            match result {
-                Ok(queue) => {
-                    s.learn.queue = Some(queue);
-                    update_badge(s);
-                }
-                Err(error) => s.notice = Some(error),
+    s.request(Backend::learn_queue, |s, result| {
+        s.learn.loading = false;
+        match result {
+            Ok(queue) => {
+                s.learn.queue = Some(queue);
+                update_badge(s);
             }
-        },
-    );
+            Err(error) => s.notice = Some(error),
+        }
+    });
 }
 
 fn update_badge(s: &mut State) {
@@ -194,7 +121,7 @@ fn update_badge(s: &mut State) {
 
 fn mutate<T: Send + 'static>(
     s: &mut State,
-    work: impl FnOnce(&Api) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&Backend) -> anyhow::Result<T> + Send + 'static,
     done: impl FnOnce(&mut State, T) + Send + 'static,
 ) {
     if s.learn.busy || s.learn.loading {
@@ -218,7 +145,7 @@ fn add(s: &mut State) {
     let kind = s.learn.kind.unwrap_or(Kind::Tutorial);
     mutate(
         s,
-        move |api| api.post("/learn", json!({ "url": url, "kind": kind })),
+        move |backend| backend.learn_add(&url, kind, None),
         |s, added: Added| {
             s.learn.url = TextEdit::default();
             s.learn.detail = Some(Detail::new(&added.video));
@@ -233,11 +160,11 @@ fn add(s: &mut State) {
     );
 }
 
-fn patch(s: &mut State, id: &str, body: Value) {
-    let path = format!("/learn/{id}");
+fn patch(s: &mut State, id: &str, edit: LearnPatch) {
+    let id = id.to_owned();
     mutate(
         s,
-        move |api| api.patch(&path, body),
+        move |backend| backend.learn_update(&id, edit),
         |s, video| {
             s.learn.replace(video);
             update_badge(s);
@@ -246,10 +173,10 @@ fn patch(s: &mut State, id: &str, body: Value) {
 }
 
 fn refresh(s: &mut State, id: &str) {
-    let path = format!("/learn/{id}/refresh");
+    let id = id.to_owned();
     mutate(
         s,
-        move |api| api.post(&path, json!(null)),
+        move |backend| backend.learn_refresh(&id),
         |s, video| {
             s.learn.replace(video);
             s.notice = Some("Details updated".into());
@@ -258,10 +185,10 @@ fn refresh(s: &mut State, id: &str) {
 }
 
 fn remove(s: &mut State, id: String) {
-    let path = format!("/learn/{id}");
+    let video = id.clone();
     mutate(
         s,
-        move |api| api.delete::<Value>(&path),
+        move |backend| backend.learn_remove(&video),
         move |s, _| {
             if let Some(queue) = &mut s.learn.queue {
                 queue.videos.retain(|video| video.video_id != id);
@@ -346,11 +273,11 @@ fn fetch_thumb(s: &mut State, id: String) {
         .get_or_insert_with(|| Arc::new(ImageCache::new(waker)))
         .clone();
     s.learn.thumbs.insert(id.clone(), None);
-    let path = format!("/learn/{id}/thumb");
+    let video = id.clone();
     s.request(
-        move |api| {
-            let image = images.load_scaled(api.get_bytes(&path)?, 640.0, 1.0);
-            image.wait().map_err(|error| error.to_string())?;
+        move |backend| {
+            let image = images.load_scaled(backend.learn_thumbnail(&video)?, 640.0, 1.0);
+            image.wait().map_err(|error| anyhow::anyhow!("{error}"))?;
             Ok(image)
         },
         move |s, result| {
@@ -747,7 +674,16 @@ fn detail(s: &State, draft: &Detail, v: &Video, k: &Kit) -> El {
     .fit()
     .on_pick({
         let id = id.clone();
-        move |s, i, _| patch(s, &id, json!({ "status": Status::OPTIONS[i] }))
+        move |s, i, _| {
+            patch(
+                s,
+                &id,
+                LearnPatch {
+                    status: Some(Status::OPTIONS[i]),
+                    ..LearnPatch::default()
+                },
+            )
+        }
     });
     if busy {
         for i in 0..Status::OPTIONS.len() {
@@ -800,7 +736,14 @@ fn detail(s: &State, draft: &Detail, v: &Video, k: &Kit) -> El {
             let id = id.clone();
             move |s| {
                 if let Some(n) = position {
-                    patch(s, &id, json!({ "position": n }));
+                    patch(
+                        s,
+                        &id,
+                        LearnPatch {
+                            position: Some(n),
+                            ..LearnPatch::default()
+                        },
+                    );
                 }
             }
         })
@@ -884,7 +827,14 @@ fn detail(s: &State, draft: &Detail, v: &Video, k: &Kit) -> El {
                                 .disabled(busy || !notes_dirty)
                                 .on_press(move |s: &mut State| {
                                     if let Some(draft) = &s.learn.detail {
-                                        patch(s, &id, json!({ "notes": draft.notes.text }));
+                                        patch(
+                                            s,
+                                            &id,
+                                            LearnPatch {
+                                                notes: Some(draft.notes.text.clone()),
+                                                ..LearnPatch::default()
+                                            },
+                                        );
                                     }
                                 })
                                 .build(k)

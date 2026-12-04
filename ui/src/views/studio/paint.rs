@@ -386,7 +386,6 @@ fn curves(mut shape: Shape, tr: &Transition, view: Viewport, incoming: bool, h: 
     shape
 }
 
-/// theme.css `--ph-*`; `None` is React's neutral `--n-5` tone.
 fn phrase_color(label: &str) -> Color {
     let first = label
         .split_whitespace()

@@ -4,11 +4,13 @@ use rune::{El, TextStyle, Tx, Waker, col, el, row, text};
 use rune_kit::{Button, ControlSize, Kit, Slider};
 use rune_media::{Player, PlayerState};
 
-use crate::{ACCENT, CONTROL, INK, LINE, MUTED, SECONDARY, SURFACE, State, api, keys, kit};
+use dj_backend::{Backend, Id};
+
+use crate::{ACCENT, CONTROL, INK, LINE, MUTED, SECONDARY, SURFACE, State, keys, kit};
 
 pub struct Preview {
     pub waker: Option<Waker>,
-    pub id: Option<api::Id>,
+    pub id: Option<Id>,
     clip: Option<Player>,
     volume: f32,
     status: Option<PlayerState>,
@@ -33,8 +35,16 @@ impl Default for Preview {
 }
 
 impl Preview {
-    pub fn play(&mut self, id: api::Id) {
-        let clip = Player::audio(format!("{}/audio/{id}", api::ROOT));
+    pub fn play(&mut self, id: Id, backend: Option<&Backend>) {
+        let Some(path) = backend.and_then(|backend| backend.audio_path(id)) else {
+            self.id = None;
+            self.clip = None;
+            self.position = 0.0;
+            self.duration = 0.0;
+            self.status = Some(PlayerState::Failed("Audio file unavailable".into()));
+            return;
+        };
+        let clip = Player::audio(path);
         if let Some(waker) = &self.waker {
             clip.set_waker(waker.clone());
         }
@@ -47,15 +57,15 @@ impl Preview {
         self.clip = Some(clip);
     }
 
-    pub fn is_playing(&self, id: api::Id) -> bool {
+    pub fn is_playing(&self, id: Id) -> bool {
         self.id == Some(id) && self.clip.as_ref().is_some_and(Player::is_playing)
     }
 
-    pub fn play_or_toggle(&mut self, id: api::Id) {
+    pub fn play_or_toggle(&mut self, id: Id, backend: Option<&Backend>) {
         if self.id == Some(id) {
             self.toggle();
         } else {
-            self.play(id);
+            self.play(id, backend);
         }
     }
 

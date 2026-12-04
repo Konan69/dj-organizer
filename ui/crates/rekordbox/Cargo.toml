@@ -13,3 +13,7 @@ dj-store.workspace = true
 rbox = { version = "0.3.2" }
 diesel = { version = "2.3", features = ["sqlite"] }
 rusqlite.workspace = true
+chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+trash = "5"

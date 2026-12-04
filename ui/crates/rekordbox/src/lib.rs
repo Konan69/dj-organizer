@@ -1,20 +1,32 @@
-//! Rekordbox master.db and ANLZ through rbox.
-
+mod analysis;
 mod apply;
-mod read;
+mod changes;
+mod dump;
+mod model;
+mod stores;
 
-use dj_core::action::{Outcome, RekordboxAction};
-use dj_store::Store;
-use rbox::{ConnectionOptions, MasterDb, OpenMode};
+use rbox::MasterDb;
+use rbox::db::{ConnectionOptions, OpenMode};
 use std::path::{Path, PathBuf};
 
-pub use read::{analysis, catalog};
+pub use analysis::analysis;
+pub use apply::apply;
+pub use changes::{changes, changes_text};
+pub use dump::{catalog, dump};
+pub use model::*;
+pub use stores::{comparison, plan, plan_text};
 
-/// rekordbox's master.db: `DJ_RB_MASTER_DB` when set (a copy for the POC), else the installed library.
-fn master_db() -> anyhow::Result<PathBuf> {
+pub fn master_db() -> anyhow::Result<PathBuf> {
     match std::env::var_os("DJ_RB_MASTER_DB") {
         Some(path) => Ok(path.into()),
         None => Ok(rbox::core::locate::master_db_path()?),
+    }
+}
+
+fn resolve(master_db_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match master_db_path {
+        Some(path) => Ok(path.to_owned()),
+        None => master_db(),
     }
 }
 
@@ -27,21 +39,44 @@ fn open_read_only(path: &Path) -> anyhow::Result<MasterDb> {
 }
 
 fn path_key(path: &str) -> String {
-    dj_core::paths::wsl_to_windows(path).replace('\\', "/").to_lowercase()
+    dj_core::paths::wsl_to_windows(path)
+        .replace('\\', "/")
+        .to_lowercase()
 }
 
-fn audio_path(path: &str) -> std::path::PathBuf {
-    #[cfg(not(windows))]
-    if let Some((drive, rest)) = path.replace('\\', "/").split_once(":/") {
-        return format!("/mnt/{}/{rest}", drive.to_ascii_lowercase()).into();
-    }
-    path.into()
+fn rb_path(path: &str) -> String {
+    dj_core::paths::wsl_to_windows(path).replace('\\', "/")
 }
 
-pub fn handle(store: &mut Store, action: RekordboxAction) -> Outcome {
-    match action {
-        RekordboxAction::Status => read::status(store),
-        RekordboxAction::Plan => apply::plan(store),
-        RekordboxAction::Apply => apply::apply(store),
+fn audio_path(path: &str) -> PathBuf {
+    dj_core::paths::local_path(path).into()
+}
+
+fn library_prefix() -> String {
+    dj_core::paths::library_dir()
+        .map(|dir| {
+            let key = path_key(&dir.to_string_lossy());
+            if key.ends_with('/') { key } else { format!("{key}/") }
+        })
+        .unwrap_or_default()
+}
+
+pub fn relative(path: &str) -> String {
+    let prefix = library_prefix();
+    let normalized = rb_path(path);
+    if !prefix.is_empty() && normalized.to_lowercase().starts_with(&prefix) {
+        normalized[prefix.len()..].to_owned()
+    } else {
+        path.to_owned()
     }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn running() -> bool {
+    rbox::is_rekordbox_running()
 }

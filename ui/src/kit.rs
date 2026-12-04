@@ -6,8 +6,8 @@ use rune::{
     Color, El, Image, ImageCache, Pixels, SurfaceFit, TextStyle, Waker, el, oklch, row, text,
 };
 
-use crate::api::Id;
 use crate::{ACCENT, CONTROL, MUTED, SECONDARY, SURFACE, State, WARN, keys};
+use dj_backend::Id;
 
 #[derive(Default)]
 pub(crate) struct Covers {
@@ -35,9 +35,9 @@ impl Covers {
             s.covers.loaded.insert(id, None);
             let cache = cache.clone();
             s.request(
-                move |api| {
-                    let image = cache.load(api.get_bytes(&format!("/art/{id}"))?);
-                    image.wait().map_err(ToString::to_string)?;
+                move |backend| {
+                    let image = cache.load(backend.art(id)?);
+                    image.wait().map_err(|error| anyhow::anyhow!("{error}"))?;
                     Ok(image)
                 },
                 move |s, result| {

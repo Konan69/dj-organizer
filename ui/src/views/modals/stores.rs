@@ -1,96 +1,36 @@
-use serde_json::{Value, json};
+use dj_backend::{
+    Op,
+    rekordbox::{Comparison, Plan, PlanStep, StoreName},
+};
 
 use super::*;
 use rune::Align;
 
-#[derive(Default)]
 pub(super) struct Stores {
     comparison: Option<Comparison>,
     plan: Option<Plan>,
-    store: Store,
+    store: StoreName,
     show_plan: bool,
     busy: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Store {
-    #[default]
-    Rekordbox,
-    Disk,
-}
-
-impl Store {
-    fn path(self) -> &'static str {
-        match self {
-            Self::Rekordbox => "rekordbox",
-            Self::Disk => "fs",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Rekordbox => "Rekordbox",
-            Self::Disk => "Disk",
+impl Default for Stores {
+    fn default() -> Self {
+        Self {
+            comparison: None,
+            plan: None,
+            store: StoreName::Rekordbox,
+            show_plan: false,
+            busy: false,
         }
     }
 }
 
-#[derive(Deserialize)]
-struct StoresData {
-    comparison: Comparison,
-}
-
-#[derive(Deserialize)]
-struct Comparison {
-    totals: PerStore<usize>,
-    available: PerStore<bool>,
-    missing: Missing,
-    dangling: Dangling,
-    groups: Vec<StoreGroup>,
-}
-
-#[derive(Deserialize)]
-struct PerStore<T> {
-    rekordbox: T,
-    fs: T,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Missing {
-    not_in_rekordbox: usize,
-    rekordbox_not_on_disk: usize,
-}
-
-#[derive(Deserialize)]
-struct Dangling {
-    rekordbox: usize,
-}
-
-#[derive(Deserialize)]
-struct StoreGroup {
-    name: String,
-    rekordbox: usize,
-    fs: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Plan {
-    observed_at: Option<u64>,
-    stale: bool,
-    pending: usize,
-    satisfied: usize,
-    actions: Vec<PlanAction>,
-}
-
-#[derive(Deserialize)]
-struct PlanAction {
-    action: String,
-    label: Option<String>,
-    playlist: Option<String>,
-    path: Option<String>,
-    satisfied: bool,
+fn store_key(store: StoreName) -> &'static str {
+    match store {
+        StoreName::Rekordbox => "rekordbox",
+        StoreName::Fs => "fs",
+    }
 }
 
 pub(super) fn refresh(s: &mut State) {
@@ -100,9 +40,9 @@ pub(super) fn refresh(s: &mut State) {
     let store = s.tools.stores.store;
     s.tools.stores.busy = true;
     s.request(
-        move |api| {
-            let comparison = api.get::<StoresData>("/stores");
-            let plan = api.get(&format!("/plan/{}", store.path()));
+        move |backend| {
+            let comparison = backend.stores().map_err(|e| e.to_string());
+            let plan = backend.plan(store).map_err(|e| e.to_string());
             Ok((comparison, plan))
         },
         move |s, result| {
@@ -110,7 +50,7 @@ pub(super) fn refresh(s: &mut State) {
             match result {
                 Ok((comparison, plan)) => {
                     match comparison {
-                        Ok(data) => s.tools.stores.comparison = Some(data.comparison),
+                        Ok(data) => s.tools.stores.comparison = Some(data),
                         Err(error) => s.notice = Some(error),
                     }
                     match plan {
@@ -127,14 +67,14 @@ pub(super) fn refresh(s: &mut State) {
     );
 }
 
-fn choose_store(s: &mut State, store: Store) {
+fn choose_store(s: &mut State, store: StoreName) {
     if s.tools.stores.store == store {
         return;
     }
     s.tools.stores.store = store;
     s.tools.stores.plan = None;
     s.request(
-        move |api| api.get(&format!("/plan/{}", store.path())),
+        move |backend| backend.plan(store),
         move |s, result| match result {
             Ok(plan) if s.tools.stores.store == store => s.tools.stores.plan = Some(plan),
             Ok(_) => (),
@@ -143,7 +83,7 @@ fn choose_store(s: &mut State, store: Store) {
     );
 }
 
-fn stat(store: Store, available: bool, total: usize, missing: usize) -> El {
+fn stat(name: &'static str, available: bool, total: usize, missing: usize) -> El {
     let subtitle = if missing > 0 {
         format!("tracks · {}", plural(missing, "missing file"))
     } else {
@@ -155,7 +95,7 @@ fn stat(store: Store, available: bool, total: usize, missing: usize) -> El {
         .padding(12.0)
         .radius(12.0)
         .fill(RAISED)
-        .child(bar().child(label(store.label())).child(badge(
+        .child(bar().child(label(name)).child(badge(
             if available {
                 "• Connected"
             } else {
@@ -177,12 +117,12 @@ fn comparison(data: &Comparison) -> El {
         .child(
             bar()
                 .child(stat(
-                    Store::Rekordbox,
+                    "Rekordbox",
                     data.available.rekordbox,
                     data.totals.rekordbox,
-                    data.dangling.rekordbox,
+                    data.dangling_rekordbox,
                 ))
-                .child(stat(Store::Disk, data.available.fs, data.totals.fs, 0)),
+                .child(stat("Disk", data.available.fs, data.totals.fs, 0)),
         )
         .child(
             card()
@@ -221,19 +161,6 @@ fn comparison(data: &Comparison) -> El {
     body.child(groups).key("stores-comparison")
 }
 
-fn action_mark(kind: &str) -> (&str, Tone) {
-    match kind {
-        "create_playlist" => ("Create", Tone::Ok),
-        "delete_playlist" | "delete_file" | "delete_track" => ("Delete", Tone::Danger),
-        "rename_playlist" => ("Rename", Tone::Neutral),
-        "add" | "add_to" => ("Add", Tone::Ok),
-        "remove" | "remove_from" => ("Remove", Tone::Warn),
-        "download_track" => ("Download", Tone::Ok),
-        "edit_metadata" => ("Edit", Tone::Neutral),
-        other => (other, Tone::Neutral),
-    }
-}
-
 fn plan(data: &Plan) -> El {
     let mut status = bar().child(
         muted(format!(
@@ -252,20 +179,57 @@ fn plan(data: &Plan) -> El {
         return body.child(empty("Nothing to apply"));
     }
     for item in &data.actions {
+        let (mark, tone, title, playlist, path) = match &item.step {
+            PlanStep::CreatePlaylist { playlist } => {
+                ("Create", Tone::Ok, None, Some(playlist.as_str()), None)
+            }
+            PlanStep::DeletePlaylist { playlist } => {
+                ("Delete", Tone::Danger, None, Some(playlist.as_str()), None)
+            }
+            PlanStep::RenamePlaylist { playlist, .. } => {
+                ("Rename", Tone::Neutral, None, Some(playlist.as_str()), None)
+            }
+            PlanStep::Add {
+                playlist,
+                path,
+                label,
+            } => (
+                "Add",
+                Tone::Ok,
+                label.as_deref(),
+                Some(playlist.as_str()),
+                Some(path.as_str()),
+            ),
+            PlanStep::Remove {
+                playlist,
+                path,
+                label,
+            } => (
+                "Remove",
+                Tone::Warn,
+                label.as_deref(),
+                Some(playlist.as_str()),
+                Some(path.as_str()),
+            ),
+            PlanStep::DeleteFile { path, label } => (
+                "Delete",
+                Tone::Danger,
+                label.as_deref(),
+                None,
+                Some(path.as_str()),
+            ),
+            PlanStep::EditMetadata { label, .. } => {
+                ("Edit", Tone::Neutral, label.as_deref(), None, None)
+            }
+        };
         let (mark, tone) = if item.satisfied {
             ("Done", Tone::Neutral)
         } else {
-            action_mark(&item.action)
+            (mark, tone)
         };
-        let title = item
-            .label
-            .as_deref()
-            .or(item.playlist.as_deref())
-            .or(item.path.as_deref())
-            .unwrap_or("");
-        let display = match (&item.label, &item.playlist) {
+        let display = match (title, playlist) {
             (Some(title), Some(playlist)) => format!("{title} · {playlist}"),
-            _ => title.into(),
+            _ => title.or(playlist).or(path).unwrap_or_default().to_owned(),
         };
         body = body.child(line().child(super::mark(mark, tone)).child(label(display)));
     }
@@ -293,21 +257,21 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
     let mut footer = bar().justify_end();
     let content = if state.show_plan {
         let mut stores = segments();
-        for store in [Store::Rekordbox, Store::Disk] {
+        for (store, name) in [(StoreName::Rekordbox, "Rekordbox"), (StoreName::Fs, "Disk")] {
             stores = stores.child(segment(
-                store.label(),
-                format!("plan-{}", store.path()),
+                name,
+                format!("plan-{}", store_key(store)),
                 k,
                 state.store == store,
                 move |s| choose_store(s, store),
             ));
         }
         tabs = tabs.child(stores);
-        let store = state.store.path();
+        let store = state.store;
         footer = footer.child(export(
             "Download plan",
-            format!("/plan/{store}/text"),
-            format!("plan-{store}.txt"),
+            move |backend| backend.plan_text(store),
+            format!("plan-{}.txt", store_key(store)),
             k,
         ));
         state.plan.as_ref().map_or_else(wait, plan)
@@ -335,19 +299,9 @@ pub(super) struct Ops {
     undoing: bool,
 }
 
-#[derive(Deserialize)]
-struct Op {
-    id: Id,
-    at: u64,
-    kind: String,
-    playlist: Option<String>,
-    to_playlist: Option<String>,
-    track_label: Option<String>,
-}
-
 pub(super) fn load_ops(s: &mut State) {
     s.request(
-        |api| api.get("/ops?limit=300"),
+        |backend| backend.ops(300, false),
         |s, result| match result {
             Ok(ops) => s.tools.ops.data = Some(ops),
             Err(error) => s.notice = Some(error),
@@ -358,9 +312,9 @@ pub(super) fn load_ops(s: &mut State) {
 fn undo(s: &mut State, id: Id) {
     s.tools.ops.undoing = true;
     s.request(
-        move |api| {
-            api.post::<Value>("/ops/undo", json!({ "ids": [id] }))?;
-            api.get("/ops?limit=300")
+        move |backend| {
+            backend.undo_ops(&[id])?;
+            backend.ops(300, false)
         },
         |s, result| {
             s.tools.ops.undoing = false;
@@ -385,7 +339,16 @@ pub(super) fn ops(s: &State, k: &Kit) -> El {
     }
     let mut body = card();
     for item in items {
-        let (mark, tone) = action_mark(&item.kind);
+        let (mark, tone) = match item.kind.as_str() {
+            "create_playlist" => ("Create", Tone::Ok),
+            "delete_playlist" | "delete_file" | "delete_track" => ("Delete", Tone::Danger),
+            "rename_playlist" => ("Rename", Tone::Neutral),
+            "add" | "add_to" => ("Add", Tone::Ok),
+            "remove" | "remove_from" => ("Remove", Tone::Warn),
+            "download_track" => ("Download", Tone::Ok),
+            "edit_metadata" => ("Edit", Tone::Neutral),
+            other => (other, Tone::Neutral),
+        };
         let mut title = match (&item.track_label, &item.playlist) {
             (Some(track), Some(playlist)) => format!("{track} · {playlist}"),
             (Some(value), None) | (None, Some(value)) => value.clone(),

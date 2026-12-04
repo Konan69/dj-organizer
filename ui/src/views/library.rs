@@ -9,14 +9,13 @@ use rune_kit::{
     Cell, Kit, ScrollBar, ScrollBarStyle, Select, SelectAppearance, SortDir, Table, TableColumn,
     TableState, TableStyle, TextInput,
 };
-use serde_json::{Value, json};
 
-use crate::api::{Api, Id, LibraryState, Track, TrackFacts};
 use crate::views::{modals, set};
 use crate::{
     ACCENT, BG, CONTROL, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab, WARN, button,
     clickable, keys, kit, player,
 };
+use dj_backend::{Id, LibraryState, Track, prep::TrackFacts};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Collection {
@@ -127,7 +126,7 @@ impl Library {
         let duplicates: HashSet<_> = data.duplicate_ids.iter().copied().collect();
         let relevant = |t: &Track| match self.collection {
             Collection::All => true,
-            Collection::Favourites => t.favorite != 0,
+            Collection::Favourites => t.favorite,
             Collection::Unfiled => t.playlists.is_empty(),
             Collection::Pending => t.pending_delete,
             Collection::Playlist(id) => t.playlists.contains(&id),
@@ -253,24 +252,28 @@ fn membership(s: &mut State, edits: Vec<Membership>, undo: bool) {
     s.library.busy = true;
     s.library.picker = None;
     s.request(
-        move |api| {
+        move |backend| {
             let mut reverted = Vec::new();
             let mut error = None;
             for edit in edits {
-                match api.membership(edit.playlist, &edit.ids, edit.add) {
+                match backend.membership(edit.playlist, &edit.ids, edit.add) {
                     Ok(0) => {}
                     Ok(_) => reverted.push(Membership {
                         add: !edit.add,
                         ..edit
                     }),
                     Err(issue) => {
-                        error = Some(issue);
+                        error = Some(issue.to_string());
                         break;
                     }
                 }
             }
             reverted.reverse();
-            Ok((api.get("/state"), reverted, error))
+            Ok((
+                backend.state().map_err(|error| error.to_string()),
+                reverted,
+                error,
+            ))
         },
         move |s, result| {
             s.library.busy = false;
@@ -344,15 +347,28 @@ fn apply_picker(s: &mut State) {
     }
 }
 
-fn mutate(s: &mut State, work: impl FnOnce(&Api) -> crate::api::Result<Value> + Send + 'static) {
+fn undo(s: &mut State) {
+    membership(s, s.library.undo.clone(), true);
+}
+
+fn stage(s: &mut State, restore: bool) {
+    let ids = s.library.selected();
+    if ids.is_empty() {
+        return;
+    }
+    s.library.table.clear_selection();
     if s.library.busy {
         return;
     }
     s.library.busy = true;
     s.request(
-        move |api| {
-            work(api)?;
-            api.get("/state")
+        move |backend| {
+            if restore {
+                backend.unqueue_delete(&ids)?;
+            } else {
+                backend.queue_delete(&ids, "")?;
+            }
+            backend.state()
         },
         |s, result| {
             s.library.busy = false;
@@ -362,34 +378,6 @@ fn mutate(s: &mut State, work: impl FnOnce(&Api) -> crate::api::Result<Value> + 
             }
         },
     );
-}
-
-fn undo(s: &mut State) {
-    membership(s, s.library.undo.clone(), true);
-}
-
-fn stage(s: &mut State, restore: bool) {
-    let ids = s.library.selected();
-    if !ids.is_empty() {
-        mutate(s, move |api| {
-            api.post(
-                if restore { "/delete/undo" } else { "/delete" },
-                json!({ "trackIds": ids }),
-            )
-        });
-        s.library.table.clear_selection();
-    }
-}
-
-fn track_tags(track: &Track) -> Vec<El> {
-    let mut tags = Vec::new();
-    if track.ext != "m4a" {
-        tags.push(kit::format_badge(&track.ext));
-    }
-    if track.pending_delete {
-        tags.push(kit::chip("Deleting", kit::Tone::Danger));
-    }
-    tags
 }
 
 fn track_title(s: &State, track: &Track, compact: bool) -> El {
@@ -407,10 +395,17 @@ fn track_title(s: &State, track: &Track, compact: bool) -> El {
             .truncate()
             .shrink(),
     );
-    if track.favorite != 0 {
+    if track.favorite {
         title = title.child(kit::icon("starFill", 14.0, SECONDARY));
     }
-    title.children(track_tags(track))
+    let mut tags = Vec::new();
+    if track.ext != "m4a" {
+        tags.push(kit::format_badge(&track.ext));
+    }
+    if track.pending_delete {
+        tags.push(kit::chip("Deleting", kit::Tone::Danger));
+    }
+    title.children(tags)
 }
 
 fn track_play(s: &State, track: &Track, size: f32, compact: bool) -> El {
@@ -446,7 +441,7 @@ fn track_play(s: &State, track: &Track, size: f32, compact: bool) -> El {
             track.name()
         ),
         format!("play-{id}"),
-        move |s| s.player.play_or_toggle(id),
+        move |s| s.player.play_or_toggle(id, s.backend.as_deref()),
     )
 }
 
@@ -640,7 +635,7 @@ fn table(s: &State, k: &Kit) -> El {
         .on_sort(|s: &mut State, _, _, _| s.refresh_rows())
         .on_open(|s: &mut State, id, _| {
             if let Ok(id) = id.parse() {
-                s.player.play(id);
+                s.player.play(id, s.backend.as_deref());
             }
         })
         .build(s, k)
@@ -905,7 +900,7 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
             k,
             Collection::Playlist(p.id),
             format!("playlist-{}", p.id),
-            if p.is_manual != 0 { "star" } else { "playlist" },
+            if p.is_manual { "star" } else { "playlist" },
             &p.name,
             p.count,
         ));
@@ -1388,7 +1383,7 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Text(key) if key == " " && plain => {
             if let Some(id) = s.library.selected().first().copied().or(s.player.id) {
-                s.player.play_or_toggle(id);
+                s.player.play_or_toggle(id, s.backend.as_deref());
             }
         }
         Key::Delete | Key::Backspace if plain && !s.library.selected().is_empty() => {

@@ -1,225 +1,19 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Nullable, Text};
-use dj_core::action::Outcome;
+use diesel::sql_types::{BigInt, Text};
 use dj_store::Store;
 use rbox::masterdb::NewDjmdContent;
 use rbox::{MasterDb, PlaylistType};
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
-use serde_json::json;
 
-use crate::{audio_path, master_db, open_read_only, path_key};
+use crate::model::{Applied, ApplyReport, PerCount, PlanStep, StoreName};
+use crate::stores::{observe_rekordbox, steps};
+use crate::{audio_path, dump::read, master_db, now, open_read_only, path_key, rb_path};
 
-/// One thing rekordbox still needs, folded from the ops log like `api/src/ops.ts:plan`.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-enum Step {
-    CreatePlaylist { playlist: String },
-    DeletePlaylist { playlist: String },
-    RenamePlaylist { playlist: String, #[serde(rename = "toPlaylist")] to_playlist: String },
-    Add { playlist: String, path: String, label: Option<String> },
-    Remove { playlist: String, path: String, label: Option<String> },
-    DeleteFile { path: String, label: Option<String> },
-    EditMetadata { hash: String, label: Option<String> },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Planned {
-    #[serde(flatten)]
-    step: Step,
-    satisfied: bool,
-    op_ids: Vec<i64>,
-}
-
-struct OpRow {
-    id: i64,
-    kind: String,
-    playlist: Option<String>,
-    to_playlist: Option<String>,
-    track_hash: Option<String>,
-    track_path: Option<String>,
-    track_label: Option<String>,
-    applied: bool,
-}
-
-/// What master.db holds right now: playlist names and member paths per playlist.
-struct Observed {
-    names: Vec<String>,
-    members: HashMap<String, HashSet<String>>,
-}
-
-impl Observed {
-    fn read(db: &MasterDb) -> Result<Self> {
-        let mut names = Vec::new();
-        let mut members: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in playlist_members(db)? {
-            if !names.contains(&row.name) {
-                names.push(row.name.clone());
-            }
-            if let Some(path) = row.path {
-                members.entry(row.name).or_default().insert(path_key(&path));
-            }
-        }
-        Ok(Self { names, members })
-    }
-
-    fn find(&self, name: &str) -> Option<&str> {
-        self.names.iter().find(|n| *n == name)
-            .or_else(|| self.names.iter().find(|n| n.eq_ignore_ascii_case(name)))
-            .map(String::as_str)
-    }
-
-    fn contains(&self, playlist: &str, path: &str) -> bool {
-        self.find(playlist).and_then(|name| self.members.get(name))
-            .is_some_and(|paths| paths.contains(&path_key(path)))
-    }
-
-    fn referenced(&self, path: &str) -> bool {
-        let key = path_key(path);
-        self.members.values().any(|paths| paths.contains(&key))
-    }
-}
-
-#[derive(QueryableByName)]
-struct MemberRow {
-    #[diesel(sql_type = Text)]
-    name: String,
-    #[diesel(sql_type = Nullable<Text>)]
-    path: Option<String>,
-}
-
-fn playlist_members(db: &MasterDb) -> Result<Vec<MemberRow>> {
-    Ok(diesel::sql_query(
-        "SELECT p.Name AS name, c.FolderPath AS path FROM djmdPlaylist p
-         LEFT JOIN djmdSongPlaylist s ON s.PlaylistID = p.ID
-         LEFT JOIN djmdContent c ON c.ID = s.ContentID
-         WHERE p.Name IS NOT NULL AND p.Attribute = 0 ORDER BY p.Seq, p.ID",
-    )
-    .load(&mut db.pool.get()?)?)
-}
-
-fn plan_steps(store: &Store, observed: &Observed) -> Result<Vec<Planned>> {
-    let mut stmt = store.conn.prepare(
-        "SELECT id,kind,playlist,to_playlist,track_hash,track_path,track_label,
-                COALESCE(applied_rekordbox,0)
-         FROM ops WHERE undone=0 ORDER BY at ASC, id ASC",
-    )?;
-    let ops = stmt.query_map([], |row| Ok(OpRow {
-        id: row.get(0)?, kind: row.get(1)?, playlist: row.get(2)?, to_playlist: row.get(3)?,
-        track_hash: row.get(4)?, track_path: row.get(5)?, track_label: row.get(6)?,
-        applied: row.get::<_, i64>(7)? != 0,
-    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut label_query = store.conn.prepare(
-        "SELECT COALESCE(o.title,t.title), COALESCE(o.artist,t.artist), t.filename
-         FROM tracks t LEFT JOIN track_overrides o ON o.track_hash=t.content_hash
-         WHERE t.content_hash=? ORDER BY t.missing,t.id LIMIT 1",
-    )?;
-    let mut label = |op: &OpRow| -> Result<Option<String>> {
-        let Some(hash) = &op.track_hash else { return Ok(op.track_label.clone()) };
-        let row = label_query.query_row([hash], |row| Ok((
-            row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?,
-        ))).optional()?;
-        Ok(match row {
-            Some((title, artist, filename)) => {
-                let text = [artist, title].into_iter().flatten().collect::<Vec<_>>().join(" - ");
-                Some(if text.is_empty() { filename } else { text })
-            }
-            None => op.track_label.clone(),
-        })
-    };
-
-    // Last write per (playlist, track) wins; a key keeps the position of its first op.
-    let mut membership: Vec<(&OpRow, Vec<i64>)> = Vec::new();
-    let mut deletions: Vec<(&OpRow, Vec<i64>)> = Vec::new();
-    let mut slots: HashMap<String, usize> = HashMap::new();
-    let mut playlist_ops = Vec::new();
-    for op in &ops {
-        let track = op.track_hash.clone().or_else(|| op.track_path.as_deref().map(path_key));
-        let (list, key) = match op.kind.as_str() {
-            "add_to" | "remove_from" => (&mut membership,
-                format!("m\0{}\0{}", op.playlist.as_deref().unwrap_or(""), track.unwrap_or_default())),
-            "delete_track" => (&mut deletions, format!("d\0{}", track.unwrap_or_else(|| op.id.to_string()))),
-            _ => {
-                playlist_ops.push(op);
-                continue;
-            }
-        };
-        match slots.get(&key) {
-            Some(&index) => {
-                list[index].0 = op;
-                list[index].1.push(op.id);
-            }
-            None => {
-                slots.insert(key, list.len());
-                list.push((op, vec![op.id]));
-            }
-        }
-    }
-
-    let mut steps = Vec::new();
-    for op in playlist_ops {
-        let playlist = op.playlist.clone().unwrap_or_default();
-        let exists = observed.find(&playlist).is_some();
-        let (step, satisfied) = match op.kind.as_str() {
-            "edit_metadata" => match &op.track_hash {
-                Some(hash) => (Step::EditMetadata { hash: hash.clone(), label: label(op)? }, op.applied),
-                None => continue,
-            },
-            "create_playlist" => (Step::CreatePlaylist { playlist }, exists),
-            "delete_playlist" => (Step::DeletePlaylist { playlist }, !exists),
-            "rename_playlist" => {
-                let to_playlist = op.to_playlist.clone().unwrap_or_default();
-                let satisfied = !exists && observed.find(&to_playlist).is_some();
-                (Step::RenamePlaylist { playlist, to_playlist }, satisfied)
-            }
-            _ => continue,
-        };
-        steps.push(Planned { step, satisfied, op_ids: vec![op.id] });
-    }
-    for (op, op_ids) in membership {
-        let playlist = op.playlist.clone().unwrap_or_default();
-        let path = op.track_path.clone().unwrap_or_default();
-        let present = !path.is_empty() && observed.contains(&playlist, &path);
-        let label = label(op)?;
-        let (step, satisfied) = if op.kind == "add_to" {
-            (Step::Add { playlist, path, label }, present)
-        } else {
-            (Step::Remove { playlist, path, label }, !present)
-        };
-        steps.push(Planned { step, satisfied, op_ids });
-    }
-    for (op, op_ids) in deletions {
-        let path = op.track_path.clone().unwrap_or_default();
-        let satisfied = !observed.referenced(&path);
-        steps.push(Planned { step: Step::DeleteFile { path, label: label(op)? }, satisfied, op_ids });
-    }
-    Ok(steps)
-}
-
-pub(crate) fn plan(store: &Store) -> Outcome {
-    let db = open_read_only(&master_db()?)?;
-    let steps = plan_steps(store, &Observed::read(&db)?)?;
-    let satisfied = steps.iter().filter(|step| step.satisfied).count();
-    Ok(json!({
-        "store": "rekordbox",
-        "observedAt": now(),
-        "stale": false,
-        "pending": steps.len() - satisfied,
-        "satisfied": satisfied,
-        "actions": steps,
-    }))
-}
-
-/// Any app that reads the rekordbox library can hold master.db-shm open. While it does,
-/// SQLite on the Windows share fails with a bare "disk I/O error", so refuse up front.
 fn holders() -> Result<Vec<&'static str>> {
     let out = Command::new("tasklist.exe").output().context("run tasklist.exe")?;
     let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
@@ -245,11 +39,6 @@ fn backup(db_path: &Path) -> Result<PathBuf> {
         let _ = std::fs::remove_dir_all(stale);
     }
     Ok(dir)
-}
-
-/// rekordbox stores `C:/Users/...`; the store keeps native or legacy WSL paths.
-fn rb_path(path: &str) -> String {
-    dj_core::paths::wsl_to_windows(path).replace('\\', "/")
 }
 
 #[derive(QueryableByName)]
@@ -283,8 +72,6 @@ struct Count {
 fn count(db: &MasterDb, sql: &str) -> Result<i64> {
     Ok(diesel::sql_query(sql).get_result::<Count>(&mut db.pool.get()?)?.n)
 }
-
-/// Title, artist and length the store already scanned off the file, keyed by `path_key`.
 fn store_tags(store: &Store) -> Result<HashMap<String, (Option<String>, Option<String>, Option<f64>)>> {
     let mut stmt = store.conn.prepare(
         "SELECT t.path, COALESCE(o.title,t.title), COALESCE(o.artist,t.artist), t.duration
@@ -295,8 +82,6 @@ fn store_tags(store: &Store) -> Result<HashMap<String, (Option<String>, Option<S
     )))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
-
-/// `{path: comment}` DJ notes written to rekordbox's Comment field where it is still empty.
 fn comments() -> Result<HashMap<String, String>> {
     let file = dj_core::paths::data_dir().join("rekordbox-comments.json");
     if !file.exists() {
@@ -308,14 +93,7 @@ fn comments() -> Result<HashMap<String, String>> {
 
 #[cfg(windows)]
 fn recycle(path: &Path) -> Result<()> {
-    let quoted = path.display().to_string().replace('\'', "''");
-    let script = format!("Add-Type -AssemblyName Microsoft.VisualBasic; \
-        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{quoted}', 'OnlyErrorDialogs', 'SendToRecycleBin')");
-    let out = Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).output()?;
-    if !out.status.success() || path.exists() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
+    Ok(trash::delete(path)?)
 }
 
 #[cfg(not(windows))]
@@ -323,29 +101,11 @@ fn recycle(_: &Path) -> Result<()> {
     bail!("the Recycle Bin is only reachable from the Windows build")
 }
 
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Report {
-    playlists_created: Vec<String>,
-    playlists_renamed: Vec<String>,
-    playlists_deleted: Vec<String>,
-    content_created: usize,
-    content_reused: usize,
-    links_added: usize,
-    links_removed: usize,
-    content_dropped: usize,
-    recycled: usize,
-    edited: usize,
-    failed: Vec<serde_json::Value>,
+fn fail(report: &mut ApplyReport, step: &PlanStep, error: impl std::fmt::Display) {
+    report.failed.push(format!("{step:?}: {error:#}"));
 }
 
-impl Report {
-    fn fail(&mut self, step: &Step, error: String) {
-        self.failed.push(json!({"step": step, "error": error}));
-    }
-}
-
-pub(crate) fn apply(store: &mut Store) -> Outcome {
+pub fn apply(store: &Store) -> Result<Applied> {
     let held = holders()?;
     if !held.is_empty() {
         bail!("These hold the rekordbox database: {}. Close them, then apply again.", held.join(", "));
@@ -354,8 +114,8 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
     let probe = open_read_only(&db_path).and_then(|db| count(&db, "SELECT COUNT(*) AS n FROM djmdContent"));
     let before = probe.with_context(|| format!("cannot open {}; close any DJ app", db_path.display()))?;
 
-    let observed = Observed::read(&open_read_only(&db_path)?)?;
-    let todo: Vec<_> = plan_steps(store, &observed)?.into_iter().filter(|step| !step.satisfied).collect();
+    let observed = observe_rekordbox(read(&open_read_only(&db_path)?));
+    let todo: Vec<_> = steps(store, StoreName::Rekordbox, &observed)?.into_iter().filter(|step| !step.satisfied).collect();
 
     store.conn.execute("DELETE FROM pending_deletes WHERE track_id IN (SELECT id FROM tracks WHERE missing=1)", [])?;
     let trash: Vec<(i64, String)> = store.conn
@@ -364,44 +124,52 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter().filter(|(_, path)| audio_path(path).exists()).collect();
     if todo.is_empty() && trash.is_empty() {
-        return Ok(json!({"ok": true, "nothingToDo": true, "contentRows": before}));
+        return Ok(Applied {
+            ok: true,
+            nothing_to_do: true,
+            backup: None,
+            content_rows: PerCount { before, after: before },
+            duplicate_paths: 0,
+            bad_mnt_paths: 0,
+            playlist_counts: Vec::new(),
+            ops_marked_applied: 0,
+            report: ApplyReport::default(),
+        });
     }
 
     let backup = backup(&db_path)?;
     let db = MasterDb::new(&db_path)?;
-    let usn_before = db.get_local_usn()?;
-    let mut report = Report::default();
+    let mut report = ApplyReport::default();
     let mut done_ops: Vec<i64> = Vec::new();
 
     let mut playlists: HashMap<String, String> = db.get_playlists()?.into_iter()
         .filter(|row| row.attribute == PlaylistType::List)
         .map(|row| (row.name, row.id)).collect();
-    // Playlist ops first, in log order, so a rename lands before adds that name the new playlist.
     for planned in &todo {
         let result = match &planned.step {
-            Step::CreatePlaylist { playlist } if !playlists.contains_key(playlist) => {
+            PlanStep::CreatePlaylist { playlist } if !playlists.contains_key(playlist) => {
                 db.create_playlist(playlist.clone(), None, None, None, None).map(|row| {
                     playlists.insert(playlist.clone(), row.id);
                     report.playlists_created.push(playlist.clone());
                 })
             }
-            Step::RenamePlaylist { playlist, to_playlist } => match playlists.remove(playlist) {
+            PlanStep::RenamePlaylist { playlist, to_playlist } => match playlists.remove(playlist) {
                 Some(id) => db.rename_playlist(&id, to_playlist.clone()).map(|_| {
                     playlists.insert(to_playlist.clone(), id);
                     report.playlists_renamed.push(format!("{playlist} -> {to_playlist}"));
                 }),
                 None => Ok(()),
             },
-            Step::DeletePlaylist { playlist } => match playlists.remove(playlist) {
+            PlanStep::DeletePlaylist { playlist } => match playlists.remove(playlist) {
                 Some(id) => db.delete_playlist(&id).map(|_| report.playlists_deleted.push(playlist.clone())),
                 None => Ok(()),
             },
-            Step::CreatePlaylist { .. } => Ok(()),
+            PlanStep::CreatePlaylist { .. } => Ok(()),
             _ => continue,
         };
         match result {
             Ok(()) => done_ops.extend(&planned.op_ids),
-            Err(error) => report.fail(&planned.step, error.to_string()),
+            Err(error) => fail(&mut report, &planned.step, error),
         }
     }
 
@@ -409,7 +177,7 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
     let comments = comments()?;
     let mut touched = BTreeSet::new();
     for planned in &todo {
-        let Step::Add { playlist, path, .. } = &planned.step else { continue };
+        let PlanStep::Add { playlist, path, .. } = &planned.step else { continue };
         touched.insert(playlist.clone());
         let result = (|| -> Result<()> {
             let file = audio_path(path);
@@ -468,14 +236,12 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
         })();
         match result {
             Ok(()) => done_ops.extend(&planned.op_ids),
-            Err(error) => report.fail(&planned.step, format!("{error:#}")),
+            Err(error) => fail(&mut report, &planned.step, error),
         }
     }
-
-    // Deleted tracks leave rekordbox entirely: their playlist links and the collection row.
     let mut drop_paths: Vec<String> = trash.iter().map(|(_, path)| path.clone()).collect();
     for planned in &todo {
-        if let Step::DeleteFile { path, .. } = &planned.step {
+        if let PlanStep::DeleteFile { path, .. } = &planned.step {
             drop_paths.push(path.clone());
             done_ops.extend(&planned.op_ids);
         }
@@ -488,7 +254,7 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
     }
 
     for planned in &todo {
-        let Step::Remove { playlist, path, .. } = &planned.step else { continue };
+        let PlanStep::Remove { playlist, path, .. } = &planned.step else { continue };
         touched.insert(playlist.clone());
         let result = (|| -> Result<()> {
             let Some(playlist_id) = playlists.get(playlist) else { return Ok(()) };
@@ -503,7 +269,7 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
         })();
         match result {
             Ok(()) => done_ops.extend(&planned.op_ids),
-            Err(error) => report.fail(&planned.step, format!("{error:#}")),
+            Err(error) => fail(&mut report, &planned.step, error),
         }
     }
 
@@ -514,12 +280,12 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
                 store.conn.execute("DELETE FROM pending_deletes WHERE track_id=?", [track_id])?;
                 report.recycled += 1;
             }
-            Err(error) => report.failed.push(json!({"step": {"action": "recycle", "path": path}, "error": error.to_string()})),
+            Err(error) => report.failed.push(format!("recycle {path}: {error:#}")),
         }
     }
 
     for planned in &todo {
-        let Step::EditMetadata { hash, .. } = &planned.step else { continue };
+        let PlanStep::EditMetadata { hash, .. } = &planned.step else { continue };
         let result = (|| -> Result<()> {
             let row: Option<(String, Option<String>, Option<String>)> = store.conn.query_row(
                 "SELECT t.path, o.title, o.artist FROM tracks t JOIN track_overrides o ON o.track_hash=t.content_hash
@@ -540,7 +306,7 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
         })();
         match result {
             Ok(()) => done_ops.extend(&planned.op_ids),
-            Err(error) => report.fail(&planned.step, format!("{error:#}")),
+            Err(error) => fail(&mut report, &planned.step, error),
         }
     }
     drop(db);
@@ -556,26 +322,24 @@ pub(crate) fn apply(store: &mut Store) -> Outcome {
     let duplicates = count(&verify, "SELECT COUNT(*) AS n FROM (SELECT lower(FolderPath) FROM djmdContent
         GROUP BY lower(FolderPath) HAVING COUNT(*) > 1)")?;
     let bad_paths = count(&verify, "SELECT COUNT(*) AS n FROM djmdContent WHERE FolderPath LIKE '/mnt/%'")?;
-    let observed = Observed::read(&verify)?;
-    let playlist_counts: serde_json::Map<_, _> = touched.into_iter()
+    let observed = observe_rekordbox(read(&verify));
+    let playlist_counts = touched
+        .into_iter()
         .map(|name| {
-            let n = observed.find(&name).and_then(|n| observed.members.get(n)).map_or(0, HashSet::len);
-            (name, json!(n))
-        }).collect();
+            let n = observed.lookup(&name).len();
+            (name, n)
+        })
+        .collect();
     let ok = report.failed.is_empty() && duplicates == 0 && bad_paths == 0;
-    Ok(json!({
-        "ok": ok,
-        "backup": backup,
-        "contentRows": {"before": before, "after": after},
-        "duplicatePaths": duplicates,
-        "badMntPaths": bad_paths,
-        "usn": {"before": usn_before, "after": verify.get_local_usn()?},
-        "playlistCounts": playlist_counts,
-        "opsMarkedApplied": done_ops.len(),
-        "report": report,
-    }))
-}
-
-fn now() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+    Ok(Applied {
+        ok,
+        nothing_to_do: false,
+        backup: Some(backup),
+        content_rows: PerCount { before, after },
+        duplicate_paths: duplicates,
+        bad_mnt_paths: bad_paths,
+        playlist_counts,
+        ops_marked_applied: done_ops.len(),
+        report,
+    })
 }

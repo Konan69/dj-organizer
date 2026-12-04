@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 
+use dj_backend::{
+    Backend, JobState, StagedDecision as Mark, StagedGroup, StagedStatus as Status, StagedTrack,
+};
 use rune_kit::Checkbox;
-use serde_json::{Value, json};
 
 use super::*;
 
@@ -41,117 +43,58 @@ struct DownloadQueue {
     current: usize,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StagedGroup {
-    local_playlist: String,
-    rows: Vec<StagedTrack>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StagedTrack {
-    video_id: String,
-    title: Option<String>,
-    artist: Option<String>,
-    status: Status,
-    flags: Option<String>,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Pending,
-    Approved,
-    Rejected,
-    Downloaded,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StagedResponse {
-    List(Vec<StagedGroup>),
-    Grouped { groups: Vec<StagedGroup> },
-}
-
 pub(super) fn load(s: &mut State) {
-    s.request(
-        |api| api.get("/ytm/staged"),
-        |s, result| match result {
-            Ok(StagedResponse::List(groups) | StagedResponse::Grouped { groups }) => {
-                s.tools.staging.groups = Some(groups);
-            }
-            Err(error) => {
-                s.tools.staging.groups.get_or_insert_default();
-                s.notice = Some(error);
-            }
-        },
-    );
+    s.request(Backend::staged, |s, result| match result {
+        Ok(groups) => {
+            s.tools.staging.groups = Some(groups);
+        }
+        Err(error) => {
+            s.tools.staging.groups.get_or_insert_default();
+            s.notice = Some(error);
+        }
+    });
 }
 
 fn discover(s: &mut State) {
-    #[derive(Deserialize)]
-    struct Discovered {
-        staged: usize,
-    }
-
     s.tools.staging.activity = Activity::Discover;
-    s.request(
-        |api| api.post::<Discovered>("/ytm/stage", json!({})),
-        |s, result| {
-            s.tools.staging.activity = Activity::Idle;
-            match result {
-                Ok(r) => {
-                    s.notice = Some(if r.staged == 0 {
-                        "Nothing new upstream".into()
-                    } else {
-                        format!("Discovered {}", plural(r.staged, "new track"))
-                    });
-                    load(s);
-                }
-                Err(error) => s.notice = Some(error),
+    s.request(Backend::stage, |s, result| {
+        s.tools.staging.activity = Activity::Idle;
+        match result {
+            Ok(r) => {
+                s.notice = Some(if r.staged == 0 {
+                    "Nothing new upstream".into()
+                } else {
+                    format!("Discovered {}", plural(r.staged, "new track"))
+                });
+                load(s);
             }
-        },
-    );
-}
-
-#[derive(Clone, Copy)]
-enum Mark {
-    Approve,
-    Reject,
+            Err(error) => s.notice = Some(error),
+        }
+    });
 }
 
 fn mark(s: &mut State, ids: Vec<String>, how: Mark) {
     if ids.is_empty() {
         return;
     }
-    let path = match how {
-        Mark::Approve => "/ytm/staged/approve",
-        Mark::Reject => "/ytm/staged/reject",
-    };
-    let body = json!({ "videoIds": ids });
+    let requested = ids.clone();
     s.tools.staging.activity = Activity::Mark;
     s.request(
-        move |api| api.post::<Value>(path, body),
-        |s, result| match result {
+        move |backend| backend.set_staged(&requested, how),
+        move |s, result| match result {
             Ok(_) => {
                 for id in ids {
                     s.tools.staging.selected.remove(&id);
                 }
-                s.request(
-                    |api| api.get("/ytm/staged"),
-                    |s, result| {
-                        s.tools.staging.activity = Activity::Idle;
-                        match result {
-                            Ok(
-                                StagedResponse::List(groups) | StagedResponse::Grouped { groups },
-                            ) => {
-                                s.tools.staging.groups = Some(groups);
-                            }
-                            Err(error) => s.notice = Some(error),
+                s.request(Backend::staged, |s, result| {
+                    s.tools.staging.activity = Activity::Idle;
+                    match result {
+                        Ok(groups) => {
+                            s.tools.staging.groups = Some(groups);
                         }
-                    },
-                );
+                        Err(error) => s.notice = Some(error),
+                    }
+                });
             }
             Err(error) => {
                 s.tools.staging.activity = Activity::Idle;
@@ -186,12 +129,6 @@ fn download(s: &mut State) {
 }
 
 fn next_download(s: &mut State) {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Started {
-        job_id: String,
-    }
-
     let Activity::Download(queue) = &mut s.tools.staging.activity else {
         return;
     };
@@ -202,7 +139,7 @@ fn next_download(s: &mut State) {
     };
     queue.current = 0;
     s.request(
-        move |api| api.post::<Started>("/ytm/staged/download", json!({ "localPlaylist": folder })),
+        move |backend| backend.download_approved(folder),
         |s, result| match result {
             Ok(job) => poll_download(s, job.job_id),
             Err(error) => finish_download(s, error),
@@ -211,11 +148,11 @@ fn next_download(s: &mut State) {
 }
 
 fn poll_download(s: &mut State, id: String) {
-    let path = format!("/download/{id}");
+    let job_id = id.clone();
     s.request(
-        move |api| {
+        move |backend| {
             std::thread::sleep(JOB_POLL);
-            api.get::<DownloadJob>(&path)
+            backend.download_job(&job_id)
         },
         move |s, result| {
             let Activity::Download(queue) = &mut s.tools.staging.activity else {
@@ -374,9 +311,12 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             .filter(|t| t.status == Status::Pending)
             .map(|t| t.video_id.clone())
             .collect();
+        let folder = name.to_owned();
         let mut heading = line()
             .min_h(48.0)
-            .child(group_button(name, open, &key, k))
+            .child(super::group(name, open, &key, k, move |s| {
+                toggle(&mut s.tools.staging.open, &folder)
+            }))
             .child(muted(visible.len().to_string()))
             .child(el().grow(1.0));
         if !pending.is_empty() {
@@ -436,11 +376,4 @@ pub(super) fn view(s: &State, k: &Kit) -> (El, Option<El>) {
             download,
         ));
     (body, Some(footer))
-}
-
-fn group_button(name: &str, open: bool, key: &str, k: &Kit) -> El {
-    let folder = name.to_owned();
-    group(name, open, key, k, move |s| {
-        toggle(&mut s.tools.staging.open, &folder)
-    })
 }

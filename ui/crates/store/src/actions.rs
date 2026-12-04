@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 impl Store {
     pub fn handle_library(&mut self, action: LibraryAction) -> Outcome {
@@ -32,18 +31,13 @@ impl Store {
                 Ok(serde_json::to_value(tracks)?)
             }
             LibraryAction::ListPlaylists => Ok(serde_json::to_value(self.playlists()?)?),
-            LibraryAction::ListDuplicates => duplicates::find(&self.conn),
-            LibraryAction::ListOps => list_ops(&self.conn),
-            LibraryAction::Rescan => {
-                #[cfg(windows)]
-                let root =
-                    PathBuf::from(std::env::var_os("USERPROFILE").context("USERPROFILE is unset")?)
-                        .join("Music")
-                        .join("tracks");
-                #[cfg(not(windows))]
-                let root = PathBuf::from("/mnt/c/Users/kixey/Music/tracks");
-                self.scan(&root)
+            LibraryAction::ListDuplicates => {
+                Ok(serde_json::to_value(duplicates::find(&self.conn)?)?)
             }
+            LibraryAction::ListOps => list_ops(&self.conn),
+            LibraryAction::Rescan => Ok(serde_json::to_value(
+                self.scan(&dj_core::paths::library_dir()?)?,
+            )?),
             action => {
                 let tx = self.conn.transaction()?;
                 let result = mutate_library(&tx, action)?;
@@ -117,41 +111,15 @@ fn members(db: &Connection, id: PlaylistId) -> rusqlite::Result<HashSet<TrackId>
 fn mutate_library(db: &Connection, action: LibraryAction) -> Outcome {
     match action {
         LibraryAction::CreatePlaylist { name } => {
-            let name = name.trim();
-            ensure!(!name.is_empty(), "name required");
-            let id: PlaylistId = db.query_row(
-                "INSERT INTO playlists(name,sort,created_at)
-                 VALUES(?,(SELECT COALESCE(MAX(sort),0)+1 FROM playlists),?) RETURNING id",
-                params![name, now()],
-                |row| row.get(0),
-            )?;
-            playlist_op(db, "create_playlist", name, None, None)?;
-            Ok(json!({ "id": id, "name": name }))
+            let id = create_playlist(db, &name)?;
+            Ok(json!({"id": id, "name": name.trim()}))
         }
         LibraryAction::RenamePlaylist { playlist, name } => {
-            if let Some(old) = playlist_name(db, playlist)? {
-                db.execute(
-                    "UPDATE playlists SET name=? WHERE id=?",
-                    params![name, playlist],
-                )?;
-                if old != name {
-                    playlist_op(db, "rename_playlist", &old, Some(&name), None)?;
-                }
-            }
+            rename_playlist(db, playlist, &name)?;
             Ok(json!({"ok": true}))
         }
         LibraryAction::DeletePlaylist { playlist } => {
-            if let Some(name) = playlist_name(db, playlist)? {
-                let snapshot = DeletedPlaylist::read(db, playlist)?;
-                db.execute("DELETE FROM playlists WHERE id=?", [playlist])?;
-                playlist_op(
-                    db,
-                    "delete_playlist",
-                    &name,
-                    None,
-                    Some(serde_json::to_string(&snapshot)?),
-                )?;
-            }
+            delete_playlist(db, playlist)?;
             Ok(json!({"ok": true}))
         }
         LibraryAction::AddToPlaylist { playlist, tracks } => {
@@ -170,39 +138,90 @@ fn mutate_library(db: &Connection, action: LibraryAction) -> Outcome {
             Ok(json!({"added": added, "removed": removed}))
         }
         LibraryAction::SetFavorite { track, favorite } => {
-            let changed = db.execute(
-                "UPDATE tracks SET favorite=? WHERE id=?",
-                params![favorite, track],
-            )?;
-            ensure!(changed != 0, "track not found");
+            set_favorite(db, track, favorite)?;
             Ok(json!({"id": track, "favorite": u8::from(favorite)}))
         }
         LibraryAction::EditTrack {
             track,
             title,
             artist,
-        } => edit_track(db, track, title, artist),
-        LibraryAction::QueueDelete { tracks } => {
-            let mut query = db.prepare(
-                "INSERT INTO pending_deletes(track_id,queued_at,reason)
-                 VALUES(?,?,'') ON CONFLICT(track_id) DO NOTHING",
-            )?;
-            let at = now();
-            for id in &tracks {
-                query.execute(params![id, at])?;
-            }
+        } => Ok(serde_json::to_value(edit_track(
+            db,
+            track,
+            Some(title),
+            Some(artist),
+        )?)?),
+        LibraryAction::QueueDelete { tracks, reason } => {
+            queue_delete(db, &tracks, &reason)?;
             Ok(json!({"queued": tracks.len()}))
         }
         LibraryAction::UnqueueDelete { tracks } => {
-            let mut query = db.prepare("DELETE FROM pending_deletes WHERE track_id=?")?;
-            for id in tracks {
-                query.execute([id])?;
-            }
+            unqueue_delete(db, &tracks)?;
             Ok(json!({"ok": true}))
         }
         LibraryAction::Undo => undo(db),
         _ => unreachable!("read actions and rescan are dispatched before opening a transaction"),
     }
+}
+
+pub(crate) fn create_playlist(db: &Connection, name: &str) -> anyhow::Result<PlaylistId> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "name required");
+    let available: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM playlists WHERE name=?)",
+        [name],
+        |row| row.get(0),
+    )?;
+    ensure!(available, "playlist exists");
+    let id = db.query_row(
+        "INSERT INTO playlists(name,sort,created_at)
+        VALUES(?,(SELECT COALESCE(MAX(sort),0)+1 FROM playlists),?) RETURNING id",
+        params![name, now()],
+        |row| row.get(0),
+    )?;
+    playlist_op(db, "create_playlist", name, None, None)?;
+    Ok(id)
+}
+
+pub(crate) fn rename_playlist(
+    db: &Connection,
+    playlist: PlaylistId,
+    name: &str,
+) -> anyhow::Result<()> {
+    if let Some(old) = playlist_name(db, playlist)? {
+        db.execute(
+            "UPDATE playlists SET name=? WHERE id=?",
+            params![name, playlist],
+        )?;
+        if old != name {
+            playlist_op(db, "rename_playlist", &old, Some(name), None)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn delete_playlist(db: &Connection, playlist: PlaylistId) -> anyhow::Result<()> {
+    if let Some(name) = playlist_name(db, playlist)? {
+        let snapshot = DeletedPlaylist::read(db, playlist)?;
+        db.execute("DELETE FROM playlists WHERE id=?", [playlist])?;
+        playlist_op(
+            db,
+            "delete_playlist",
+            &name,
+            None,
+            Some(serde_json::to_string(&snapshot)?),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_favorite(db: &Connection, track: TrackId, favorite: bool) -> anyhow::Result<()> {
+    let changed = db.execute(
+        "UPDATE tracks SET favorite=? WHERE id=?",
+        params![favorite, track],
+    )?;
+    ensure!(changed != 0, "track not found");
+    Ok(())
 }
 
 fn playlist_name(db: &Connection, id: PlaylistId) -> rusqlite::Result<Option<String>> {
@@ -226,7 +245,7 @@ fn playlist_op(
     set_meta(db, "changes_dirty", "1")
 }
 
-fn change_members(
+pub(crate) fn change_members(
     db: &Connection,
     playlist: PlaylistId,
     tracks: &[TrackId],
@@ -361,12 +380,22 @@ impl TrackText {
     }
 }
 
-fn edit_track(
+#[derive(Serialize)]
+pub struct EditedTrack {
+    pub id: TrackId,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub file_title: Option<String>,
+    pub file_artist: Option<String>,
+    pub edited: bool,
+}
+
+pub(crate) fn edit_track(
     db: &Connection,
     track: TrackId,
-    title: Option<String>,
-    artist: Option<String>,
-) -> Outcome {
+    title: Option<Option<String>>,
+    artist: Option<Option<String>>,
+) -> anyhow::Result<EditedTrack> {
     let (hash, filename, file, old) = db
         .query_row(
             "SELECT t.content_hash,t.filename,t.title,t.artist,o.title,o.artist
@@ -386,7 +415,11 @@ fn edit_track(
     let hash = hash
         .filter(|hash| !hash.is_empty())
         .context("track has no content_hash")?;
-    let revised = TrackText { title, artist }.overrides(&file);
+    let revised = TrackText {
+        title: title.unwrap_or_else(|| old.title.clone()),
+        artist: artist.unwrap_or_else(|| old.artist.clone()),
+    }
+    .overrides(&file);
     let from = old.with_fallback(&file);
     let to = revised.with_fallback(&file);
     let edited = revised.title.is_some() || revised.artist.is_some();
@@ -417,8 +450,14 @@ fn edit_track(
             )?;
         }
     }
-    Ok(json!({"id": track, "title": to.title, "artist": to.artist,
-        "fileTitle": file.title, "fileArtist": file.artist, "edited": edited}))
+    Ok(EditedTrack {
+        id: track,
+        title: to.title,
+        artist: to.artist,
+        file_title: file.title,
+        file_artist: file.artist,
+        edited,
+    })
 }
 
 fn list_ops(db: &Connection) -> Outcome {
@@ -601,6 +640,31 @@ fn undo_membership(db: &Connection, op: &UndoOp) -> anyhow::Result<()> {
              ON CONFLICT(playlist_id,track_id) DO NOTHING",
             params![playlist, track, sort],
         )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn queue_delete(
+    db: &Connection,
+    tracks: &[TrackId],
+    reason: &str,
+) -> anyhow::Result<usize> {
+    let mut query = db.prepare(
+        "INSERT INTO pending_deletes(track_id,queued_at,reason)
+        VALUES(?,?,?) ON CONFLICT(track_id) DO NOTHING",
+    )?;
+    let at = now();
+    let mut changed = 0;
+    for id in tracks {
+        changed += query.execute(params![id, at, reason])?;
+    }
+    Ok(changed)
+}
+
+pub(crate) fn unqueue_delete(db: &Connection, tracks: &[TrackId]) -> anyhow::Result<()> {
+    let mut query = db.prepare("DELETE FROM pending_deletes WHERE track_id=?")?;
+    for id in tracks {
+        query.execute([id])?;
     }
     Ok(())
 }

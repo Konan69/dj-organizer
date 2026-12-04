@@ -1,310 +1,77 @@
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use dj_backend::Id;
+pub(super) use dj_backend::prep::{
+    Band, Draft, Mode, Point, PointKind, Preset, Rehearsal, Transition as Prep,
+};
+pub(super) use dj_backend::rekordbox::Analysis;
+use dj_backend::{
+    prep::anchors,
+    rekordbox::{AnalysisBeat, AnalysisCue, CueKind},
+};
 
-use crate::{State, api::Id};
+use crate::State;
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Draft {
-    pub revision: u64,
-    pub set_id: String,
-    pub track_ids: Vec<Id>,
-    pub notes: String,
-    pub seed_track_id: Option<Id>,
-    #[serde(default)]
-    pub transitions: HashMap<String, Prep>,
-    #[serde(default)]
-    pub track_notes: HashMap<String, String>,
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Prep {
-    pub notes: String,
-    pub practiced: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rehearsal: Option<Rehearsal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mix_out: Option<Point>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mix_in: Option<Point>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bars: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset: Option<Preset>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub eq: Option<Eq>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "explicit_fx"
-    )]
-    pub fx: Option<Option<Fx>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub offset_beats: Option<f64>,
-}
-
-fn explicit_fx<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<Fx>>, D::Error> {
-    Option::<Fx>::deserialize(de).map(Some)
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Fx {
-    Echo,
-}
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Rehearsal {
-    NotTried,
-    NeedsWork,
-    Works,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Preset {
-    BassSwap,
-    #[default]
-    Crossfade,
-    HighToLow,
-    LowToHigh,
-    EchoOut,
-    Cut,
-    Custom,
-}
-
-impl Preset {
-    pub fn spec(self) -> (u8, Eq, Option<Fx>) {
-        use Mode::{Crossfade, FadeOut, Swap};
-        let (bars, volume, fx) = match self {
-            Self::EchoOut => (4, Band::new(FadeOut, 0.0), Some(Fx::Echo)),
-            Self::Cut => (1, Band::new(Swap, 0.0), None),
-            _ => (16, Band::new(Crossfade, 0.5), None),
-        };
-        let mut eq = Eq {
-            volume,
-            ..Eq::default()
-        };
-        match self {
-            Self::BassSwap => eq.bass = Band::new(Swap, 0.5),
-            Self::HighToLow => {
-                eq.bass = Band::new(Swap, 0.75);
-                eq.mid = Band::new(Swap, 0.5);
-                eq.high = Band::new(Swap, 0.25);
-            }
-            Self::LowToHigh => {
-                eq.bass = Band::new(Swap, 0.25);
-                eq.mid = Band::new(Swap, 0.5);
-                eq.high = Band::new(Swap, 0.75);
-            }
-            _ => {}
-        }
-        (bars, eq, fx)
-    }
-}
-
-impl Prep {
-    pub fn bars(&self) -> u8 {
-        self.bars
-            .unwrap_or_else(|| self.preset.unwrap_or_default().spec().0)
-    }
-    pub fn eq(&self) -> Eq {
-        self.eq
-            .unwrap_or_else(|| self.preset.unwrap_or_default().spec().1)
-    }
-    pub fn rehearsal(&self) -> Rehearsal {
-        self.rehearsal.unwrap_or(if self.practiced {
-            Rehearsal::Works
-        } else {
-            Rehearsal::NotTried
-        })
-    }
-}
-
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-pub(super) struct Eq {
-    pub volume: Band,
-    pub bass: Band,
-    pub mid: Band,
-    pub high: Band,
-}
-
-impl Eq {
-    pub fn bands(self) -> [Band; 4] {
-        [self.volume, self.bass, self.mid, self.high]
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum Mode {
-    #[default]
-    None,
-    Crossfade,
-    FadeIn,
-    FadeOut,
-    Swap,
-}
-
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-pub(super) struct Band {
-    pub mode: Mode,
-    pub at: f64,
-}
-
-impl Band {
-    pub fn new(mode: Mode, at: f64) -> Self {
-        Self { mode, at }
-    }
-
-    pub fn gain(self, progress: f64, incoming: bool) -> f32 {
-        let at = self.at.clamp(0.0, 1.0);
-        let half = at.min(1.0 - at);
-        match self.mode {
-            Mode::Crossfade if half > 0.0 => {
-                let phase = ((progress - (at - half)) / (2.0 * half)).clamp(0.0, 1.0)
-                    * std::f64::consts::FRAC_PI_2;
-                if incoming {
-                    phase.sin() as f32
-                } else {
-                    phase.cos() as f32
-                }
-            }
-            Mode::Swap | Mode::Crossfade => ((progress >= at) == incoming) as u8 as f32,
-            Mode::FadeIn if incoming => progress as f32,
-            Mode::FadeOut if !incoming => (1.0 - progress) as f32,
-            _ => 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Point {
-    pub time: f64,
-    pub label: String,
-    pub kind: PointKind,
-}
-
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum PointKind {
-    Cue,
-    Phrase,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Analysis {
-    pub duration: f64,
-    pub beats: Vec<Beat>,
-    pub cues: Vec<Cue>,
-    pub phrases: Vec<Phrase>,
-    pub waveform: Option<Waveform>,
-    pub bands: Option<WaveBands>,
-    pub anchors: Vec<Point>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Beat {
-    pub time: f64,
-    pub beat: u8,
-    pub bpm: f64,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Cue {
-    pub time: f64,
-    label: String,
-    kind: String,
-    index: Option<u8>,
-}
-
-impl Cue {
-    pub fn name(&self) -> String {
-        let label = self.label.trim();
-        if !label.is_empty() && !label.eq_ignore_ascii_case("cue(auto)") {
-            return label.into();
-        }
-        match (self.kind.as_str(), self.index) {
-            ("hot", Some(index @ 1..=26)) => format!("Hot cue {}", char::from(b'A' + index - 1)),
-            ("hot", _) => "Hot cue".into(),
-            _ => "Memory cue".into(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct Phrase {
-    pub start: f64,
-    pub end: f64,
-    pub label: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Waveform {
-    pub samples: Vec<f32>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct WaveBands {
-    pub rate: f64,
-    pub low: Vec<f32>,
-    pub mid: Vec<f32>,
-    pub high: Vec<f32>,
-}
-
-impl Analysis {
-    pub fn points(&self) -> Vec<Point> {
-        let within = |time: f64| time >= 0.0 && time < self.duration;
-        let mut points = self
-            .cues
-            .iter()
-            .filter(|cue| within(cue.time))
-            .map(|cue| {
-                let mut label = cue.name();
-                if label == "Memory cue"
-                    && let Some(phrase) = self
-                        .phrases
-                        .iter()
-                        .find(|p| (p.start - cue.time).abs() < 0.5)
-                {
-                    label = phrase.label.clone();
-                }
-                Point {
-                    time: cue.time,
-                    label,
-                    kind: PointKind::Cue,
-                }
-            })
-            .collect::<Vec<_>>();
-        for p in &self.phrases {
-            if within(p.start)
-                && points
+pub(super) fn points(analysis: &Analysis) -> Vec<Point> {
+    let within = |time: f64| time >= 0.0 && time < analysis.duration;
+    let mut points = analysis
+        .cues
+        .iter()
+        .filter(|cue| within(cue.time))
+        .map(|cue| {
+            let mut label = cue_name(cue);
+            if label == "Memory cue"
+                && let Some(phrase) = analysis
+                    .phrases
                     .iter()
-                    .all(|point| (point.time - p.start).abs() >= 0.5)
+                    .find(|p| (p.start - cue.time).abs() < 0.5)
             {
-                points.push(Point {
-                    time: p.start,
-                    label: p.label.clone(),
-                    kind: PointKind::Phrase,
-                });
+                label = phrase.label.clone();
             }
+            Point {
+                time: cue.time,
+                label,
+                kind: PointKind::Cue,
+            }
+        })
+        .collect::<Vec<_>>();
+    for p in &analysis.phrases {
+        if within(p.start)
+            && points
+                .iter()
+                .all(|point| (point.time - p.start).abs() >= 0.5)
+        {
+            points.push(Point {
+                time: p.start,
+                label: p.label.clone(),
+                kind: PointKind::Phrase,
+            });
         }
-        points.sort_by(|a, b| a.time.total_cmp(&b.time));
-        points
     }
+    points.sort_by(|a, b| a.time.total_cmp(&b.time));
+    points
+}
 
-    fn nearest_beat(&self, time: f64) -> Option<&Beat> {
-        let index = self.beats.partition_point(|b| b.time < time);
-        match (
-            index.checked_sub(1).and_then(|i| self.beats.get(i)),
-            self.beats.get(index),
-        ) {
-            (Some(a), Some(b)) if time - a.time < b.time - time => Some(a),
-            (a, b) => b.or(a),
-        }
+fn nearest_beat(analysis: &Analysis, time: f64) -> Option<&AnalysisBeat> {
+    let index = analysis.beats.partition_point(|b| b.time < time);
+    match (
+        index.checked_sub(1).and_then(|i| analysis.beats.get(i)),
+        analysis.beats.get(index),
+    ) {
+        (Some(a), Some(b)) if time - a.time < b.time - time => Some(a),
+        (a, b) => b.or(a),
+    }
+}
+
+fn cue_name(cue: &AnalysisCue) -> String {
+    let label = cue.label.trim();
+    if !label.is_empty() && !label.eq_ignore_ascii_case("cue(auto)") {
+        return label.into();
+    }
+    match (cue.kind, cue.index) {
+        (CueKind::Hot, Some(index @ 1..=26)) => format!("Hot cue {}", char::from(b'A' + index - 1)),
+        (CueKind::Hot, _) => "Hot cue".into(),
+        _ => "Memory cue".into(),
     }
 }
 
@@ -401,7 +168,7 @@ pub(super) fn build(
         clip.source_start = source_start;
         let bpm_at = |time| {
             analysis
-                .and_then(|a| a.nearest_beat(time))
+                .and_then(|a| nearest_beat(a, time))
                 .map(|b| b.bpm)
                 .filter(|bpm| *bpm > 0.0)
                 .or(track.bpm.filter(|bpm| *bpm > 0.0))
@@ -459,7 +226,7 @@ pub(super) fn build(
 fn stored(point: &Point, analysis: Option<&Analysis>, duration: f64) -> (f64, String) {
     let time = point.time.clamp(0.0, duration);
     let snapped = analysis
-        .and_then(|a| a.nearest_beat(time))
+        .and_then(|a| nearest_beat(a, time))
         .map_or(time, |b| b.time);
     (snapped.clamp(0.0, duration), point.label.clone())
 }
@@ -483,9 +250,8 @@ fn leave_point(
         {
             return (p.start, p.label.clone());
         }
-        let anchors = a
-            .anchors
-            .iter()
+        let anchors = anchors(a)
+            .into_iter()
             .filter(|p| fits(p.time) && p.time >= duration * 2.0 / 3.0);
         if let Some(p) = anchors.max_by(|a, b| {
             let priority = |p: &Point| {
@@ -498,8 +264,7 @@ fn leave_point(
                 .cmp(&priority(b))
                 .then(a.time.total_cmp(&b.time))
         }) {
-            let label = a
-                .points()
+            let label = points(a)
                 .into_iter()
                 .find(|q| (q.time - p.time).abs() < 0.5)
                 .map_or_else(|| p.label.clone(), |q| q.label);
@@ -529,12 +294,11 @@ fn entry_point(analysis: Option<&Analysis>, prep: &Prep, duration: f64) -> (f64,
             .filter(|c| c.time >= 0.0 && c.time <= duration / 3.0)
             .min_by(|a, b| a.time.total_cmp(&b.time))
         {
-            let time = a.nearest_beat(c.time).map_or(c.time, |b| b.time);
-            let label = a
-                .points()
+            let time = nearest_beat(a, c.time).map_or(c.time, |b| b.time);
+            let label = points(a)
                 .into_iter()
                 .find(|p| (p.time - c.time).abs() < 0.5)
-                .map_or_else(|| c.name(), |p| p.label);
+                .map_or_else(|| cue_name(c), |p| p.label);
             return (time.clamp(0.0, duration), label);
         }
         if let Some(beat) = a.beats.iter().find(|b| b.beat == 1).or(a.beats.first()) {

@@ -1,7 +1,7 @@
-//! SQLite storage for the library, playlists and learning queue.
-
 mod actions;
 mod duplicates;
+mod library_api;
+mod media;
 mod scan;
 
 use dj_core::model::{LearnVideo, Playlist, StagedTrack, Track, TrackId};
@@ -19,12 +19,21 @@ const TRACKS: &str = "SELECT t.id, t.path, COALESCE(o.title,t.title), COALESCE(o
 const LEARN: &str = "SELECT video_id,title,channel,duration,kind,topic,status,notes,position
     FROM learn_videos";
 
+pub use actions::EditedTrack;
+pub use duplicates::{DuplicateGroup, DuplicateList, DuplicateTrack, ResolvedDuplicates};
+pub use library_api::{
+    AddedVideo, DeleteStage, LearnChapter, LearnKind, LearnPatch, LearnQueue, LearnStatus,
+    LearnVideo as LibraryLearnVideo, LibraryCounts, LibraryOp, LibraryPlaylist, LibraryState,
+    LibraryTrack, MoveTracks, OpTarget, OpsStats, PendingDelete,
+};
+pub use media::{Art, ArtStats, WarmedArt, video_id};
+pub use scan::ScanSummary;
+
 pub struct Store {
     pub conn: Connection,
 }
 
 impl Store {
-    /// Open or create the DB at `path` and apply the schema.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -32,7 +41,6 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Copy the legacy database, retaining integer IDs and converting track paths.
     pub fn import_legacy(&mut self, old_db: &Path) -> anyhow::Result<()> {
         let source = Connection::open_with_flags(old_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let source = source.unchecked_transaction()?;
