@@ -1,6 +1,9 @@
-# dj-organizer
+# Headroom
 
-A native app for organizing a music library, preparing DJ sets, and syncing playlists with rekordbox.
+Headroom (repo name: dj-organizer) is a native app for organizing a music library, preparing DJ sets, and syncing playlists with rekordbox.
+
+For product and agent design decisions, read [why Headroom exists](docs/why.md).
+Agents can keep private project context in `.agent-notes/`, a local directory ignored by Git.
 
 ## Quick start
 

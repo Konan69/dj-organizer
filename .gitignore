@@ -2,6 +2,7 @@ node_modules/
 data/
 *.log
 .env
+/.agent-notes/
 __pycache__/
 target/
 ui/target/
