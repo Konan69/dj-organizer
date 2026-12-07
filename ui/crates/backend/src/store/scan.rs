@@ -1,6 +1,7 @@
 use crate::Backend;
 use crate::paths::library_dir;
 use crate::paths::wsl_to_windows;
+use crate::rekordbox::path_key;
 use crate::store::{Store, now, set_meta};
 use anyhow::Context;
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -46,6 +47,10 @@ impl Store {
 
     pub fn rescan(&mut self, root: &Path, full: bool) -> anyhow::Result<ScanSummary> {
         let root = std::path::absolute(root)?;
+        let prefix = format!(
+            "{}/",
+            path_key(&root.to_string_lossy()).trim_end_matches('/')
+        );
         let files = fs::read_dir(&root).with_context(|| format!("open {}", root.display()))?;
         let tx = self.conn.transaction()?;
         let mut known = HashMap::new();
@@ -57,7 +62,7 @@ impl Store {
             let mut rows = query.query([])?;
             while let Some(row) = rows.next()? {
                 let path: String = row.get(1)?;
-                known.entry(path.to_lowercase()).or_insert(Known {
+                known.entry(path_key(&path)).or_insert(Known {
                     id: row.get(0)?,
                     size: row.get(2)?,
                     hashed: row.get(3)?,
@@ -97,7 +102,7 @@ impl Store {
                     continue;
                 }
                 let stored_path = wsl_to_windows(&path.to_string_lossy());
-                let key = stored_path.to_lowercase();
+                let key = path_key(&stored_path);
                 if !seen.insert(key.clone()) {
                     continue;
                 }
@@ -197,7 +202,7 @@ impl Store {
         }
 
         for (path, track) in known {
-            if !seen.contains(&path) {
+            if path.starts_with(&prefix) && !seen.contains(&path) {
                 tx.execute("UPDATE tracks SET missing=1 WHERE id=?", [track.id])?;
                 missing += 1;
             }

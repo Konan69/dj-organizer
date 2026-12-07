@@ -41,7 +41,7 @@ impl Backend {
     }
 }
 
-fn path_key(path: &str) -> String {
+pub(crate) fn path_key(path: &str) -> String {
     crate::paths::wsl_to_windows(path)
         .replace('\\', "/")
         .to_lowercase()
