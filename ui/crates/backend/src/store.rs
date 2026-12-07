@@ -27,6 +27,13 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(include_str!("store/schema.sql"))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version < 1 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("store/migrate.sql"))?;
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 
@@ -98,7 +105,7 @@ impl Store {
 
     pub fn playlists(&self) -> anyhow::Result<Vec<Playlist>> {
         let mut query = self.conn.prepare(
-            "SELECT id,name,COALESCE(sort,0),COALESCE(is_manual,0) FROM playlists ORDER BY sort,name",
+            "SELECT id,name,COALESCE(sort,0),COALESCE(is_manual,0),kind,parent_id FROM playlists ORDER BY sort,name",
         )?;
         let mut playlists = query
             .query_map([], |row| {
@@ -107,6 +114,8 @@ impl Store {
                     name: row.get(1)?,
                     sort: row.get(2)?,
                     is_manual: row.get(3)?,
+                    kind: row.get(4)?,
+                    parent_id: row.get(5)?,
                     track_ids: Vec::new(),
                 })
             })?

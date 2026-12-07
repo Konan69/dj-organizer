@@ -202,7 +202,7 @@ impl Rehearsal {
     }
 }
 
-pub fn anchors(analysis: &crate::rekordbox::Analysis) -> Vec<Point> {
+pub fn anchors(analysis: &crate::analysis::Analysis) -> Vec<Point> {
     let mut anchors: Vec<_> = analysis
         .cues
         .iter()

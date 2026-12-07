@@ -1,3 +1,4 @@
+use crate::analysis::CueKind;
 use crate::model::TrackId;
 use serde::{Deserialize, Serialize};
 
@@ -26,13 +27,6 @@ pub struct NativeTrack {
     pub length: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CueKind {
-    Hot,
-    Memory,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeCue {
@@ -45,8 +39,6 @@ pub struct NativeCue {
     pub label: String,
     pub comment: Option<String>,
 }
-
-pub type AnalysisCue = NativeCue;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,55 +56,6 @@ pub struct NativeMember {
     pub source_id: String,
     pub track_source_id: String,
     pub position: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AnalysisStatus {
-    Ready,
-    Partial,
-    Missing,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct AnalysisBeat {
-    pub time: f64,
-    pub beat: u8,
-    pub bpm: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AnalysisPhrase {
-    pub start: f64,
-    pub end: f64,
-    pub label: String,
-    pub kind: u16,
-    pub mood: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Waveform {
-    pub samples: Vec<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AnalysisBands {
-    pub rate: f64,
-    pub low: Vec<f32>,
-    pub mid: Vec<f32>,
-    pub high: Vec<f32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Analysis {
-    pub status: AnalysisStatus,
-    pub duration: f64,
-    pub beats: Vec<AnalysisBeat>,
-    pub phrases: Vec<AnalysisPhrase>,
-    pub cues: Vec<AnalysisCue>,
-    pub waveform: Option<Waveform>,
-    pub bands: Option<AnalysisBands>,
-    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

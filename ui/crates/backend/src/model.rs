@@ -25,6 +25,8 @@ pub struct Track {
 pub struct Playlist {
     pub id: PlaylistId,
     pub name: String,
+    pub kind: PlaylistKind,
+    pub parent_id: Option<PlaylistId>,
     pub sort: i64,
     pub is_manual: bool,
     pub track_ids: Vec<TrackId>,
@@ -40,4 +42,43 @@ pub struct StagedTrack {
     pub status: String,
     pub flags: Option<String>,
     pub staged_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaylistKind {
+    #[default]
+    Playlist,
+    Folder,
+    Smart,
+    History,
+}
+
+impl PlaylistKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Playlist => "playlist",
+            Self::Folder => "folder",
+            Self::Smart => "smart",
+            Self::History => "history",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for PlaylistKind {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "playlist" => Ok(Self::Playlist),
+            "folder" => Ok(Self::Folder),
+            "smart" => Ok(Self::Smart),
+            "history" => Ok(Self::History),
+            other => Err(rusqlite::types::FromSqlError::Other(format!("unknown playlist kind {other}").into())),
+        }
+    }
+}
+
+impl rusqlite::types::ToSql for PlaylistKind {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
 }

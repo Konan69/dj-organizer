@@ -66,3 +66,60 @@ CREATE TABLE IF NOT EXISTS ops(
 CREATE INDEX IF NOT EXISTS ix_ops_hash ON ops(track_hash);
 CREATE INDEX IF NOT EXISTS ix_ops_at ON ops(at);
 CREATE INDEX IF NOT EXISTS ix_tracks_hash ON tracks(content_hash);
+
+CREATE TABLE IF NOT EXISTS track_info(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, source_id TEXT,
+  rating INTEGER, color TEXT, genre TEXT, album TEXT, label TEXT, remixer TEXT,
+  year INTEGER, comment TEXT, bpm REAL, key TEXT, added_at INTEGER, play_count INTEGER,
+  analysis_path TEXT,
+  PRIMARY KEY(track_id, source));
+CREATE INDEX IF NOT EXISTS ix_track_info_source_id ON track_info(source, source_id);
+
+CREATE TABLE IF NOT EXISTS tags(
+  id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES tags(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL, source_id TEXT, UNIQUE(source, source_id));
+CREATE TABLE IF NOT EXISTS track_tags(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  sort INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(track_id, tag_id));
+
+CREATE TABLE IF NOT EXISTS cues(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, idx INTEGER NOT NULL, source_id TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('hot','memory')), slot INTEGER,
+  start REAL NOT NULL, end REAL, label TEXT, comment TEXT, color INTEGER,
+  PRIMARY KEY(track_id, source, idx)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS beats(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, idx INTEGER NOT NULL,
+  time REAL NOT NULL, bar_beat INTEGER NOT NULL, bpm REAL NOT NULL,
+  PRIMARY KEY(track_id, source, idx)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sections(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, idx INTEGER NOT NULL,
+  start REAL NOT NULL, end REAL NOT NULL, label TEXT NOT NULL,
+  kind INTEGER NOT NULL, mood INTEGER NOT NULL,
+  PRIMARY KEY(track_id, source, idx)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS key_segments(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, idx INTEGER NOT NULL,
+  start REAL NOT NULL, end REAL, key TEXT NOT NULL,
+  PRIMARY KEY(track_id, source, idx)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS loudness(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL, integrated_lufs REAL, peak_db REAL,
+  PRIMARY KEY(track_id, source));
+
+CREATE TABLE IF NOT EXISTS curves(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('waveform','low','mid','high','energy')),
+  rate REAL, data BLOB NOT NULL,
+  PRIMARY KEY(track_id, source, kind)) WITHOUT ROWID;

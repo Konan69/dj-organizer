@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use store::Store;
 
+pub mod analysis;
 mod library;
 mod model;
 mod paths;

@@ -4,10 +4,10 @@ use dj_backend::Id;
 pub(super) use dj_backend::prep::{
     Band, Draft, Mode, Point, PointKind, Preset, Rehearsal, Transition as Prep,
 };
-pub(super) use dj_backend::rekordbox::Analysis;
+pub(super) use dj_backend::analysis::Analysis;
 use dj_backend::{
     prep::anchors,
-    rekordbox::{AnalysisBeat, AnalysisCue, CueKind},
+    analysis::{AnalysisBeat, Cue, CueKind},
 };
 
 use crate::State;
@@ -63,7 +63,7 @@ fn nearest_beat(analysis: &Analysis, time: f64) -> Option<&AnalysisBeat> {
     }
 }
 
-fn cue_name(cue: &AnalysisCue) -> String {
+fn cue_name(cue: &Cue) -> String {
     let label = cue.label.trim();
     if !label.is_empty() && !label.eq_ignore_ascii_case("cue(auto)") {
         return label.into();

@@ -1,77 +1,24 @@
-use crate::Backend;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
 use rbox::Anlz;
 use rbox::anlz::{Mood, Waveform3BandColumn};
 
-use crate::rekordbox::dump::track_by_path;
-use crate::rekordbox::model::{
-    Analysis, AnalysisBands, AnalysisBeat, AnalysisPhrase, AnalysisStatus, NativeTrack, Waveform,
-};
+use crate::analysis::{AnalysisBeat, AnalysisPhrase, AnalysisStatus, Waveform};
 
 const BANDS_RATE: usize = 25;
 
-impl Backend {
-    pub fn analysis(&self, track: crate::model::TrackId) -> Result<Analysis> {
-        let stored = self
-            .store
-            .lock()
-            .unwrap()
-            .track(track)?
-            .filter(|t| !t.missing)
-            .ok_or_else(|| anyhow::anyhow!("track not found"))?;
-        let path = &stored.path;
-        let duration = stored.duration;
-        let db = self.rekordbox_master()?;
-        let native = track_by_path(&db, path)?;
-        let duration = duration
-            .or_else(|| native.as_ref().and_then(|t| t.length).map(|l| l as f64))
-            .unwrap_or(0.0);
-        let raw = match native {
-            None => Raw::missing("This track is not matched to the saved Rekordbox library."),
-            Some(NativeTrack {
-                analysis_data_path: None,
-                cues,
-                ..
-            }) => Raw {
-                cues,
-                ..Raw::missing(
-                    "No analysis location is linked in the saved Rekordbox facts. Refresh facts first; if still missing, check this track in Rekordbox.",
-                )
-            },
-            Some(track) => {
-                let share = db.share_directory();
-                let mut raw = match share.as_deref().map(|share| {
-                    resolve(
-                        share,
-                        track.analysis_data_path.as_deref().unwrap_or_default(),
-                    )
-                }) {
-                    Some(Ok(dat)) => read(&dat),
-                    Some(Err(error)) => Raw::missing(&error.to_string()),
-                    None => Raw::missing("Rekordbox share directory unavailable"),
-                };
-                raw.cues = track.cues;
-                raw
-            }
-        };
-        Ok(summarize(raw, duration))
-    }
-}
-
-struct Raw {
-    status: AnalysisStatus,
-    beats: Vec<AnalysisBeat>,
-    phrases: Vec<AnalysisPhrase>,
-    waveform: Option<Waveform>,
-    bands: Option<(Vec<Vec<f32>>, Option<f64>)>,
-    issues: Vec<String>,
-    cues: Vec<crate::rekordbox::model::NativeCue>,
+pub(crate) struct Raw {
+    pub status: AnalysisStatus,
+    pub beats: Vec<AnalysisBeat>,
+    pub phrases: Vec<AnalysisPhrase>,
+    pub waveform: Option<Waveform>,
+    pub bands: Option<(Vec<Vec<f32>>, Option<f64>)>,
+    pub issues: Vec<String>,
 }
 
 impl Raw {
-    fn missing(reason: &str) -> Self {
+    pub(crate) fn missing(reason: &str) -> Self {
         Self {
             status: AnalysisStatus::Missing,
             beats: Vec::new(),
@@ -79,12 +26,11 @@ impl Raw {
             waveform: None,
             bands: None,
             issues: vec![reason.to_owned()],
-            cues: Vec::new(),
         }
     }
 }
 
-fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
+pub(crate) fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
     let location = location.replace('\\', "/");
     let relative = Path::new(location.trim_start_matches('/'));
     if !relative.starts_with("PIONEER/USBANLZ")
@@ -103,7 +49,7 @@ fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
     Ok(share.join(relative))
 }
 
-fn read(dat: &Path) -> Raw {
+pub(crate) fn read(dat: &Path) -> Raw {
     let ext = dat.with_extension("EXT");
     let files: Vec<_> = [dat, ext.as_path()]
         .into_iter()
@@ -235,7 +181,6 @@ fn read(dat: &Path) -> Raw {
         waveform,
         bands,
         issues,
-        cues: Vec::new(),
     }
 }
 
@@ -345,61 +290,5 @@ fn phrase_label(mood: Mood, phrase: &rbox::anlz::Phrase) -> String {
         (_, 9) => "Chorus".into(),
         (_, 10) => "Outro".into(),
         _ => "Unclassified phrase".into(),
-    }
-}
-
-fn summarize(raw: Raw, duration: f64) -> Analysis {
-    let valid = |time: f64| time.is_finite() && time >= 0.0 && (duration <= 0.0 || time < duration);
-    let beats: Vec<_> = raw.beats.into_iter().filter(|b| valid(b.time)).collect();
-    let phrases: Vec<_> = raw
-        .phrases
-        .into_iter()
-        .filter(|p| valid(p.start) && p.end.is_finite() && p.end > p.start)
-        .map(|p| AnalysisPhrase {
-            end: if duration > 0.0 {
-                p.end.min(duration)
-            } else {
-                p.end
-            },
-            ..p
-        })
-        .collect();
-    let total = raw.cues.len();
-    let mut cues: Vec<_> = raw.cues.into_iter().filter(|c| valid(c.time)).collect();
-    cues.sort_by(|a, b| a.time.total_cmp(&b.time));
-    let mut issues = raw.issues;
-    if cues.len() != total {
-        issues.push("Some saved cues are outside this audio file's duration.".into());
-    }
-    let bands = raw.bands.and_then(|(mut bands, rate)| {
-        let rate = match rate {
-            Some(rate) => rate,
-            None if duration > 0.0 && !bands[0].is_empty() => bands[0].len() as f64 / duration,
-            None => return None,
-        };
-        let high = bands.pop()?;
-        let mid = bands.pop()?;
-        let low = bands.pop()?;
-        Some(AnalysisBands {
-            rate,
-            low,
-            mid,
-            high,
-        })
-    });
-    let status = if raw.status == AnalysisStatus::Missing && !cues.is_empty() {
-        AnalysisStatus::Partial
-    } else {
-        raw.status
-    };
-    Analysis {
-        status,
-        duration,
-        beats,
-        phrases,
-        cues,
-        waveform: raw.waveform,
-        bands,
-        issues,
     }
 }
