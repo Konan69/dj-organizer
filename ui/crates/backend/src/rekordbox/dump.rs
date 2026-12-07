@@ -6,31 +6,25 @@ use diesel::sql_types::{BigInt, Nullable, Text};
 use rbox::MasterDb;
 
 use crate::Backend;
+use crate::analysis::CueKind;
 use crate::rekordbox::master_db;
-use crate::rekordbox::model::{
-    CueKind, Dump, NativeCue, NativeMember, NativePlaylist, NativeTrack,
-};
+use crate::rekordbox::model::{Dump, NativeCue, NativeMember, NativePlaylist, NativeTrack};
 
 impl Backend {
     pub fn rekordbox_dump(&self) -> Result<Dump> {
-        if !master_db()?.exists() {
-            bail!("master.db not found");
-        }
-        if rbox::is_rekordbox_running() {
-            bail!("rekordbox is running — close it to read the library");
-        }
+        ensure_readable()?;
         read(&self.rekordbox_master()?)
     }
 }
 
 pub(crate) fn read(db: &MasterDb) -> Result<Dump> {
     let mut cues: HashMap<String, Vec<NativeCue>> = HashMap::new();
-    for row in cue_rows(db, None)? {
+    for row in cue_rows(db)? {
         cues.entry(row.content_id.clone())
             .or_default()
             .push(row.cue());
     }
-    let tracks = content_rows(db, None)?
+    let tracks = content_rows(db)?
         .into_iter()
         .map(|row| {
             let mut track = row.track();
@@ -44,24 +38,22 @@ pub(crate) fn read(db: &MasterDb) -> Result<Dump> {
     })
 }
 
-pub(crate) fn track_by_path(db: &MasterDb, path: &str) -> Result<Option<NativeTrack>> {
-    let Some(row) = content_rows(db, Some(path))?.into_iter().next() else {
-        return Ok(None);
-    };
-    let mut track = row.track();
-    track.cues = cue_rows(db, Some(&track.source_id))?
-        .iter()
-        .map(CueRow::cue)
-        .collect();
-    Ok(Some(track))
+pub(super) fn ensure_readable() -> Result<()> {
+    if !master_db()?.exists() {
+        bail!("master.db not found");
+    }
+    if rbox::is_rekordbox_running() {
+        bail!("rekordbox is running — close it to read the library");
+    }
+    Ok(())
 }
 
 #[derive(QueryableByName)]
-struct ContentRow {
+pub(super) struct ContentRow {
     #[diesel(sql_type = Text)]
-    id: String,
+    pub(super) id: String,
     #[diesel(sql_type = Text)]
-    path: String,
+    pub(super) path: String,
     #[diesel(sql_type = Nullable<Text>)]
     title: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
@@ -73,7 +65,7 @@ struct ContentRow {
     #[diesel(sql_type = Nullable<Text>)]
     comment: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
-    analysis: Option<String>,
+    pub(super) analysis: Option<String>,
     #[diesel(sql_type = Nullable<BigInt>)]
     track_no: Option<i64>,
     #[diesel(sql_type = Nullable<BigInt>)]
@@ -85,7 +77,7 @@ struct ContentRow {
 }
 
 impl ContentRow {
-    fn track(self) -> NativeTrack {
+    pub(super) fn track(self) -> NativeTrack {
         let bpm = self
             .bpm
             .map(|bpm| {
@@ -115,8 +107,7 @@ impl ContentRow {
     }
 }
 
-fn content_rows(db: &MasterDb, path: Option<&str>) -> Result<Vec<ContentRow>> {
-    let path = path.map(crate::rekordbox::rb_path);
+fn content_rows(db: &MasterDb) -> Result<Vec<ContentRow>> {
     Ok(diesel::sql_query(
         "SELECT c.ID AS id, COALESCE(c.FolderPath, '') AS path, c.Title AS title, a.Name AS artist,
                 c.BPM AS bpm, k.ScaleName AS key, c.Commnt AS comment,
@@ -125,19 +116,17 @@ fn content_rows(db: &MasterDb, path: Option<&str>) -> Result<Vec<ContentRow>> {
          FROM djmdContent c
          LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
          LEFT JOIN djmdKey k ON k.ID = c.KeyID
-         WHERE (?1 IS NULL OR lower(c.FolderPath) = lower(?1))
          ORDER BY c.rowid",
     )
-    .bind::<Nullable<Text>, _>(path)
     .load(&mut db.pool.get()?)?)
 }
 
 #[derive(QueryableByName)]
-struct CueRow {
+pub(super) struct CueRow {
     #[diesel(sql_type = Text)]
     id: String,
     #[diesel(sql_type = Text)]
-    content_id: String,
+    pub(super) content_id: String,
     #[diesel(sql_type = BigInt)]
     start: i64,
     #[diesel(sql_type = BigInt)]
@@ -146,10 +135,12 @@ struct CueRow {
     kind: i64,
     #[diesel(sql_type = Nullable<Text>)]
     comment: Option<String>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    pub(super) color: Option<i64>,
 }
 
 impl CueRow {
-    fn cue(&self) -> NativeCue {
+    pub(super) fn cue(&self) -> NativeCue {
         let index = match self.kind {
             1..=3 => Some(self.kind as u8),
             5..=17 => Some((self.kind - 1) as u8),
@@ -186,13 +177,13 @@ impl CueRow {
     }
 }
 
-fn cue_rows(db: &MasterDb, content: Option<&str>) -> Result<Vec<CueRow>> {
+pub(super) fn cue_rows(db: &MasterDb) -> Result<Vec<CueRow>> {
     Ok(diesel::sql_query(
         "SELECT ID AS id, ContentID AS content_id, COALESCE(InMsec, 0) AS start,
-                COALESCE(OutMsec, -1) AS end, COALESCE(Kind, 0) AS kind, Comment AS comment
-         FROM djmdCue WHERE ContentID IS NOT NULL AND (?1 IS NULL OR ContentID = ?1) ORDER BY MAX(0, InMsec), ID",
+                COALESCE(OutMsec, -1) AS end, COALESCE(Kind, 0) AS kind, Comment AS comment,
+                COALESCE(NULLIF(ColorTableIndex, -1), NULLIF(Color, -1)) AS color
+         FROM djmdCue WHERE ContentID IS NOT NULL ORDER BY MAX(0, COALESCE(InMsec, 0)), ID",
     )
-    .bind::<Nullable<Text>, _>(content)
     .load(&mut db.pool.get()?)?)
 }
 

@@ -4,12 +4,11 @@ use anyhow::{Result, bail};
 use rbox::Anlz;
 use rbox::anlz::{Mood, Waveform3BandColumn};
 
-use crate::analysis::{AnalysisBeat, AnalysisPhrase, AnalysisStatus, Waveform};
+use crate::analysis::{AnalysisBeat, AnalysisPhrase, Waveform};
 
 const BANDS_RATE: usize = 25;
 
 pub(crate) struct Raw {
-    pub status: AnalysisStatus,
     pub beats: Vec<AnalysisBeat>,
     pub phrases: Vec<AnalysisPhrase>,
     pub waveform: Option<Waveform>,
@@ -20,7 +19,6 @@ pub(crate) struct Raw {
 impl Raw {
     pub(crate) fn missing(reason: &str) -> Self {
         Self {
-            status: AnalysisStatus::Missing,
             beats: Vec::new(),
             phrases: Vec::new(),
             waveform: None,
@@ -51,11 +49,12 @@ pub(crate) fn resolve(share: &Path, location: &str) -> Result<PathBuf> {
 
 pub(crate) fn read(dat: &Path) -> Raw {
     let ext = dat.with_extension("EXT");
+    let two_ex = dat.with_extension("2EX");
     let files: Vec<_> = [dat, ext.as_path()]
         .into_iter()
         .filter(|p| p.is_file())
         .collect();
-    if files.is_empty() {
+    if files.is_empty() && !two_ex.is_file() {
         return Raw::missing("mapped analysis files are missing");
     }
     let mut issues = Vec::new();
@@ -123,7 +122,6 @@ pub(crate) fn read(dat: &Path) -> Raw {
             }
         }
     }
-    let two_ex = dat.with_extension("2EX");
     let bands = two_ex
         .is_file()
         .then(|| three_band(&two_ex, &mut issues))
@@ -171,11 +169,6 @@ pub(crate) fn read(dat: &Path) -> Raw {
         issues.push(format!("missing {}", missing.join(", ")));
     }
     Raw {
-        status: if issues.is_empty() {
-            AnalysisStatus::Ready
-        } else {
-            AnalysisStatus::Partial
-        },
         beats,
         phrases,
         waveform,

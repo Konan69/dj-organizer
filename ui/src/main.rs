@@ -771,7 +771,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--import-legacy") {
+    let command = args.next();
+    if command
+        .as_deref()
+        .is_some_and(|arg| arg == "--import-legacy")
+    {
         let Some(path) = args.next().filter(|_| args.next().is_none()) else {
             eprintln!("Usage: dj-organizer --import-legacy <path>");
             return ExitCode::FAILURE;
@@ -780,6 +784,28 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Could not import the legacy library: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command
+        .as_deref()
+        .is_some_and(|arg| arg == "--import-rekordbox")
+    {
+        if args.next().is_some() {
+            eprintln!("Usage: dj-organizer --import-rekordbox");
+            return ExitCode::FAILURE;
+        }
+        return match Backend::open()
+            .and_then(|backend| backend.import_rekordbox())
+            .and_then(|report| report.to_json())
+        {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Could not import the rekordbox library: {error:#}");
                 ExitCode::FAILURE
             }
         };
