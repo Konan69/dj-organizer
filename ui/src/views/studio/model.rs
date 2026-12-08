@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use dj_backend::Id;
-pub(super) use dj_backend::prep::{
+use backend::Id;
+pub(super) use backend::prep::{
     Band, Draft, Mode, Point, PointKind, Preset, Rehearsal, Transition as Prep,
 };
-pub(super) use dj_backend::analysis::Analysis;
-use dj_backend::{
+pub(super) use backend::analysis::Analysis;
+use backend::{
     prep::anchors,
     analysis::{AnalysisBeat, Cue, CueKind},
 };

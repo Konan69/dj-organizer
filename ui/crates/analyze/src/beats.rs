@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use dj_backend::analysis::AnalysisBeat;
+use backend::analysis::AnalysisBeat;
 use ort::{environment::Environment, ep, session::Session, value::Tensor};
 
 use crate::{

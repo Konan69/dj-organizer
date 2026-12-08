@@ -3,11 +3,11 @@ mod ui;
 
 use std::path::PathBuf;
 
-use dj_backend::prep::{
+use backend::prep::{
     Draft, Gap, GapKind, OpenedSet, Point as MixPoint, Preset, Priority, Rehearsal,
     SetSummary as Summary, SuggestionRequest, TrackFacts, Transition,
 };
-use dj_backend::{Backend, Id, Track};
+use backend::{Backend, Id, Track};
 use rune::TextEdit;
 
 use crate::State;
@@ -483,7 +483,7 @@ fn open_transition(s: &mut State, from: Id, to: Id) {
                     s.set.mix_choices[index] = Some(match result {
                         Ok(analysis) => model::choices(
                             analysis.duration,
-                            dj_backend::prep::anchors(&analysis),
+                            backend::prep::anchors(&analysis),
                             index == 1,
                         ),
                         Err(error) => {

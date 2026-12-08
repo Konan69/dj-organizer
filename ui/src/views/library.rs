@@ -15,7 +15,7 @@ use crate::{
     ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
     WARN, button, clickable, keys, kit, player,
 };
-use dj_backend::{Id, LibraryState, PlaylistKind, Track, prep::TrackFacts};
+use backend::{Id, LibraryState, PlaylistKind, Track, prep::TrackFacts};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Collection {

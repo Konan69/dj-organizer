@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use dj_backend::prep::Fx;
+use backend::prep::Fx;
 use rtrb::Consumer;
 use triple_buffer::Output;
 

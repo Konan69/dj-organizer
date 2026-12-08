@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use dj_backend::{Backend, Id, LibraryState, prep::TrackFacts};
+use backend::{Backend, Id, LibraryState, prep::TrackFacts};
 use player::Preview;
 use rune::{
     App, AppSpec, Color, Cx, El, TextEdit, TextStyle, Tx, Waker, col, el, oklch, row, text,
@@ -151,7 +151,7 @@ impl State {
     ) {
         let backend = self.backend.clone().expect("backend opened at startup");
         let (results, wake) = self.results.clone().expect("request channel set up");
-        match rune::task::spawn("dj-backend", move || {
+        match rune::task::spawn("backend", move || {
             let result = work(&backend).map_err(|error| error.to_string());
             if results
                 .send(Box::new(move |s: &mut State| {
@@ -849,7 +849,7 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "--import-legacy")
     {
         let Some(path) = args.next().filter(|_| args.next().is_none()) else {
-            eprintln!("Usage: dj-organizer --import-legacy <path>");
+            eprintln!("Usage: headroom --import-legacy <path>");
             return ExitCode::FAILURE;
         };
         return match Backend::open().and_then(|backend| backend.import_legacy(Path::new(&path))) {
@@ -865,7 +865,7 @@ fn main() -> ExitCode {
         .is_some_and(|arg| arg == "--import-rekordbox")
     {
         if args.next().is_some() {
-            eprintln!("Usage: dj-organizer --import-rekordbox");
+            eprintln!("Usage: headroom --import-rekordbox");
             return ExitCode::FAILURE;
         }
         return match Backend::open()

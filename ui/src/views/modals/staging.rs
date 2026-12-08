@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use dj_backend::{
+use backend::{
     Backend, JobState, StagedDecision as Mark, StagedGroup, StagedStatus as Status, StagedTrack,
 };
 use rune_kit::Checkbox;

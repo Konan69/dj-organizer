@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dj_backend::analysis::AnalysisStatus;
+use backend::analysis::AnalysisStatus;
 
 use super::*;
 

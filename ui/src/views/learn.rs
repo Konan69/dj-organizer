@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, button};
-use dj_backend::{
+use backend::{
     AddedVideo as Added, Backend, LearnKind as Kind, LearnPatch, LearnQueue as Queue,
     LearnStatus as Status, LearnVideo as Video,
 };

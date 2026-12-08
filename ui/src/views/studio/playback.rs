@@ -5,7 +5,7 @@ use std::time::Duration;
 use rune::{Tx, Waker};
 use rune_media::{Player, PlayerState};
 
-use dj_backend::{Backend, Id};
+use backend::{Backend, Id};
 
 use super::model::{Clip, Timeline};
 

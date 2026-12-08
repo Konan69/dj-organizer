@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-use dj_actions::{Action, Dispatcher};
+use actions::{Action, Dispatcher};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     Implementation, JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,

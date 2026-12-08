@@ -4,7 +4,7 @@ use rune::{Color, El, TextStyle, Tx, Waker, col, el, row, text};
 use rune_kit::{Button, ControlSize, Kit, Slider};
 use rune_media::{Player, PlayerState};
 
-use dj_backend::{Backend, Id, loudness_gain::AutoGain};
+use backend::{Backend, Id, loudness_gain::AutoGain};
 
 use crate::{
     ACCENT, CONTROL, HIGHLIGHT, INK, LINE, MUTED, PANEL_BOT, PANEL_TOP, RAISED, SECONDARY,

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use dj_backend::Backend;
-use dj_backend::prep::{Point, PointKind, Preset, Rehearsal, SuggestionRequest, Transition};
+use backend::Backend;
+use backend::prep::{Point, PointKind, Preset, Rehearsal, SuggestionRequest, Transition};
 use std::{env, path::Path};
 
 fn main() -> Result<()> {

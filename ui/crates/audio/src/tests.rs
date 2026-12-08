@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dj_backend::prep::Preset;
+use backend::prep::Preset;
 
 use super::*;
 use crate::echo::Echo;

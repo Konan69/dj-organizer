@@ -1,12 +1,12 @@
 [package]
-name = "dj-analyze"
+name = "analyze"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dj-backend.workspace = true
+backend.workspace = true
 ebur128.workspace = true
 ndarray.workspace = true
 ort.workspace = true

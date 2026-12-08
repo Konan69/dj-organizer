@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context, ensure};
-use dj_backend::Backend;
-use dj_backend::rekordbox::StoreName;
+use backend::Backend;
+use backend::rekordbox::StoreName;
 
 fn main() -> anyhow::Result<()> {
     let legacy = std::env::args_os()

@@ -2,8 +2,8 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use dj_backend::Backend;
-use dj_backend::Id as TrackId;
+use backend::Backend;
+use backend::Id as TrackId;
 
 use crate::{TrackReport, analyze_track_with, source};
 

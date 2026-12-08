@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use dj_backend::{Backend, StagedDecision, StagedFlag, StagedStatus};
+use backend::{Backend, StagedDecision, StagedFlag, StagedStatus};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {

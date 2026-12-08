@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use dj_backend::Id as TrackId;
-use dj_backend::analysis::AnalysisPhrase;
-use dj_backend::prep::{Draft, GapKind, OpenedSet, SetSummary, SuggestionRequest};
-use dj_backend::{Backend, Track};
+use backend::Id as TrackId;
+use backend::analysis::AnalysisPhrase;
+use backend::prep::{Draft, GapKind, OpenedSet, SetSummary, SuggestionRequest};
+use backend::{Backend, Track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

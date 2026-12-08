@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use dj_backend::Id;
+use backend::Id;
 
 use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, button, kit};
 

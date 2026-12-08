@@ -1,6 +1,6 @@
 use std::f64::consts::{SQRT_2, TAU};
 
-use dj_backend::analysis_write::CurvePayload;
+use backend::analysis_write::CurvePayload;
 
 #[derive(Clone, Copy)]
 struct Butterworth {

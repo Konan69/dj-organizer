@@ -1,5 +1,5 @@
-use dj_backend::analysis::{AnalysisBeat, AnalysisPhrase};
-use dj_backend::analysis_write::CurvePayload;
+use backend::analysis::{AnalysisBeat, AnalysisPhrase};
+use backend::analysis_write::CurvePayload;
 
 use crate::iron_grid::median;
 

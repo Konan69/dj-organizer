@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use dj_actions::{Dispatcher, Invalidation, UiCommand};
+use actions::{Dispatcher, Invalidation, UiCommand};
 use rmcp::model::{
     ClientJsonRpcMessage, ClientRequest, ErrorCode, ErrorData, JsonRpcResponse, JsonRpcVersion2_0,
     RequestId, ServerResult,

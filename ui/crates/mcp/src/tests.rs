@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use dj_actions::{
+use actions::{
     Invalidation, Invalidator, NoopAnalysis, NoopInvalidator, NoopUi, Tab, UiCommand, UiControl,
 };
-use dj_backend::Backend;
+use backend::Backend;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

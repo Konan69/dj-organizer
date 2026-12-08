@@ -8,7 +8,7 @@ use rune::{
 };
 
 use crate::{ACCENT, CONTROL, MUTED, SECONDARY, SURFACE, State, WARN, keys};
-use dj_backend::Id;
+use backend::Id;
 
 #[derive(Default)]
 pub(crate) struct Covers {

@@ -1,6 +1,6 @@
 use super::*;
-use dj_backend::rekordbox::{ChangeList, ChangedTrack, library_relative};
-use dj_backend::{DuplicateList, DuplicateTrack};
+use backend::rekordbox::{ChangeList, ChangedTrack, library_relative};
+use backend::{DuplicateList, DuplicateTrack};
 
 #[derive(Default)]
 pub(super) struct Duplicates {

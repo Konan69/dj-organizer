@@ -1,8 +1,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use dj_backend::analysis::Source;
-use dj_backend::analysis_write::AnalysisPayload;
+use backend::analysis::Source;
+use backend::analysis_write::AnalysisPayload;
 
 use super::*;
 

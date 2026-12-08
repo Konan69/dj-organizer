@@ -1,4 +1,4 @@
-use dj_backend::prep::{Point, PointKind};
+use backend::prep::{Point, PointKind};
 
 pub(super) fn choices(duration: f64, mut anchors: Vec<Point>, incoming: bool) -> Vec<Point> {
     if !duration.is_finite() || duration <= 0.0 {

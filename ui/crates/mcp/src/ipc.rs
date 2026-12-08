@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use dj_actions::{Invalidation, Invalidator, UiCommand, UiControl};
+use actions::{Invalidation, Invalidator, UiCommand, UiControl};
 use serde::{Deserialize, Serialize};
 
 const DISCOVERY_FILE: &str = "gui-ipc.json";

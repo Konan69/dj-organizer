@@ -1,5 +1,5 @@
 use anyhow::{Context, ensure};
-use dj_backend::{Backend, LearnKind, LearnPatch, LearnStatus, OpTarget};
+use backend::{Backend, LearnKind, LearnPatch, LearnStatus, OpTarget};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 

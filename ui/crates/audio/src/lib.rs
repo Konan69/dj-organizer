@@ -18,9 +18,9 @@ pub mod mixer;
 mod output;
 pub mod stretch;
 
-use dj_backend::Id as TrackId;
-use dj_backend::loudness_gain::AutoGain;
-use dj_backend::prep::{Eq, Fx};
+use backend::Id as TrackId;
+use backend::loudness_gain::AutoGain;
+use backend::prep::{Eq, Fx};
 
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 

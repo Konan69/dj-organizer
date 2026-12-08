@@ -5,7 +5,7 @@ mod server;
 use std::sync::Arc;
 
 use anyhow::Result;
-use dj_actions::Dispatcher;
+use actions::Dispatcher;
 use rmcp::ServiceExt;
 
 pub use http::{HttpServer, serve_http};

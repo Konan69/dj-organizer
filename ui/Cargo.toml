@@ -1,5 +1,5 @@
 [package]
-name = "dj-organizer"
+name = "headroom"
 version = "0.1.0"
 edition = "2024"
 
@@ -20,11 +20,11 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-dj-backend = { path = "crates/backend" }
-dj-analyze = { path = "crates/analyze" }
-dj-audio = { path = "crates/audio" }
-dj-actions = { path = "crates/actions" }
-dj-mcp = { path = "crates/mcp" }
+backend = { path = "crates/backend" }
+analyze = { path = "crates/analyze" }
+audio = { path = "crates/audio" }
+actions = { path = "crates/actions" }
+mcp = { path = "crates/mcp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -46,11 +46,11 @@ tooling = ["rune/tooling"]
 
 [dependencies]
 anyhow.workspace = true
-dj-backend.workspace = true
-dj-analyze.workspace = true
-dj-audio.workspace = true
-dj-actions.workspace = true
-dj-mcp.workspace = true
+backend.workspace = true
+analyze.workspace = true
+audio.workspace = true
+actions.workspace = true
+mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -6,7 +6,7 @@ mod upstream;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dj_backend::{Backend, Id};
+use backend::{Backend, Id};
 use rune::{El, FileDialogOptions, ScrollSpec, TextStyle, Tx, col, el, oklch, row, text};
 use rune_kit::{Button, ButtonVariant, CheckboxColors, ControlSize, Kit};
 

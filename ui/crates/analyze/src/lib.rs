@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use dj_backend::Backend;
-use dj_backend::Id as TrackId;
-use dj_backend::analysis::Source;
-use dj_backend::analysis_write::AnalysisPayload;
+use backend::Backend;
+use backend::Id as TrackId;
+use backend::analysis::Source;
+use backend::analysis_write::AnalysisPayload;
 use serde::Serialize;
 
 mod beats;

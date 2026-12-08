@@ -1,5 +1,5 @@
 use anyhow::Result;
-use dj_backend::analysis::Loudness;
+use backend::analysis::Loudness;
 use ebur128::{EbuR128, Mode};
 
 pub(crate) fn measure(stereo: &[f32], rate: u32) -> Result<Loudness> {

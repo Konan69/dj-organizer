@@ -106,6 +106,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "actions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backend",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -178,6 +189,20 @@ checksum = "ad7569085a265dd3f607ebecce7458eaab2132a84393534c95b18dcbc3f31e04"
 dependencies = [
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "analyze"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backend",
+ "ebur128",
+ "ndarray",
+ "ort",
+ "rustfft",
+ "serde",
+ "symphonia",
 ]
 
 [[package]]
@@ -484,6 +509,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "backend",
+ "cpal",
+ "libc",
+ "rtrb",
+ "signalsmith-stretch",
+ "symphonia",
+ "triple_buffer",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -530,6 +569,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7178fe5f7d460b13895ebb9dcb28a3a6216d2df2574a0806cb51b555d297f38"
 dependencies = [
  "arrayvec",
+]
+
+[[package]]
+name = "backend"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "diesel",
+ "html-escape",
+ "icu_collator",
+ "indexmap",
+ "lofty",
+ "rbox",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "trash",
+ "uuid",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -1335,101 +1396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dj-actions"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dj-analyze",
- "dj-backend",
- "schemars",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "dj-analyze"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dj-backend",
- "ebur128",
- "ndarray",
- "ort",
- "rustfft",
- "serde",
- "symphonia",
-]
-
-[[package]]
-name = "dj-audio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cpal",
- "dj-backend",
- "libc",
- "rtrb",
- "signalsmith-stretch",
- "symphonia",
- "triple_buffer",
-]
-
-[[package]]
-name = "dj-backend"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "diesel",
- "html-escape",
- "icu_collator",
- "indexmap",
- "lofty",
- "rbox",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "trash",
- "uuid",
- "xxhash-rust",
-]
-
-[[package]]
-name = "dj-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dj-actions",
- "dj-backend",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "dj-organizer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dj-actions",
- "dj-analyze",
- "dj-audio",
- "dj-backend",
- "dj-mcp",
- "rune",
- "rune-kit",
- "rune-media",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "dlib"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2070,6 +2036,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "headroom"
+version = "0.1.0"
+dependencies = [
+ "actions",
+ "analyze",
+ "anyhow",
+ "audio",
+ "backend",
+ "mcp",
+ "rune",
+ "rune-kit",
+ "rune-media",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2887,6 +2871,21 @@ checksum = "8ea1f30cedd69f0a2954655f7188c6a834246d2bcf1e315e2ac40c4b24dc9519"
 dependencies = [
  "cfg-if",
  "rayon",
+]
+
+[[package]]
+name = "mcp"
+version = "0.1.0"
+dependencies = [
+ "actions",
+ "anyhow",
+ "backend",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
