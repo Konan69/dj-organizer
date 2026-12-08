@@ -15,6 +15,7 @@ use rune::{
 };
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextArea, TextInput};
 
+use crate::agent::{self, LearnContext, TakeContext};
 use crate::kit::{Tone, chip};
 use crate::views::practise::{
     self, rb_amber, rb_bg, rb_black, rb_blue, rb_ctrl, rb_dim, rb_gap, rb_green, rb_hi, rb_ink,
@@ -84,6 +85,29 @@ impl LearnState {
             *existing = attempt;
         } else {
             self.attempts.insert(0, attempt);
+        }
+    }
+}
+
+pub(crate) fn latest_attempt(s: &State) -> Option<&Attempt> {
+    s.learn.attempts.iter().find(|attempt| attempt.ended_at.is_some())
+}
+
+pub(crate) fn selected_context(s: &State) -> Option<LearnContext> {
+    match s.learn.selected.as_ref()? {
+        SelectedItem::Video(id) => {
+            let video = s.learn.videos().iter().find(|v| v.video_id == *id)?;
+            Some(LearnContext::Video {
+                video_id: id.clone(),
+                title: video.title.clone(),
+                channel: video.channel.clone().unwrap_or_default(),
+                segments: s.learn.mix_decompositions.get(id).map_or(0, Vec::len),
+            })
+        }
+        SelectedItem::Take(id) => {
+            let attempt = s.learn.attempts.iter().find(|a| a.id == *id)?;
+            let TakeContext { id, pair, rating, summary } = TakeContext::capture(s, attempt);
+            Some(LearnContext::Take { id, pair, rating, summary })
         }
     }
 }
@@ -988,11 +1012,23 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
     let yt_pos = v.position.saturating_sub(3);
     let vid_rem = vid.clone();
     let confirming = s.learn.confirm_remove.as_deref() == Some(vid.as_str());
+    let ask_prompt = if segments.is_empty() {
+        "Decompose selected mix and match tracks to my library"
+    } else {
+        "Analyze the transitions in this mix and suggest which pair to drill first"
+    };
 
     let mut hdr_actions = row()
         .center_y()
         .gap(6.0)
         .child(ab_toggle("Original", "Your library", s.learn.ab_mode))
+        .child(compact_btn(
+            "Ask Agent",
+            false,
+            false,
+            "learn-mix-ask-agent".into(),
+            move |s| agent::open_with_prompt(s, ask_prompt, None),
+        ))
         .child(compact_btn(
             if s.learn.decomposing {
                 "Breaking down..."
@@ -1512,6 +1548,17 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(ab_toggle("Your take", "Bar-5 cut", s.learn.ab_mode))
+                .child(compact_btn(
+                    "Ask Agent",
+                    false,
+                    false,
+                    "learn-take-ask-agent".into(),
+                    |s| agent::open_with_prompt(
+                        s,
+                        "Review this practice take and tell me what to adjust on the next run",
+                        None,
+                    ),
+                ))
                 .child(compact_btn(
                     "Open on FLX4",
                     true,

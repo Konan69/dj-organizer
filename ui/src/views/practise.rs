@@ -21,6 +21,7 @@ use rune::{
 use rune_kit::Kit;
 use serde_json::{Value, json};
 
+use crate::agent::{self, DeckContext};
 use crate::kit::cover;
 use crate::views::{learn, set};
 use crate::{State, Tab, clickable, keys, switch_tab};
@@ -390,6 +391,31 @@ fn current_snapshot(s: &State) -> LiveEngineSnapshot {
         .engine
         .as_ref()
         .map_or_else(LiveEngineSnapshot::default, LiveDeckEngine::snapshot)
+}
+
+pub(crate) fn decks_context(s: &State) -> [Option<DeckContext>; 2] {
+    let snapshot = current_snapshot(s);
+    std::array::from_fn(|i| {
+        let deck = &snapshot.decks[i];
+        let track_id = deck.track_id.or(s.practise.deck_tracks[i])?;
+        let (title, artist, bpm, key, _) = track_meta(s, Some(track_id));
+        Some(DeckContext {
+            deck: (i + 1) as u8,
+            track_id,
+            title,
+            artist,
+            bpm: bpm.or_else(|| {
+                (deck.track_id == Some(track_id) && deck.bpm.is_finite() && deck.bpm > 0.0)
+                    .then_some(deck.bpm)
+            }),
+            key,
+            playing: deck.playing,
+        })
+    })
+}
+
+pub(crate) fn latest_attempt(s: &State) -> Option<&Attempt> {
+    s.practise.attempts.iter().find(|attempt| attempt.ended_at.is_some())
 }
 
 fn publish_live_state(s: &mut State) {
@@ -2337,6 +2363,35 @@ fn coach_strip(s: &State) -> El {
             row()
                 .center_y()
                 .gap(6.0)
+                .child(clickable(
+                    el().h(22.0)
+                        .px(9.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(rb_ctrl())
+                        .hover_fill(rb_hi())
+                        .border(1.0, rb_line())
+                        .child(
+                            text("Ask Agent")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(rb_sec()),
+                        ),
+                    "Ask Agent",
+                    "coach-ask-agent",
+                    |s| {
+                        let latest = latest_attempt(s).or_else(|| learn::latest_attempt(s));
+                        let prompt = if latest.is_some_and(|a| {
+                            matches!(a.rating, AttemptRating::Clash | AttemptRating::NeedsWork)
+                        }) {
+                            "Review my last take and tell me what to fix on the next run"
+                        } else if decks_context(s)[0].is_some() {
+                            "Cue next for Deck 1"
+                        } else {
+                            "Help me set up a practice drill"
+                        };
+                        agent::open_with_prompt(s, prompt, None);
+                    },
+                ))
                 .child(clickable(
                     el().h(22.0)
                         .px(9.0)

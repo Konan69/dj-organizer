@@ -100,6 +100,13 @@ pub(crate) fn draft(s: &State) -> Option<&Draft> {
     s.set.draft.as_ref()
 }
 
+pub(crate) fn selected_transition(s: &State) -> Option<(Id, Id)> {
+    match s.set.overlay {
+        Some(Overlay::Transition(from, to)) => Some((from, to)),
+        _ => None,
+    }
+}
+
 pub(crate) fn set_rehearsal(s: &mut State, key: String, state: Rehearsal) {
     edit(s, move |draft| {
         let tr = draft.transitions.entry(key).or_default();
