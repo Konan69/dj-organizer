@@ -120,7 +120,7 @@ impl StudioEngine {
         engine
     }
 
-    pub fn offline() -> (Self, Mixer) {
+    pub(crate) fn offline() -> (Self, Mixer) {
         let state = ActiveMixState::default();
         let (publish, read) = triple_buffer::triple_buffer(&state);
         let [(producer_a, consumer_a), (producer_b, consumer_b)] =

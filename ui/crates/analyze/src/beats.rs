@@ -43,7 +43,7 @@ pub(crate) fn analyze(
             None => return (Vec::new(), None, engine),
         },
     };
-    let (times, phase, grid_bpm) = fit_ironed_grid(
+    let (times, beat_numbers, grid_bpm) = fit_ironed_grid(
         candidates.beats,
         &candidates.downbeats,
         &candidates.accents,
@@ -59,10 +59,11 @@ pub(crate) fn analyze(
     let bpm = median(local_bpms.clone()).unwrap_or(grid_bpm);
     let beats = times
         .into_iter()
+        .zip(beat_numbers)
         .enumerate()
-        .map(|(index, time)| AnalysisBeat {
+        .map(|(index, (time, beat))| AnalysisBeat {
             time,
-            beat: ((index + 4 - phase) % 4 + 1) as u8,
+            beat,
             bpm: local_bpms
                 .get(index)
                 .or_else(|| local_bpms.last())

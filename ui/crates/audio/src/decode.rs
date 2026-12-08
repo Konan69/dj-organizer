@@ -65,7 +65,7 @@ pub(crate) fn run(
                         }
                         continue;
                     }
-                    match requests.recv_timeout(Duration::from_millis(2)) {
+                    match requests.recv_timeout(Duration::from_millis(15)) {
                         Ok(request) => request,
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -279,7 +279,6 @@ impl Deck {
 
     fn fill_input(&mut self, frames: usize) -> Result<()> {
         self.input.clear();
-        self.input.try_reserve(frames.saturating_mul(2))?;
         for _ in 0..frames {
             self.input.extend(self.source.next()?);
         }

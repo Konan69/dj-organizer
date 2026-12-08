@@ -207,17 +207,7 @@ mod platform {
         let config = supported.config();
         let stream = match supported.sample_format() {
             SampleFormat::F32 => stream::<f32>(&device, config, mixer),
-            SampleFormat::F64 => stream::<f64>(&device, config, mixer),
-            SampleFormat::I8 => stream::<i8>(&device, config, mixer),
             SampleFormat::I16 => stream::<i16>(&device, config, mixer),
-            SampleFormat::I24 => stream::<cpal::I24>(&device, config, mixer),
-            SampleFormat::I32 => stream::<i32>(&device, config, mixer),
-            SampleFormat::I64 => stream::<i64>(&device, config, mixer),
-            SampleFormat::U8 => stream::<u8>(&device, config, mixer),
-            SampleFormat::U16 => stream::<u16>(&device, config, mixer),
-            SampleFormat::U24 => stream::<cpal::U24>(&device, config, mixer),
-            SampleFormat::U32 => stream::<u32>(&device, config, mixer),
-            SampleFormat::U64 => stream::<u64>(&device, config, mixer),
             _ => return,
         };
         if let Ok(stream) = stream

@@ -338,7 +338,9 @@ impl Dispatcher {
                     None => backend.tracks_missing_analysis()?,
                 };
                 let enqueued = self.analysis.enqueue(&tracks);
-                invalidation.push(Invalidation::Analysis { tracks });
+                if enqueued > 0 {
+                    invalidation.push(Invalidation::Analysis { tracks });
+                }
                 json!({ "enqueued": enqueued })
             }
             Action::PlaylistMembership {

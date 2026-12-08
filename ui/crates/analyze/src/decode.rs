@@ -53,7 +53,6 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
     };
     let mut buffer = None;
     let mut layout = Channels::empty();
-    let mut weights = Vec::new();
     while let Some(packet) = match format.next_packet() {
         Ok(packet) => Some(packet),
         Err(Error::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => None,
@@ -68,15 +67,10 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
             Err(error) => return Err(error.into()),
         };
         let spec = *audio.spec();
-        ensure!(
-            pcm.rate == 0 || pcm.rate == spec.rate,
-            "audio sample rate changed midstream"
-        );
         pcm.rate = spec.rate;
         if layout != spec.channels {
             layout = spec.channels;
             buffer = None;
-            weights = stereo_weights(layout);
         }
         if buffer.as_ref().is_none_or(|buffer: &SampleBuffer<f32>| {
             buffer.capacity() < audio.capacity() * layout.count()
@@ -85,17 +79,15 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
         }
         let buffer = buffer.as_mut().unwrap();
         buffer.copy_interleaved_ref(audio);
-        for frame in buffer.samples().chunks_exact(layout.count()) {
+        let channels = layout.count();
+        for frame in buffer.samples().chunks_exact(channels) {
             let [left, right] = match frame {
-                [mono] => [finite(*mono); 2],
-                [left, right] => [finite(*left), finite(*right)],
-                _ => frame.iter().zip(&weights).fold(
-                    [0.0, 0.0],
-                    |[left, right], (&sample, &[l, r])| {
-                        let sample = finite(sample);
-                        [left + sample * l, right + sample * r]
-                    },
-                ),
+                [mono] => [*mono; 2],
+                [left, right] => [*left, *right],
+                _ => {
+                    let sum: f32 = frame.iter().copied().sum();
+                    [sum / channels as f32; 2]
+                }
             };
             pcm.stereo.extend([left, right]);
             pcm.mono.push(0.5 * left + 0.5 * right);
@@ -106,43 +98,6 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
         "audio stream contains no samples"
     );
     Ok(pcm)
-}
-
-fn finite(sample: f32) -> f32 {
-    if sample.is_finite() { sample } else { 0.0 }
-}
-
-fn stereo_weights(channels: Channels) -> Vec<[f32; 2]> {
-    use Channels as C;
-    let surround = std::f32::consts::FRAC_1_SQRT_2;
-    let mut weights: Vec<_> = channels
-        .iter()
-        .map(|channel| match channel {
-            C::FRONT_LEFT => [1.0, 0.0],
-            C::FRONT_RIGHT => [0.0, 1.0],
-            C::REAR_LEFT
-            | C::SIDE_LEFT
-            | C::FRONT_LEFT_CENTRE
-            | C::TOP_FRONT_LEFT
-            | C::TOP_REAR_LEFT => [surround, 0.0],
-            C::REAR_RIGHT
-            | C::SIDE_RIGHT
-            | C::FRONT_RIGHT_CENTRE
-            | C::TOP_FRONT_RIGHT
-            | C::TOP_REAR_RIGHT => [0.0, surround],
-            C::LFE1 | C::LFE2 => [0.0, 0.0],
-            _ => [surround; 2],
-        })
-        .collect();
-    let scale = weights
-        .iter()
-        .fold([0.0f32; 2], |[l, r], &[a, b]| [l + a, r + b]);
-    let scale = scale[0].max(scale[1]).max(1.0);
-    for [left, right] in &mut weights {
-        *left /= scale;
-        *right /= scale;
-    }
-    weights
 }
 
 pub(crate) fn resample(samples: &[f32], rate: u32, target: u32) -> Cow<'_, [f32]> {

@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::Result;
 use dj_actions::{Invalidation, Invalidator, UiCommand, UiControl};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 const DISCOVERY_FILE: &str = "gui-ipc.json";
 const GUI_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -80,9 +79,6 @@ impl IpcUiBridge {
         let Some(Endpoint { addr, token }) = read_endpoint(&self.path) else {
             return Ok(false);
         };
-        if addr.ip() != Ipv4Addr::LOCALHOST || Uuid::parse_str(&token).is_err() {
-            return Ok(false);
-        }
         let body = serde_json::to_vec(value)?;
         let mut stream = TcpStream::connect_timeout(&addr, GUI_REPLY_TIMEOUT)?;
         stream.set_read_timeout(Some(GUI_REPLY_TIMEOUT))?;

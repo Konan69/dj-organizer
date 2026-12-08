@@ -186,7 +186,7 @@ pub(crate) fn fit_ironed_grid(
     mono_44k: &[f32],
     duration: f64,
     fallback_period: f64,
-) -> (Vec<f64>, usize, f64) {
+) -> (Vec<f64>, Vec<u8>, f64) {
     let (mut period, mut anchor) = estimate_steady_period(&beats, fallback_period);
     if beats.len() >= 16 {
         for _ in 0..5 {
@@ -257,10 +257,40 @@ pub(crate) fn fit_ironed_grid(
             }
             if !grid.is_empty() {
                 let phase = downbeat_phase(&grid, d_min, dact, fps);
-                return (grid, phase, 60.0 / period);
+                let beat_numbers = (0..grid.len())
+                    .map(|index| ((index + 4 - phase) % 4 + 1) as u8)
+                    .collect();
+                return (grid, beat_numbers, 60.0 / period);
             }
         }
     }
     let phase = downbeat_phase(&beats, d_min, dact, fps);
-    (beats, phase, 60.0 / period.max(0.1))
+    let mut is_downbeat = vec![false; beats.len()];
+    for &down in d_min {
+        if let Some((index, &time)) = beats
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - down).abs().total_cmp(&(*b - down).abs()))
+            && (time - down).abs() < 0.07
+        {
+            is_downbeat[index] = true;
+        }
+    }
+    let has_downbeats = is_downbeat.iter().any(|&flag| flag);
+    let mut counter = ((4 - phase) % 4) as u8;
+    let beat_numbers = (0..beats.len())
+        .map(|index| {
+            if has_downbeats {
+                if is_downbeat[index] {
+                    counter = 0;
+                }
+                let value = (counter % 4) + 1;
+                counter = counter.wrapping_add(1);
+                value
+            } else {
+                ((index + 4 - phase) % 4 + 1) as u8
+            }
+        })
+        .collect();
+    (beats, beat_numbers, 60.0 / period.max(0.1))
 }

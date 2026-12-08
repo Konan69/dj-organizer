@@ -32,7 +32,7 @@ struct State {
 
 impl State {
     fn enqueue(&mut self, track: TrackId, priority: Priority) -> bool {
-        if self.active == Some(track) {
+        if self.active == Some(track) && self.pending.contains(&track) {
             return false;
         }
         let inserted = self.pending.insert(track);
@@ -85,8 +85,7 @@ impl AnalysisQueue {
                 on_event(QueueEvent::Started(track));
                 let analyzed = if mutex.lock().unwrap().pending.contains(&track) {
                     analyze_track_with(&worker_backend, track, |payload| {
-                        let state = mutex.lock().unwrap();
-                        if !state.pending.contains(&track) {
+                        if !mutex.lock().unwrap().pending.contains(&track) {
                             return Ok(false);
                         }
                         worker_backend.write_analysis(track, &source(), payload)?;
@@ -162,9 +161,7 @@ impl Drop for AnalysisQueue {
             state.pending.clear();
         }
         ready.notify_one();
-        if let Some(worker) = self.worker.take()
-            && worker.thread().id() != thread::current().id()
-        {
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }

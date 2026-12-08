@@ -54,7 +54,8 @@ pub fn serve_http(dispatcher: Arc<Dispatcher>) -> Result<HttpServer> {
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let token = Uuid::new_v4().to_string();
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let listener = {
@@ -77,11 +78,14 @@ pub fn serve_http(dispatcher: Arc<Dispatcher>) -> Result<HttpServer> {
                             _ = &mut stopped => break,
                             connection = listener.accept() => connection,
                         };
-                        let Ok((stream, _)) = connection else { break };
+                        let Ok((stream, _)) = connection else {
+                            tokio::task::yield_now().await;
+                            continue;
+                        };
                         let server = server.clone();
                         let expected_auth = expected_auth.clone();
                         tokio::spawn(async move {
-                            let _ = handle(stream, &server, &expected_auth).await;
+                            let _ = handle(stream, server, &expected_auth).await;
                         });
                     }
                 })
@@ -184,15 +188,12 @@ async fn read_request(stream: &mut TcpStream, expected_auth: &str) -> Result<Req
 
     let header = std::str::from_utf8(&bytes[..header_end]).map_err(|_| Response::bad_request())?;
     let (request_line, headers) = header.split_once("\r\n").unwrap_or((header, ""));
-    let mut authorization = headers
+    let authorized = headers
         .split("\r\n")
         .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-    if !authorization
-        .next()
-        .is_some_and(|(_, value)| value.trim() == expected_auth)
-        || authorization.next().is_some()
-    {
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .is_some_and(|(_, value)| value.trim() == expected_auth);
+    if !authorized {
         return Err(Response::unauthorized());
     }
     let mut parts = request_line.split_ascii_whitespace();
@@ -213,14 +214,12 @@ async fn read_request(stream: &mut TcpStream, expected_auth: &str) -> Result<Req
             return Err(Response::bad_request());
         }
         if name.eq_ignore_ascii_case("content-length") {
-            if length.is_some() {
-                return Err(Response::bad_request());
-            }
-            let value = value.trim();
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(Response::bad_request());
-            }
-            length = Some(value.parse::<usize>().map_err(|_| Response::too_large())?);
+            length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| Response::bad_request())?,
+            );
         }
     }
     let length = length.unwrap_or(0);
@@ -238,14 +237,16 @@ async fn read_request(stream: &mut TcpStream, expected_auth: &str) -> Result<Req
     Ok(Request { path, body })
 }
 
-async fn handle(mut stream: TcpStream, server: &Headroom, expected_auth: &str) -> Result<()> {
+async fn handle(mut stream: TcpStream, server: Arc<Headroom>, expected_auth: &str) -> Result<()> {
     let response = match tokio::time::timeout(
         REQUEST_READ_TIMEOUT,
         read_request(&mut stream, expected_auth),
     )
     .await
     {
-        Ok(Ok(request)) => route(server, request),
+        Ok(Ok(request)) => tokio::task::spawn_blocking(move || route(&server, request))
+            .await
+            .unwrap_or_else(|_| Response::error("500 Internal Server Error", "Request failed")),
         Ok(Err(response)) => response,
         Err(_) => Response::error(
             "408 Request Timeout",
@@ -310,17 +311,6 @@ fn rpc(server: &Headroom, body: &[u8]) -> Response {
         ClientRequest::ListResourcesRequest(_) => Ok(server.resources().into()),
         ClientRequest::ReadResourceRequest(request) => {
             server.resource(request.params.uri).map(Into::into)
-        }
-        ClientRequest::CustomRequest(ref custom)
-            if matches!(
-                custom.method.as_str(),
-                "initialize" | "tools/call" | "resources/read" | "tools/list" | "resources/list"
-            ) =>
-        {
-            Err(ErrorData::invalid_params(
-                "Invalid request parameters",
-                None,
-            ))
         }
         _ => Err(ErrorData::new(
             ErrorCode::METHOD_NOT_FOUND,
