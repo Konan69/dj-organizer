@@ -8,6 +8,7 @@ use crate::analysis::{AnalysisBeat, AnalysisPhrase, Waveform};
 
 const BANDS_RATE: usize = 25;
 
+#[derive(Default)]
 pub(crate) struct Raw {
     pub beats: Vec<AnalysisBeat>,
     pub phrases: Vec<AnalysisPhrase>,

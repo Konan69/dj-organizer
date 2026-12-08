@@ -50,7 +50,7 @@ impl Backend {
         {
             let mut lists = store
                 .conn
-                .prepare("SELECT id,name FROM playlists ORDER BY sort,name")?;
+                .prepare("SELECT id,name FROM playlists WHERE kind='playlist' ORDER BY sort,name")?;
             let mut members = store.conn.prepare(
                 "SELECT t.path FROM memberships m JOIN tracks t ON t.id=m.track_id
                  WHERE m.playlist_id=? AND t.missing=0 ORDER BY m.sort",

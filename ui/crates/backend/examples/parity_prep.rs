@@ -37,14 +37,7 @@ fn main() -> Result<()> {
         .iter()
         .filter_map(|track| track.cue_count)
         .sum::<usize>();
-    ensure!(
-        matched > 0,
-        "{}",
-        model
-            .reason
-            .as_deref()
-            .unwrap_or("No tracks matched Rekordbox")
-    );
+    ensure!(matched > 0, "No tracks matched Rekordbox");
     println!(
         "{} sets, {} draft tracks, {} local facts, {matched} matched, {analysed} analysed, {cues} cues, {} native playlists",
         sets.len(),

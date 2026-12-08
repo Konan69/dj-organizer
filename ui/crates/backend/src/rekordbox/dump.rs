@@ -55,25 +55,25 @@ pub(super) struct ContentRow {
     #[diesel(sql_type = Text)]
     pub(super) path: String,
     #[diesel(sql_type = Nullable<Text>)]
-    title: Option<String>,
+    pub(super) title: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
-    artist: Option<String>,
+    pub(super) artist: Option<String>,
     #[diesel(sql_type = Nullable<BigInt>)]
-    bpm: Option<i64>,
+    pub(super) bpm: Option<i64>,
     #[diesel(sql_type = Nullable<Text>)]
-    key: Option<String>,
+    pub(super) key: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
-    comment: Option<String>,
+    pub(super) comment: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub(super) analysis: Option<String>,
     #[diesel(sql_type = Nullable<BigInt>)]
-    track_no: Option<i64>,
+    pub(super) track_no: Option<i64>,
     #[diesel(sql_type = Nullable<BigInt>)]
-    file_size: Option<i64>,
+    pub(super) file_size: Option<i64>,
     #[diesel(sql_type = Nullable<BigInt>)]
-    bit_rate: Option<i64>,
+    pub(super) bit_rate: Option<i64>,
     #[diesel(sql_type = Nullable<BigInt>)]
-    length: Option<i64>,
+    pub(super) length: Option<i64>,
 }
 
 impl ContentRow {
@@ -182,7 +182,9 @@ pub(super) fn cue_rows(db: &MasterDb) -> Result<Vec<CueRow>> {
         "SELECT ID AS id, ContentID AS content_id, COALESCE(InMsec, 0) AS start,
                 COALESCE(OutMsec, -1) AS end, COALESCE(Kind, 0) AS kind, Comment AS comment,
                 COALESCE(NULLIF(ColorTableIndex, -1), NULLIF(Color, -1)) AS color
-         FROM djmdCue WHERE ContentID IS NOT NULL ORDER BY MAX(0, COALESCE(InMsec, 0)), ID",
+         FROM djmdCue
+         WHERE rb_local_deleted = 0 AND ContentID IS NOT NULL
+         ORDER BY MAX(0, COALESCE(InMsec, 0)), ID",
     )
     .load(&mut db.pool.get()?)?)
 }

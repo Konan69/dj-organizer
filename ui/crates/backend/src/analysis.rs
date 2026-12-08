@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::Backend;
@@ -40,6 +42,18 @@ impl Source {
 
 pub(crate) const SOURCE_RANK: &str = "CASE WHEN source='user-edit' THEN 0 WHEN source LIKE 'headroom-model-%' THEN 1 ELSE 2 END";
 
+pub(crate) fn winning_source(table: &str, track: &str, filter: &str) -> String {
+    format!(
+        "(SELECT source FROM {table} WHERE track_id={track}{filter} ORDER BY {SOURCE_RANK},source DESC LIMIT 1)"
+    )
+}
+
+pub(crate) fn merged_field(field: &str, track: &str) -> String {
+    format!(
+        "(SELECT {field} FROM track_info WHERE track_id={track} AND {field} IS NOT NULL ORDER BY {SOURCE_RANK},source DESC LIMIT 1)"
+    )
+}
+
 impl ToSql for Source {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::from(self.as_str().into_owned()))
@@ -58,6 +72,16 @@ impl FromSql for Source {
 pub enum CueKind {
     Hot,
     Memory,
+}
+
+impl FromSql for CueKind {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
+            "hot" => Ok(Self::Hot),
+            "memory" => Ok(Self::Memory),
+            other => Err(FromSqlError::Other(format!("unknown cue kind {other}").into())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,16 +187,372 @@ pub struct TrackInfo {
     pub tags: Vec<String>,
 }
 
+const TRACK_INFO_FIELDS: [&str; 13] = [
+    "source_id",
+    "rating",
+    "color",
+    "genre",
+    "album",
+    "label",
+    "remixer",
+    "year",
+    "comment",
+    "bpm",
+    "key",
+    "added_at",
+    "play_count",
+];
+
 impl Backend {
     pub fn analysis(&self, track: TrackId) -> Result<Analysis> {
-        todo!("Unit B: read every layer from the store, user-edit over headroom-model over rekordbox, track {track}")
+        let store = self.store.lock().unwrap();
+        let duration = store
+            .track(track)?
+            .filter(|t| !t.missing)
+            .ok_or_else(|| anyhow!("track not found"))?
+            .duration
+            .unwrap_or(0.0);
+        let db = &store.conn;
+        let layer = |table: &str, columns: &str| {
+            format!(
+                "SELECT {columns} FROM {table} WHERE track_id=?1 AND source={} ORDER BY idx",
+                winning_source(table, "?1", "")
+            )
+        };
+        let beats = db
+            .prepare(&layer("beats", "time,bar_beat,bpm"))?
+            .query_map([track], |r| {
+                Ok(AnalysisBeat {
+                    time: r.get(0)?,
+                    beat: r.get(1)?,
+                    bpm: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let phrases = db
+            .prepare(&layer("sections", r#"start,"end",label,kind,mood"#))?
+            .query_map([track], |r| {
+                Ok(AnalysisPhrase {
+                    start: r.get(0)?,
+                    end: r.get(1)?,
+                    label: r.get(2)?,
+                    kind: r.get(3)?,
+                    mood: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cues = db
+            .prepare(&layer(
+                "cues",
+                r#"COALESCE(source_id,CAST(idx AS TEXT)),start,"end",kind,slot,COALESCE(label,''),comment,color"#,
+            ))?
+            .query_map([track], |r| {
+                Ok(Cue {
+                    id: r.get(0)?,
+                    time: r.get(1)?,
+                    end_time: r.get(2)?,
+                    kind: r.get(3)?,
+                    index: r.get(4)?,
+                    label: r.get(5)?,
+                    comment: r.get(6)?,
+                    color: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let keys = db
+            .prepare(&layer("key_segments", r#"start,"end",key"#))?
+            .query_map([track], |r| {
+                Ok(KeySegment {
+                    start: r.get(0)?,
+                    end: r.get(1)?,
+                    key: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let loudness = db
+            .query_row(
+                &format!(
+                    "SELECT integrated_lufs,peak_db FROM loudness WHERE track_id=?1 AND source={}",
+                    winning_source("loudness", "?1", "")
+                ),
+                [track],
+                |r| {
+                    Ok(Loudness {
+                        integrated_lufs: r.get(0)?,
+                        peak_db: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        let waveform = curves(db, track, &["waveform"])?
+            .remove("waveform")
+            .map(|curve| Waveform {
+                samples: curve.values,
+            });
+        let energy = curves(db, track, &["energy"])?.remove("energy");
+        let mut bands = curves(db, track, &["low", "mid", "high"])?;
+        let bands = bands
+            .remove("low")
+            .zip(bands.remove("mid"))
+            .zip(bands.remove("high"))
+            .and_then(|((low, mid), high)| {
+                let rate = low.rate.or_else(|| {
+                    (duration > 0.0 && !low.values.is_empty())
+                        .then(|| low.values.len() as f64 / duration)
+                })?;
+                Some(AnalysisBands {
+                    rate,
+                    low: low.values,
+                    mid: mid.values,
+                    high: high.values,
+                })
+            });
+        Ok(summarize(Analysis {
+                status: AnalysisStatus::Missing,
+                duration,
+                beats,
+                phrases,
+                cues,
+                keys,
+                loudness,
+                energy,
+                waveform,
+                bands,
+            issues: Vec::new(),
+        }))
     }
 
     pub fn edit_sections(&self, track: TrackId, sections: Vec<AnalysisPhrase>) -> Result<()> {
-        todo!("Unit B: replace the user-edit sections layer of track {track} with {} sections", sections.len())
+        let mut store = self.store.lock().unwrap();
+        let tx = store.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM sections WHERE track_id=?1 AND source=?2",
+            params![track, Source::UserEdit],
+        )?;
+        {
+            let mut insert = tx.prepare(
+                r#"INSERT INTO sections(track_id,source,idx,start,"end",label,kind,mood) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"#,
+            )?;
+            for (idx, section) in sections.iter().enumerate() {
+                insert.execute(params![
+                    track,
+                    Source::UserEdit,
+                    idx as i64,
+                    section.start,
+                    section.end,
+                    section.label,
+                    section.kind,
+                    section.mood
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn track_info(&self, track: TrackId) -> Result<TrackInfo> {
-        todo!("Unit B: merge track_info rows of track {track} by source rank, plus tag names")
+        let store = self.store.lock().unwrap();
+        let db = &store.conn;
+        let select = TRACK_INFO_FIELDS.map(|field| merged_field(field, "?1")).join(",");
+        let mut info = db.query_row(&format!("SELECT {select}"), [track], |r| {
+            Ok(TrackInfo {
+                source_id: r.get(0)?,
+                rating: r.get(1)?,
+                color: r.get(2)?,
+                genre: r.get(3)?,
+                album: r.get(4)?,
+                label: r.get(5)?,
+                remixer: r.get(6)?,
+                year: r.get(7)?,
+                comment: r.get(8)?,
+                bpm: r.get(9)?,
+                key: r.get(10)?,
+                added_at: r.get(11)?,
+                play_count: r.get(12)?,
+                tags: Vec::new(),
+            })
+        })?;
+        info.tags = db
+            .prepare(
+                "SELECT g.name FROM track_tags tt JOIN tags g ON g.id=tt.tag_id
+                 WHERE tt.track_id=? ORDER BY tt.sort,g.name",
+            )?
+            .query_map([track], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(info)
+    }
+}
+
+fn curves(db: &Connection, track: TrackId, kinds: &[&str]) -> Result<HashMap<String, Curve>> {
+    let kinds = format!(" AND kind IN ('{}')", kinds.join("','"));
+    Ok(db
+        .prepare(&format!(
+            "SELECT kind,rate,data FROM curves WHERE track_id=?1{kinds} AND source={}",
+            winning_source("curves", "?1", &kinds)
+        ))?
+        .query_map([track], |r| {
+            Ok((
+                r.get(0)?,
+                Curve {
+                    rate: r.get(1)?,
+                    values: r.get::<_, Vec<u8>>(2)?.into_iter().map(f32::from).collect(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn summarize(stored: Analysis) -> Analysis {
+    let duration = stored.duration;
+    let valid = |time: f64| time.is_finite() && time >= 0.0 && (duration <= 0.0 || time < duration);
+    let beats: Vec<_> = stored.beats.into_iter().filter(|b| valid(b.time)).collect();
+    let phrases: Vec<_> = stored
+        .phrases
+        .into_iter()
+        .filter(|p| valid(p.start) && p.end.is_finite() && p.end > p.start)
+        .map(|p| AnalysisPhrase {
+            end: if duration > 0.0 { p.end.min(duration) } else { p.end },
+            ..p
+        })
+        .collect();
+    let total = stored.cues.len();
+    let mut cues: Vec<_> = stored.cues.into_iter().filter(|c| valid(c.time)).collect();
+    cues.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let present = !beats.is_empty()
+        || !phrases.is_empty()
+        || !cues.is_empty()
+        || !stored.keys.is_empty()
+        || stored.loudness.is_some()
+        || stored.energy.is_some()
+        || stored.waveform.is_some()
+        || stored.bands.is_some();
+    let missing: Vec<_> = [
+        ("beat grid", beats.is_empty()),
+        ("phrases", phrases.is_empty()),
+        ("waveform", stored.waveform.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(name, absent)| absent.then_some(name))
+    .collect();
+    let status = match (missing.is_empty(), present) {
+        (true, _) => AnalysisStatus::Ready,
+        (false, true) => AnalysisStatus::Partial,
+        (false, false) => AnalysisStatus::Missing,
+    };
+    let mut issues: Vec<String> = match status {
+        AnalysisStatus::Missing => {
+            vec!["No analysis saved for this track. Import from rekordbox or analyse it.".into()]
+        }
+        _ => missing
+            .iter()
+            .map(|name| format!("No {name} saved for this track. Import from rekordbox or analyse it."))
+            .collect(),
+    };
+    if cues.len() != total {
+        issues.push("Some saved cues are outside this audio file's duration.".into());
+    }
+    Analysis {
+        status,
+        beats,
+        phrases,
+        cues,
+        issues,
+        ..stored
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::store::Store;
+
+    fn test_backend() -> (Backend, TrackId) {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id: TrackId = store
+            .conn
+            .query_row(
+                "INSERT INTO tracks(path,filename,title,artist,duration,missing)
+                 VALUES ('C:\\music\\a.m4a','a.m4a','Track A','Artist A',240.0,0) RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (
+            Backend {
+                store: Mutex::new(store),
+                rekordbox: Mutex::new(None),
+                data_dir: PathBuf::new(),
+            },
+            id,
+        )
+    }
+
+    #[test]
+    fn analysis_layer_precedence_and_section_edit_fallback() {
+        let (backend, id) = test_backend();
+        {
+            let store = backend.store.lock().unwrap();
+            store
+                .conn
+                .execute_batch(&format!(
+                    "INSERT INTO beats(track_id,source,idx,time,bar_beat,bpm)
+                     VALUES ({id},'rekordbox',0,0.5,1,128.0),({id},'headroom-model-1',0,0.48,1,128.0);
+                     INSERT INTO sections(track_id,source,idx,start,\"end\",label,kind,mood)
+                     VALUES ({id},'rekordbox',0,0.0,32.0,'Intro',1,1);
+                     INSERT INTO curves(track_id,source,kind,rate,data)
+                     VALUES ({id},'rekordbox','waveform',NULL,X'0A141E'),
+                            ({id},'rekordbox','low',10.0,X'1020'),
+                            ({id},'rekordbox','mid',10.0,X'3040'),
+                            ({id},'rekordbox','high',10.0,X'5060');
+                     INSERT INTO loudness(track_id,source,integrated_lufs,peak_db)
+                     VALUES ({id},'headroom-model-1',-8.5,-0.2);
+                     INSERT INTO track_info(track_id,source,source_id,bpm,key,rating)
+                     VALUES ({id},'rekordbox','rb1',128.0,'8A',4),
+                            ({id},'user-edit',NULL,NULL,'9A',5);"
+                ))
+                .unwrap();
+        }
+
+        let first = backend.analysis(id).unwrap();
+        assert_eq!(first.status, AnalysisStatus::Ready);
+        assert_eq!(first.beats.len(), 1);
+        assert!((first.beats[0].time - 0.48).abs() < 1e-6);
+        assert_eq!(first.phrases[0].label, "Intro");
+        assert_eq!(first.loudness.unwrap().integrated_lufs, Some(-8.5));
+        assert_eq!(first.bands.as_ref().unwrap().low, vec![16.0, 32.0]);
+
+        backend
+            .edit_sections(
+                id,
+                vec![AnalysisPhrase {
+                    start: 0.0,
+                    end: 16.0,
+                    label: "Drop".into(),
+                    kind: 5,
+                    mood: 1,
+                }],
+            )
+            .unwrap();
+        let edited = backend.analysis(id).unwrap();
+        assert_eq!(edited.phrases[0].label, "Drop");
+
+        backend.edit_sections(id, Vec::new()).unwrap();
+        let fallback = backend.analysis(id).unwrap();
+        assert_eq!(fallback.phrases[0].label, "Intro");
+
+        let info = backend.track_info(id).unwrap();
+        assert_eq!(info.source_id.as_deref(), Some("rb1"));
+        assert_eq!(info.bpm, Some(128.0));
+        assert_eq!(info.key.as_deref(), Some("9A"));
+        assert_eq!(info.rating, Some(5));
+
+        let model = backend.suggestion_model().unwrap();
+        assert_eq!(model.tracks.len(), 1);
+        assert_eq!(model.tracks[0].bpm, Some(128.0));
+        assert_eq!(model.tracks[0].key.as_deref(), Some("9A"));
+        assert_eq!(model.tracks[0].analysis_available, Some(true));
     }
 }

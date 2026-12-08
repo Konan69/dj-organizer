@@ -1,6 +1,7 @@
 mod actions;
 
 use crate::Backend;
+pub use crate::model::PlaylistKind;
 pub use crate::model::TrackId as Id;
 use crate::paths::local_path;
 use crate::rekordbox::StoreName;
@@ -56,6 +57,8 @@ impl LibraryTrack {
 pub struct LibraryPlaylist {
     pub id: Id,
     pub name: String,
+    pub kind: PlaylistKind,
+    pub parent_id: Option<Id>,
     pub count: usize,
     pub is_manual: bool,
 }
@@ -212,7 +215,8 @@ impl Backend {
             let mut query = db.prepare(
                 "SELECT p.id,p.name,p.is_manual IS 1,
             (SELECT COUNT(*) FROM memberships m JOIN tracks t ON t.id=m.track_id
-                WHERE m.playlist_id=p.id AND t.missing=0)
+                WHERE m.playlist_id=p.id AND t.missing=0),
+            p.kind,p.parent_id
             FROM playlists p ORDER BY p.sort,p.name",
             )?;
             let playlists = query
@@ -222,6 +226,8 @@ impl Backend {
                         name: row.get(1)?,
                         is_manual: row.get(2)?,
                         count: row.get(3)?,
+                        kind: row.get(4)?,
+                        parent_id: row.get(5)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -316,8 +316,7 @@ impl Snapshot {
              DELETE FROM sections WHERE source='rekordbox';
              DELETE FROM key_segments WHERE source='rekordbox';
              DELETE FROM loudness WHERE source='rekordbox';
-             DELETE FROM curves WHERE source='rekordbox';
-             DELETE FROM tags WHERE source='rekordbox';",
+             DELETE FROM curves WHERE source='rekordbox';",
         )?;
 
         let mut existing = tx.prepare("SELECT path, id FROM tracks ORDER BY missing, id")?;
@@ -360,10 +359,22 @@ impl Snapshot {
                 play_count,
             } = row;
             let track = content.track();
+            if track.path.trim().is_empty() {
+                if report.issues.len() < 50 {
+                    report
+                        .issues
+                        .push(format!("track {}: empty path, skipped", track.source_id));
+                }
+                continue;
+            }
             let added_at =
                 timestamp(stock_date.as_deref()).or_else(|| timestamp(date_created.as_deref()));
             let key = path_key(&track.path);
             let id = if let Some(&id) = paths.get(&key) {
+                tx.execute(
+                    "UPDATE tracks SET missing=? WHERE id=? AND missing<>?",
+                    params![!present, id, !present],
+                )?;
                 report.tracks_matched += 1;
                 id
             } else {
@@ -549,7 +560,7 @@ fn import_cues(
             cue.index,
             cue.time,
             cue.end_time,
-            cue.comment,
+            cue.label,
             cue.comment,
             row.color
         ])?;
@@ -565,18 +576,46 @@ fn import_tags(
     tracks: &HashMap<String, i64>,
     report: &mut ImportReport,
 ) -> Result<()> {
+    let mut existing = tx.prepare(
+        "SELECT source_id, id FROM tags WHERE source='rekordbox' AND source_id IS NOT NULL",
+    )?;
+    let mut previous = existing
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let incoming: HashSet<_> = tags.iter().map(|tag| tag.id.as_str()).collect();
+    for (_, id) in previous
+        .iter()
+        .filter(|(source_id, _)| !incoming.contains(source_id.as_str()))
+    {
+        tx.execute("UPDATE tags SET parent_id=NULL WHERE parent_id=?", [id])?;
+        tx.execute("DELETE FROM tags WHERE id=?", [id])?;
+    }
     let mut ids = HashMap::<String, i64>::new();
     for tag in tags {
         let parent = tag.parent.as_ref().and_then(|id| ids.get(id));
-        let id = tx.query_row(
-            "INSERT INTO tags(parent_id,name,sort,source,source_id)
-             VALUES (?,?,?,'rekordbox',?) RETURNING id",
-            params![parent, tag.name, tag.sort, tag.id],
-            |row| row.get(0),
-        )?;
+        let id = if let Some(id) = previous.remove(&tag.id) {
+            tx.execute(
+                "UPDATE tags SET parent_id=?,name=?,sort=? WHERE id=?",
+                params![parent, tag.name, tag.sort, id],
+            )?;
+            id
+        } else {
+            tx.query_row(
+                "INSERT INTO tags(parent_id,name,sort,source,source_id)
+                 VALUES (?,?,?,'rekordbox',?) RETURNING id",
+                params![parent, tag.name, tag.sort, tag.id],
+                |row| row.get(0),
+            )?
+        };
         ids.insert(tag.id, id);
     }
     report.tags = ids.len();
+    tx.execute(
+        "DELETE FROM track_tags WHERE tag_id IN (SELECT id FROM tags WHERE source='rekordbox')",
+        [],
+    )?;
     let mut insert = tx.prepare(
         "INSERT INTO track_tags(track_id,tag_id,sort) VALUES (?,?,?) ON CONFLICT DO NOTHING",
     )?;
@@ -624,10 +663,7 @@ fn import_playlists(
             )?;
             tx.execute("DELETE FROM playlists WHERE id=?", [id])?;
         } else {
-            tx.execute(
-                "UPDATE playlists SET source_id=NULL,parent_id=NULL WHERE id=?",
-                [id],
-            )?;
+            tx.execute("UPDATE playlists SET source_id=NULL WHERE id=?", [id])?;
         }
     }
 
@@ -688,7 +724,10 @@ fn import_playlists(
 
     for playlist in &playlists {
         let node = &playlist.node;
-        let id = imported[node.id.as_str()].0;
+        let (id, owned, _) = imported[node.id.as_str()];
+        if !owned {
+            continue;
+        }
         let parent = node
             .parent
             .as_deref()
@@ -760,4 +799,206 @@ fn available_name(
         name = format!("{base} {suffix}");
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn sample_snapshot(include_techno: bool, present: bool) -> Snapshot {
+        let mut playlists = vec![PlaylistImport {
+            node: TreeRow {
+                id: "folder-1".into(),
+                name: "Club".into(),
+                parent: None,
+                sort: 1,
+            },
+            kind: PlaylistKind::Folder,
+            smart_rule: None,
+            created_at: None,
+        }];
+        if include_techno {
+            playlists.push(PlaylistImport {
+                node: TreeRow {
+                    id: "pl-1".into(),
+                    name: "Techno".into(),
+                    parent: Some("folder-1".into()),
+                    sort: 2,
+                },
+                kind: PlaylistKind::Playlist,
+                smart_rule: None,
+                created_at: None,
+            });
+        }
+        Snapshot {
+            tracks: vec![
+                TrackImport {
+                    row: TrackRow {
+                        content: ContentRow {
+                            id: "rb-1".into(),
+                            path: "C:/music/a.m4a".into(),
+                            title: Some("Track A".into()),
+                            artist: Some("Artist A".into()),
+                            bpm: Some(12800),
+                            key: Some("8A".into()),
+                            comment: None,
+                            analysis: None,
+                            track_no: None,
+                            file_size: Some(1000),
+                            bit_rate: Some(256),
+                            length: Some(200),
+                        },
+                        rating: Some(255),
+                        color: None,
+                        genre: Some("Techno".into()),
+                        album: None,
+                        label: None,
+                        remixer: None,
+                        year: Some(2025),
+                        stock_date: None,
+                        date_created: None,
+                        play_count: Some(3),
+                    },
+                    analysis: anlz::Raw::default(),
+                    present,
+                },
+                TrackImport {
+                    row: TrackRow {
+                        content: ContentRow {
+                            id: "rb-empty".into(),
+                            path: "".into(),
+                            title: Some("Ghost".into()),
+                            artist: None,
+                            bpm: None,
+                            key: None,
+                            comment: None,
+                            analysis: None,
+                            track_no: None,
+                            file_size: None,
+                            bit_rate: None,
+                            length: None,
+                        },
+                        rating: None,
+                        color: None,
+                        genre: None,
+                        album: None,
+                        label: None,
+                        remixer: None,
+                        year: None,
+                        stock_date: None,
+                        date_created: None,
+                        play_count: None,
+                    },
+                    analysis: anlz::Raw::default(),
+                    present: false,
+                },
+            ],
+            cues: Vec::new(),
+            tags: vec![TreeRow {
+                id: "tag-cat".into(),
+                name: "Vibe".into(),
+                parent: None,
+                sort: 1,
+            }],
+            tag_links: vec![MemberRow {
+                group_id: "tag-cat".into(),
+                content_id: "rb-1".into(),
+                sort: 1,
+                date: None,
+            }],
+            playlists,
+            members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn import_preserves_headroom_playlists_user_tags_and_updates_missing() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let curated_parent: i64 = store
+            .conn
+            .query_row(
+                "INSERT INTO playlists(name,kind,is_manual) VALUES ('My Crates','folder',1) RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let curated_id: i64 = store
+            .conn
+            .query_row(
+                "INSERT INTO playlists(name,parent_id,kind,is_manual) VALUES ('Techno',?,'playlist',1) RETURNING id",
+                [curated_parent],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let mut report = ImportReport::default();
+        {
+            let tx = store.conn.transaction().unwrap();
+            sample_snapshot(true, true).write(&tx, None, &mut report).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(report.tracks_added, 1);
+        assert!(report.issues.iter().any(|i| i.contains("empty path")));
+
+        let parent_after: Option<i64> = store
+            .conn
+            .query_row(
+                "SELECT parent_id FROM playlists WHERE id=?",
+                [curated_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_after, Some(curated_parent));
+
+        let tag_cat_id: i64 = store
+            .conn
+            .query_row("SELECT id FROM tags WHERE source_id='tag-cat'", [], |r| r.get(0))
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO tags(parent_id,name,sort,source,source_id)
+                 VALUES (?,'Custom',1,'user-edit','u1')",
+                [tag_cat_id],
+            )
+            .unwrap();
+
+        let mut report2 = ImportReport::default();
+        {
+            let tx = store.conn.transaction().unwrap();
+            sample_snapshot(false, false).write(&tx, None, &mut report2).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(report2.tracks_matched, 1);
+
+        let (parent_after_drop, source_id_after_drop): (Option<i64>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT parent_id, source_id FROM playlists WHERE id=?",
+                [curated_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(parent_after_drop, Some(curated_parent));
+        assert_eq!(source_id_after_drop, None);
+
+        let user_tag_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM tags WHERE source='user-edit'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_tag_count, 1);
+
+        let missing: i64 = store
+            .conn
+            .query_row("SELECT missing FROM tracks LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(missing, 1);
+
+        let ops_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM ops", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ops_count, 0);
+    }
 }

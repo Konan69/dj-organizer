@@ -1,14 +1,9 @@
-use crate::Backend;
-use crate::model::{PlaylistId, TrackId};
-use crate::paths::wsl_to_windows;
-use crate::rekordbox::Dump;
+use crate::analysis::{merged_field, winning_source};
+use crate::model::{PlaylistId, PlaylistKind, TrackId};
 use crate::store::Store;
 use anyhow::Result;
 use icu_collator::Collator;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use crate::prep::sets::Draft;
 use crate::prep::{filename, pending_deletes};
@@ -50,129 +45,66 @@ pub struct NativeScope {
 pub struct SuggestionModel {
     pub tracks: Vec<TrackFacts>,
     pub playlists: Vec<NativeScope>,
-    pub reason: Option<String>,
-}
-
-struct CachedCatalog {
-    path: PathBuf,
-    modified: SystemTime,
-    dump: Arc<Dump>,
-}
-
-impl Backend {
-    pub(super) fn prep_catalog(&self) -> Result<Arc<Dump>> {
-        static CATALOG: Mutex<Option<CachedCatalog>> = Mutex::new(None);
-
-        let path = crate::rekordbox::master_db()?;
-        let mut cached = CATALOG.lock().unwrap();
-        let wal = path.with_extension("db-wal");
-        let Ok(modified) = path
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .map(|db| {
-                wal.metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .map_or(db, |wal| db.max(wal))
-            })
-        else {
-            *cached = None;
-            return self.rekordbox_dump().map(Arc::new);
-        };
-        if let Some(entry) = cached.as_ref()
-            && entry.path == path
-            && entry.modified == modified
-        {
-            return Ok(Arc::clone(&entry.dump));
-        }
-        *cached = None;
-        let dump = Arc::new(self.rekordbox_dump()?);
-        *cached = Some(CachedCatalog {
-            path,
-            modified,
-            dump: Arc::clone(&dump),
-        });
-        Ok(dump)
-    }
 }
 
 impl SuggestionModel {
-    pub fn load(store: &Store, catalog: Result<Arc<Dump>>) -> Result<Self> {
-        let mut model = Self::default();
-        let catalog = match catalog {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                model.reason = Some(error.to_string());
-                Arc::new(Dump {
-                    tracks: Vec::new(),
-                    playlist_records: Vec::new(),
-                })
-            }
-        };
-        if catalog.tracks.is_empty() && model.reason.is_none() {
-            model.reason =
-                Some("Rekordbox metadata unavailable; showing local preparation gaps".into());
-        }
-        let by_path: HashMap<_, _> = catalog
-            .tracks
-            .iter()
-            .map(|track| (path_key(&track.path), track))
-            .collect();
+    pub fn load(store: &Store) -> Result<Self> {
         let pending = pending_deletes(store)?;
         let mut tracks = store.tracks()?;
         tracks.retain(|track| !pending.contains(&track.id));
         tracks.sort_by_key(|track| track.id);
+        let mut facts = store.conn.prepare(&format!(
+            "SELECT {},{},{},
+             EXISTS(SELECT 1 FROM beats WHERE track_id=?1) OR EXISTS(SELECT 1 FROM sections WHERE track_id=?1),
+             (SELECT COUNT(*) FROM cues WHERE track_id=?1 AND start>=0 AND source={})",
+            merged_field("source_id", "?1"),
+            merged_field("bpm", "?1"),
+            merged_field("key", "?1"),
+            winning_source("cues", "?1", ""),
+        ))?;
+        let mut model = Self::default();
         for track in tracks {
-            let native = by_path.get(&path_key(&track.path)).copied();
-            let facts = TrackFacts {
+            let (source_id, bpm, key, analysis, cues): (_, _, Option<String>, bool, usize) =
+                facts.query_row([track.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
+            model.tracks.push(TrackFacts {
                 track_id: track.id,
-                source_id: native.map(|rb| rb.source_id.clone()),
+                source_id,
                 title: track
                     .title
-                    .or_else(|| {
-                        native.and_then(|rb| {
-                            rb.title.as_deref().and_then(nonempty).map(str::to_owned)
-                        })
-                    })
                     .unwrap_or_else(|| filename(&track.path).to_owned()),
-                artist: track.artist.or_else(|| {
-                    native.and_then(|rb| rb.artist.as_deref().and_then(nonempty).map(str::to_owned))
-                }),
-                bpm: native.and_then(|rb| rb.bpm),
-                key: native.and_then(|rb| rb.key.as_deref().and_then(nonempty).map(str::to_owned)),
-                analysis_available: native.map(|rb| {
-                    rb.analysis_data_path
-                        .as_deref()
-                        .and_then(nonempty)
-                        .is_some()
-                }),
-                cue_count: native.map(|rb| rb.cues.iter().filter(|cue| cue.time >= 0.0).count()),
+                artist: track.artist,
+                bpm,
+                key: key.filter(|key| !key.trim().is_empty()),
+                analysis_available: Some(analysis),
+                cue_count: Some(cues),
                 hash: track.content_hash,
-            };
-            model.tracks.push(facts);
+            });
         }
-        let ids_by_source: HashMap<_, _> = model
-            .tracks
-            .iter()
-            .filter_map(|track| Some((track.source_id.as_deref()?, track.track_id)))
-            .collect();
-        model.playlists = catalog
-            .playlist_records
-            .iter()
-            .map(|playlist| NativeScope {
-                source_id: playlist.source_id.clone(),
-                name: playlist.name.clone(),
-                parent_source_id: playlist
-                    .parent_source_id
-                    .as_ref()
-                    .filter(|id| !id.trim().is_empty())
-                    .cloned(),
-                track_ids: playlist
-                    .members
-                    .iter()
-                    .filter_map(|member| {
-                        ids_by_source.get(member.track_source_id.as_str()).copied()
-                    })
-                    .collect(),
+        let known: HashSet<_> = model.tracks.iter().map(|track| track.track_id).collect();
+        let source_ids: HashMap<PlaylistId, String> = store
+            .conn
+            .prepare("SELECT id,source_id FROM playlists WHERE source_id IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        model.playlists = store
+            .playlists()?
+            .into_iter()
+            .filter(|playlist| playlist.kind != PlaylistKind::History)
+            .filter_map(|playlist| {
+                Some(NativeScope {
+                    source_id: source_ids.get(&playlist.id)?.clone(),
+                    name: playlist.name,
+                    parent_source_id: playlist
+                        .parent_id
+                        .and_then(|parent| source_ids.get(&parent).cloned()),
+                    track_ids: playlist
+                        .track_ids
+                        .into_iter()
+                        .filter(|id| known.contains(id))
+                        .collect(),
+                })
             })
             .collect();
         Ok(model)
@@ -424,12 +356,4 @@ fn camelot(key: &str) -> Option<(u8, char)> {
     }
     let number = number.parse().ok()?;
     (1..=12).contains(&number).then_some((number, mode))
-}
-
-fn path_key(path: &str) -> String {
-    wsl_to_windows(path).replace('/', "\\").to_lowercase()
-}
-
-fn nonempty(value: &str) -> Option<&str> {
-    (!value.trim().is_empty()).then_some(value)
 }
