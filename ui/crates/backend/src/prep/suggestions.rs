@@ -1,4 +1,4 @@
-use crate::analysis::{merged_field, winning_source};
+use crate::analysis::{Loudness, merged_field, winning_source};
 use crate::model::{PlaylistId, PlaylistKind, TrackId};
 use crate::store::Store;
 use anyhow::Result;
@@ -16,6 +16,7 @@ pub struct TrackFacts {
     pub artist: Option<String>,
     pub bpm: Option<f64>,
     pub key: Option<String>,
+    pub loudness: Option<Loudness>,
     pub analysis_available: Option<bool>,
     pub cue_count: Option<usize>,
     hash: Option<String>,
@@ -55,19 +56,42 @@ impl SuggestionModel {
         tracks.sort_by_key(|track| track.id);
         let mut facts = store.conn.prepare(&format!(
             "SELECT {},{},{},
+             (SELECT integrated_lufs FROM loudness WHERE track_id=?1 AND source={}),
+             (SELECT peak_db FROM loudness WHERE track_id=?1 AND source={}),
              EXISTS(SELECT 1 FROM beats WHERE track_id=?1) OR EXISTS(SELECT 1 FROM sections WHERE track_id=?1),
              (SELECT COUNT(*) FROM cues WHERE track_id=?1 AND start>=0 AND source={})",
             merged_field("source_id", "?1"),
             merged_field("bpm", "?1"),
             merged_field("key", "?1"),
+            winning_source("loudness", "?1", ""),
+            winning_source("loudness", "?1", ""),
             winning_source("cues", "?1", ""),
         ))?;
         let mut model = Self::default();
         for track in tracks {
-            let (source_id, bpm, key, analysis, cues): (_, _, Option<String>, bool, usize) =
-                facts.query_row([track.id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })?;
+            let (source_id, bpm, key, lufs, peak_db, analysis, cues): (
+                _,
+                _,
+                Option<String>,
+                Option<f64>,
+                Option<f64>,
+                bool,
+                usize,
+            ) = facts.query_row([track.id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            let loudness = (lufs.is_some() || peak_db.is_some()).then_some(Loudness {
+                integrated_lufs: lufs,
+                peak_db,
+            });
             model.tracks.push(TrackFacts {
                 track_id: track.id,
                 source_id,
@@ -77,6 +101,7 @@ impl SuggestionModel {
                 artist: track.artist,
                 bpm,
                 key: key.filter(|key| !key.trim().is_empty()),
+                loudness,
                 analysis_available: Some(analysis),
                 cue_count: Some(cues),
                 hash: track.content_hash,

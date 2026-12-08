@@ -4,7 +4,7 @@ use rune::{Color, El, TextStyle, Tx, Waker, col, el, row, text};
 use rune_kit::{Button, ControlSize, Kit, Slider};
 use rune_media::{Player, PlayerState};
 
-use dj_backend::{Backend, Id};
+use dj_backend::{Backend, Id, loudness_gain::AutoGain};
 
 use crate::{
     ACCENT, CONTROL, HIGHLIGHT, INK, LINE, MUTED, PANEL_BOT, PANEL_TOP, RAISED, SECONDARY,
@@ -16,6 +16,8 @@ pub struct Preview {
     pub id: Option<Id>,
     clip: Option<Player>,
     volume: f32,
+    auto_gain: bool,
+    track_gain: AutoGain,
     status: Option<PlayerState>,
     position: f64,
     duration: f64,
@@ -28,6 +30,8 @@ impl Default for Preview {
             id: None,
             clip: None,
             volume: 0.8,
+            auto_gain: true,
+            track_gain: AutoGain::UNITY,
             status: None,
             position: 0.0,
             duration: 0.0,
@@ -36,20 +40,47 @@ impl Default for Preview {
 }
 
 impl Preview {
+    fn effective_volume(&self) -> f32 {
+        self.track_gain.for_unit_fader(self.volume, self.auto_gain)
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(clip) = &self.clip {
+            clip.set_volume(self.effective_volume());
+        }
+    }
+
+    pub fn toggle_auto_gain(&mut self) {
+        self.auto_gain = !self.auto_gain;
+        if let Some(clip) = &self.clip {
+            clip.set_volume(self.effective_volume());
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(clip) = &self.clip {
+            clip.pause();
+        }
+    }
+
     pub fn play(&mut self, id: Id, backend: Option<&Backend>) {
         let Some(path) = backend.and_then(|backend| backend.audio_path(id)) else {
             self.id = None;
             self.clip = None;
             self.position = 0.0;
             self.duration = 0.0;
+            self.track_gain = AutoGain::UNITY;
             self.status = Some(PlayerState::Failed("Audio file unavailable".into()));
             return;
         };
+        let loudness = backend.and_then(|b| b.track_loudness(id).ok().flatten());
+        self.track_gain = AutoGain::compute(loudness);
         let clip = Player::audio(path);
         if let Some(waker) = &self.waker {
             clip.set_waker(waker.clone());
         }
-        clip.set_volume(self.volume);
+        clip.set_volume(self.effective_volume());
         clip.play();
         self.id = Some(id);
         self.position = 0.0;
@@ -313,12 +344,32 @@ pub fn view(s: &State, k: &Kit) -> El {
         .width(120.0)
         .control_size(ControlSize::Small)
         .on_change(|s: &mut State, volume, _| {
-            s.player.volume = volume;
-            if let Some(clip) = &s.player.clip {
-                clip.set_volume(volume);
-            }
+            s.player.set_volume(volume);
         })
         .build(&volume_style);
+
+    let gain_label = if !p.auto_gain {
+        "TRIM OFF".to_owned()
+    } else if idle {
+        "AUTO".to_owned()
+    } else {
+        p.track_gain.format_db()
+    };
+    let auto_gain_pill = clickable(
+        el().px(7.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(if p.auto_gain { CONTROL } else { SURFACE })
+            .border(1.0, if p.auto_gain { HIGHLIGHT } else { LINE })
+            .child(
+                text(gain_label)
+                    .font(TextStyle::new(10.5, 650.0).features("'tnum' 1"))
+                    .color(if p.auto_gain { SECONDARY } else { MUTED }),
+            ),
+        "Toggle auto-gain leveling",
+        "preview-auto-gain",
+        |s| s.player.toggle_auto_gain(),
+    );
 
     let mut player = row()
         .key("player")
@@ -362,9 +413,9 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             row()
-                .w(150.0)
                 .center_y()
                 .gap(8.0)
+                .child(auto_gain_pill)
                 .child(kit::icon("volume", 16.0, MUTED))
                 .child(volume),
         );

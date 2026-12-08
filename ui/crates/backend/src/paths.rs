@@ -11,10 +11,6 @@ pub fn data_dir() -> PathBuf {
     base.join("dj-organizer")
 }
 
-pub fn library_db() -> PathBuf {
-    data_dir().join("library.db")
-}
-
 pub fn wsl_to_windows(path: &str) -> String {
     match path.strip_prefix("/mnt/") {
         Some(rest)

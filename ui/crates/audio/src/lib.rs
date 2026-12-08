@@ -1,0 +1,1 @@
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;

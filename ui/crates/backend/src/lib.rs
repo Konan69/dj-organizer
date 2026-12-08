@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use store::Store;
 
 pub mod analysis;
+pub mod analysis_write;
 mod library;
+pub mod loudness_gain;
 mod model;
 mod paths;
 pub mod prep;
@@ -24,13 +26,34 @@ pub struct Backend {
 impl Backend {
     pub fn open() -> anyhow::Result<Self> {
         let data_dir = paths::data_dir();
+        Self::open_in(data_dir)
+    }
+
+    pub fn open_in(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
-        let store = Store::open(&paths::library_db())?;
+        let store = Store::open(&data_dir.join("library.db"))?;
         Ok(Self {
             store: Mutex::new(store),
             rekordbox: Mutex::new(None),
             data_dir,
         })
+    }
+
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        let store = Store::open(Path::new(":memory:"))?;
+        Ok(Self {
+            store: Mutex::new(store),
+            rekordbox: Mutex::new(None),
+            data_dir: PathBuf::new(),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
     }
 
     pub fn import_legacy(&self, old_db: &Path) -> anyhow::Result<()> {

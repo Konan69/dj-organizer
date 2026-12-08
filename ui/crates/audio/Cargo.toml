@@ -1,0 +1,19 @@
+[package]
+name = "dj-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dj-backend.workspace = true
+rtrb.workspace = true
+signalsmith-stretch.workspace = true
+symphonia.workspace = true
+triple_buffer.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
