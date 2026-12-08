@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dj-analyze.workspace = true
 dj-backend.workspace = true
 schemars.workspace = true
 serde.workspace = true
