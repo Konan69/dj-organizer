@@ -1,15 +1,18 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use backend::Id as TrackId;
 use backend::analysis::AnalysisPhrase;
+use backend::practice::{AttemptMode, AttemptRating, NewAttempt, NewAttemptEvent};
 use backend::prep::{Draft, GapKind, OpenedSet, SetSummary, SuggestionRequest};
-use backend::{Backend, Track};
+use backend::{Backend, LearnChapter, LearnKind, LearnPatch, LearnStatus, Track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const SURFACE_VERSION: u32 = 1;
+pub const SURFACE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -314,6 +317,10 @@ pub struct ActionOutcome {
 
 pub trait UiControl: Send + Sync {
     fn send(&self, command: UiCommand) -> bool;
+
+    fn live_state(&self) -> Option<Value> {
+        None
+    }
 }
 
 pub trait Invalidator: Send + Sync {
@@ -392,7 +399,7 @@ impl Dispatcher {
     }
 
     pub fn live_state(&self) -> Option<Value> {
-        self.live_state.read()
+        self.live_state.read().or_else(|| self.ui.live_state())
     }
 
     pub fn backend(&self) -> &Arc<Backend> {
@@ -692,27 +699,351 @@ impl Dispatcher {
                 ui_dispatched = self.send_ui(UiCommand::SelectTrack { track });
                 Value::Null
             }
-            Action::LiveStatus
-            | Action::DeckLoad { .. }
-            | Action::DeckTransport { .. }
-            | Action::DeckControls { .. }
-            | Action::Crossfader { .. }
-            | Action::HeadphoneCue { .. }
-            | Action::StartDrill { .. }
-            | Action::RecordAttempt { .. }
-            | Action::ListAttempts { .. }
-            | Action::GetAttempt { .. }
-            | Action::ReviewAttempt { .. }
-            | Action::ListLearnVideos
-            | Action::SaveLearnVideo { .. }
-            | Action::UpdateLearnVideo { .. }
-            | Action::RemoveLearnVideo { .. }
-            | Action::DecomposeMix { .. }
-            | Action::GetMixDecomposition { .. }
-            | Action::MatchAudioLibrary { .. }
-            | Action::SendMixToSet { .. } => {
-                let _ = ui_dispatched;
-                anyhow::bail!("action not implemented")
+            Action::LiveStatus => self
+                .live_state()
+                .unwrap_or_else(|| json!({ "available": false })),
+            Action::DeckLoad {
+                deck,
+                track,
+                cue_sec,
+            } => {
+                validate_deck(deck)?;
+                ensure!(
+                    backend.state()?.tracks.iter().any(|item| item.id == track),
+                    "Track not found"
+                );
+                ui_dispatched = self.send_ui(UiCommand::DeckLoad {
+                    deck,
+                    track,
+                    cue_sec,
+                });
+                json!({ "deck": deck, "track": track, "cue_sec": cue_sec })
+            }
+            Action::DeckTransport {
+                deck,
+                playing,
+                cue,
+                seek_sec,
+                jump_bars,
+            } => {
+                validate_deck(deck)?;
+                ui_dispatched = self.send_ui(UiCommand::DeckTransport {
+                    deck,
+                    playing,
+                    cue,
+                    seek_sec,
+                    jump_bars,
+                });
+                json!({
+                    "deck": deck, "playing": playing, "cue": cue,
+                    "seek_sec": seek_sec, "jump_bars": jump_bars,
+                })
+            }
+            Action::DeckControls {
+                deck,
+                eq_low,
+                eq_mid,
+                eq_high,
+                cfx,
+                fader,
+                echo,
+                loop_bars,
+                loop_active,
+                sync,
+            } => {
+                validate_deck(deck)?;
+                for (name, value) in [
+                    ("eq_low", eq_low),
+                    ("eq_mid", eq_mid),
+                    ("eq_high", eq_high),
+                    ("cfx", cfx),
+                    ("fader", fader),
+                ] {
+                    if let Some(value) = value {
+                        validate_normalized(name, value)?;
+                    }
+                }
+                ensure!(loop_bars != Some(0), "loop_bars must be at least 1");
+                ui_dispatched = self.send_ui(UiCommand::DeckControls {
+                    deck,
+                    eq_low,
+                    eq_mid,
+                    eq_high,
+                    cfx,
+                    fader,
+                    echo,
+                    loop_bars,
+                    loop_active,
+                    sync,
+                });
+                json!({
+                    "deck": deck, "eq_low": eq_low, "eq_mid": eq_mid, "eq_high": eq_high,
+                    "cfx": cfx, "fader": fader, "echo": echo, "loop_bars": loop_bars,
+                    "loop_active": loop_active, "sync": sync,
+                })
+            }
+            Action::Crossfader { value } => {
+                validate_normalized("value", value)?;
+                ui_dispatched = self.send_ui(UiCommand::Crossfader { value });
+                json!({ "value": value })
+            }
+            Action::HeadphoneCue { deck, enabled, mix } => {
+                validate_deck(deck)?;
+                if let Some(mix) = mix {
+                    validate_normalized("mix", mix)?;
+                }
+                ui_dispatched = self.send_ui(UiCommand::HeadphoneCue { deck, enabled, mix });
+                json!({ "deck": deck, "enabled": enabled, "mix": mix })
+            }
+            Action::StartDrill {
+                from_track,
+                to_track,
+                bars,
+                preset,
+                mode,
+            } => {
+                let mode = attempt_mode(mode.as_deref())?.as_str();
+                let bars = bars.unwrap_or(16);
+                ensure!((1..=64).contains(&bars), "bars must be between 1 and 64");
+                let tracks = backend.state()?.tracks;
+                ensure!(
+                    tracks.iter().any(|track| track.id == from_track),
+                    "From track not found"
+                );
+                ensure!(
+                    tracks.iter().any(|track| track.id == to_track),
+                    "To track not found"
+                );
+                ui_dispatched = self.send_ui(UiCommand::StartDrill {
+                    from_track,
+                    to_track,
+                    bars,
+                    preset: preset.clone(),
+                    mode: mode.into(),
+                });
+                ui_dispatched |= self.send_ui(UiCommand::ShowTab { tab: Tab::Practise });
+                json!({
+                    "from_track": from_track, "to_track": to_track,
+                    "bars": bars, "preset": preset, "mode": mode,
+                })
+            }
+            Action::RecordAttempt {
+                set_id,
+                from_track,
+                to_track,
+                mode,
+                bpm,
+                planned_bars,
+                events,
+                notes,
+            } => {
+                let mode = attempt_mode(mode.as_deref())?;
+                let events: Vec<_> = events
+                    .into_iter()
+                    .map(|event| NewAttemptEvent {
+                        time_sec: event.time_sec,
+                        bar: event.bar,
+                        deck: event.deck,
+                        kind: event.kind,
+                        value: event.value,
+                        extra: event.extra,
+                    })
+                    .collect();
+                let attempt = backend.create_attempt(&NewAttempt {
+                    set_id,
+                    from_track_id: from_track,
+                    to_track_id: to_track,
+                    mode,
+                    notes: notes.unwrap_or_default(),
+                })?;
+                let count = backend.record_attempt_events(attempt.id, &events)?;
+                let (_, stored_events) = backend
+                    .get_attempt(attempt.id)?
+                    .context("Attempt not found")?;
+                let diagnostics = analyze::analyze_attempt_events(
+                    &stored_events,
+                    bpm.unwrap_or(128.0),
+                    planned_bars.unwrap_or(16),
+                );
+                let finished = backend.finish_attempt(attempt.id, None, &diagnostics)?;
+                invalidation.push(Invalidation::Attempts);
+                json!({ "attempt": finished, "diagnostics": diagnostics, "event_count": count })
+            }
+            Action::ListAttempts { limit } => json!(backend.list_attempts(limit.unwrap_or(20))?),
+            Action::GetAttempt { attempt_id } => {
+                let (attempt, events) = backend
+                    .get_attempt(attempt_id)?
+                    .context("Attempt not found")?;
+                json!({ "attempt": attempt, "events": events })
+            }
+            Action::ReviewAttempt {
+                attempt_id,
+                rating,
+                notes,
+            } => {
+                let rating = rating
+                    .as_deref()
+                    .map(|value| AttemptRating::parse(value).context("Invalid attempt rating"))
+                    .transpose()?;
+                let updated = backend.update_attempt_notes(attempt_id, rating, notes.as_deref())?;
+                invalidation.push(Invalidation::Attempts);
+                json!(updated)
+            }
+            Action::ListLearnVideos => json!(backend.learn_queue()?.videos),
+            Action::SaveLearnVideo {
+                url,
+                kind,
+                topic,
+                title,
+                notes,
+                chapters,
+            } => {
+                let url = url.trim();
+                ensure!(!url.is_empty(), "url must not be empty");
+                let kind = match kind.as_deref() {
+                    Some(kind) => LearnKind::parse(kind).context("Invalid Learn kind")?,
+                    None if chapters.is_some() => LearnKind::Set,
+                    None => LearnKind::Tutorial,
+                };
+                let video = if title.is_some() || chapters.is_some() {
+                    let id = manual_video_id(url);
+                    let chapters: Vec<_> = chapters
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|chapter| LearnChapter {
+                            start: chapter.start,
+                            title: chapter.title,
+                        })
+                        .collect();
+                    let video = backend.learn_add_manual(
+                        &id,
+                        title.as_deref().unwrap_or(&id),
+                        None,
+                        None,
+                        kind,
+                        notes.as_deref().unwrap_or_default(),
+                        &chapters,
+                    )?;
+                    if let Some(topic) = topic {
+                        backend.learn_update(
+                            &video.video_id,
+                            LearnPatch {
+                                topic: Some(Some(topic)),
+                                ..Default::default()
+                            },
+                        )?
+                    } else {
+                        video
+                    }
+                } else {
+                    let video = backend.learn_add(url, kind, topic.as_deref())?.video;
+                    if notes.is_some() {
+                        backend.learn_update(
+                            &video.video_id,
+                            LearnPatch {
+                                notes,
+                                ..Default::default()
+                            },
+                        )?
+                    } else {
+                        video
+                    }
+                };
+                invalidation.push(Invalidation::Learn);
+                json!({ "video": video })
+            }
+            Action::UpdateLearnVideo {
+                video_id,
+                status,
+                notes,
+                position,
+                topic,
+            } => {
+                let status = status
+                    .as_deref()
+                    .map(|value| LearnStatus::parse(value).context("Invalid Learn status"))
+                    .transpose()?;
+                let video = backend.learn_update(
+                    &video_id,
+                    LearnPatch {
+                        status,
+                        notes,
+                        position,
+                        topic: topic.map(Some),
+                        ..Default::default()
+                    },
+                )?;
+                invalidation.push(Invalidation::Learn);
+                json!(video)
+            }
+            Action::RemoveLearnVideo { video_id } => {
+                backend.learn_remove(&video_id)?;
+                invalidation.push(Invalidation::Learn);
+                Value::Null
+            }
+            Action::DecomposeMix {
+                video_id,
+                audio_path,
+            } => {
+                let options = analyze::DecomposeOptions {
+                    use_audio_match: audio_path.is_some(),
+                    audio_path: audio_path.map(PathBuf::from),
+                };
+                let segments = analyze::decompose_mix(backend, &video_id, &options)?;
+                invalidation.push(Invalidation::Learn);
+                json!({ "video_id": video_id, "segments": segments })
+            }
+            Action::GetMixDecomposition { video_id } => {
+                let segments = backend.get_mix_decomposition(&video_id)?;
+                json!({ "video_id": video_id, "segments": segments })
+            }
+            Action::MatchAudioLibrary {
+                path,
+                start_sec,
+                duration_sec,
+                limit,
+            } => {
+                ensure!(!path.trim().is_empty(), "path must not be empty");
+                json!(analyze::match_audio_to_library(
+                    backend,
+                    Path::new(&path),
+                    start_sec,
+                    duration_sec,
+                    limit.unwrap_or(5),
+                )?)
+            }
+            Action::SendMixToSet {
+                video_id,
+                set_name,
+                set_id,
+            } => {
+                let segments = backend.get_mix_decomposition(&video_id)?;
+                let missing = segments
+                    .iter()
+                    .filter(|segment| segment.matched_track_id.is_none())
+                    .count();
+                let mut seen = HashSet::new();
+                let track_ids: Vec<_> = segments
+                    .into_iter()
+                    .filter_map(|segment| segment.matched_track_id)
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                ensure!(!track_ids.is_empty(), "No library tracks matched this mix");
+                let mut draft = match set_id {
+                    Some(id) => backend.draft(Some(&id))?,
+                    None => {
+                        let active = backend.draft(None)?;
+                        let name = set_name.unwrap_or_else(|| format!("Mix {video_id}"));
+                        backend
+                            .create_set(&name, false, (&active.set_id, active.revision))?
+                            .draft
+                    }
+                };
+                let added_tracks = track_ids.len();
+                draft.track_ids = track_ids;
+                let draft = draft_json(&backend.save_draft(draft)?)?;
+                invalidation.push(Invalidation::Sets);
+                json!({ "draft": draft, "added_tracks": added_tracks, "missing_segments": missing })
             }
         };
         self.invalidate(&invalidation);
@@ -742,6 +1073,57 @@ impl Dispatcher {
             .collect();
         Ok(json!(gaps))
     }
+}
+
+fn validate_deck(deck: u8) -> Result<()> {
+    ensure!(deck == 1 || deck == 2, "deck must be 1 or 2");
+    Ok(())
+}
+
+fn validate_normalized(name: &str, value: f32) -> Result<()> {
+    ensure!(
+        (0.0..=1.0).contains(&value),
+        "{name} must be between 0 and 1"
+    );
+    Ok(())
+}
+
+fn attempt_mode(mode: Option<&str>) -> Result<AttemptMode> {
+    match mode {
+        Some(mode) => AttemptMode::parse(mode).context("Invalid attempt mode"),
+        None => Ok(AttemptMode::default()),
+    }
+}
+
+fn manual_video_id(url: &str) -> String {
+    let link = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let id = match link.split_once('/') {
+        Some(("youtu.be" | "www.youtu.be", path)) => path.split(['?', '#']).next(),
+        Some(("youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com", path)) => {
+            let path = path.split('#').next().unwrap_or_default();
+            let (path, query) = path.split_once('?').unwrap_or((path, ""));
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("v="))
+                .or_else(|| {
+                    let (kind, id) = path.split_once('/')?;
+                    matches!(kind, "shorts" | "embed" | "live" | "v").then_some(id)
+                })
+        }
+        _ => Some(url),
+    };
+    if let Some(id) = id
+        && id.len() == 11
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return id.into();
+    }
+    url.chars().take(64).collect()
 }
 
 fn track_json(track: &Track) -> Value {

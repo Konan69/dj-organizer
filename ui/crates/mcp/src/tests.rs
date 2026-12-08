@@ -3,10 +3,11 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
 use actions::{
-    Invalidation, Invalidator, NoopAnalysis, NoopInvalidator, NoopUi, Tab, UiCommand, UiControl,
+    Action, Invalidation, Invalidator, LiveStateReader, NoopAnalysis, NoopInvalidator, NoopUi, Tab,
+    UiCommand, UiControl,
 };
+use anyhow::Result;
 use backend::Backend;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -95,59 +96,148 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
 
     let listed = rpc(&server, "tools/list", Value::Null)?;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    let mut names: Vec<_> = tools
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "analyze_tracks",
-            "create_set",
-            "delete_set",
-            "edit_sections",
-            "get_set",
-            "library_summary",
-            "list_sets",
-            "move_tracks",
-            "open_set",
-            "playlist_membership",
-            "preview_pause",
-            "preview_play",
-            "rename_set",
+    let cases = [
+        ("library_summary", json!({})),
+        (
             "search_tracks",
-            "select_track",
-            "set_gaps",
+            json!({"query": "house", "playlist_id": 1, "key": "8A", "bpm_min": 120, "bpm_max": 130, "limit": 5}),
+        ),
+        ("track_details", json!({"track": 1})),
+        ("analyze_tracks", json!({"tracks": [1]})),
+        (
+            "playlist_membership",
+            json!({"playlist": 1, "tracks": [1], "add": true}),
+        ),
+        ("move_tracks", json!({"from": 1, "to": 2, "tracks": [1]})),
+        (
+            "edit_sections",
+            json!({"track": 1, "sections": [{"start": 0, "end": 4, "label": "Intro", "kind": 1, "mood": 2}]}),
+        ),
+        ("list_sets", json!({})),
+        ("get_set", json!({"set_id": "set-1"})),
+        (
+            "create_set",
+            json!({"name": "Friday", "from_current": true}),
+        ),
+        ("open_set", json!({"id": "set-1"})),
+        ("rename_set", json!({"id": "set-1", "name": "Saturday"})),
+        ("delete_set", json!({"id": "set-1"})),
+        (
             "set_tracks",
-            "show_tab",
-            "suggest_next",
-            "track_details",
+            json!({"set_id": "set-1", "track_ids": [1, 2]}),
+        ),
+        (
             "update_transition",
-        ]
-    );
-    let sections = tools
-        .iter()
-        .find(|tool| tool["name"] == "edit_sections")
-        .unwrap();
-    let schema = &sections["inputSchema"];
-    assert_eq!(schema["type"], "object");
-    assert_eq!(schema["properties"]["sections"]["type"], "array");
-    let section_ref = schema["properties"]["sections"]["items"]["$ref"]
-        .as_str()
-        .unwrap();
-    assert_eq!(
-        schema
-            .pointer(section_ref.strip_prefix('#').unwrap())
-            .unwrap()["type"],
-        "object"
-    );
-    assert!(
-        !schema["properties"]
-            .as_object()
-            .unwrap()
-            .contains_key("action")
-    );
+            json!({"set_id": "set-1", "from_track": 1, "to_track": 2, "bars": 8, "preset": "bass-swap", "notes": "Swap", "rehearsal": "works", "offset_beats": 0.5}),
+        ),
+        (
+            "suggest_next",
+            json!({"set_id": "set-1", "after_index": 0, "limit": 3}),
+        ),
+        ("set_gaps", json!({"set_id": "set-1"})),
+        ("preview_play", json!({"track": 1})),
+        ("preview_pause", json!({})),
+        ("show_tab", json!({"tab": "learn"})),
+        ("select_track", json!({"track": 1})),
+        ("live_status", json!({})),
+        ("deck_load", json!({"deck": 1, "track": 1, "cue_sec": 3.5})),
+        (
+            "deck_transport",
+            json!({"deck": 2, "playing": true, "cue": false, "seek_sec": 4, "jump_bars": -8}),
+        ),
+        (
+            "deck_controls",
+            json!({"deck": 1, "eq_low": 0, "eq_mid": 0.5, "eq_high": 1, "cfx": 0.5, "fader": 1, "echo": true, "loop_bars": 4, "loop_active": true, "sync": false}),
+        ),
+        ("crossfader", json!({"value": 0.5})),
+        (
+            "headphone_cue",
+            json!({"deck": 2, "enabled": true, "mix": 0.5}),
+        ),
+        (
+            "start_drill",
+            json!({"from_track": 1, "to_track": 2, "bars": 8, "preset": "bass-swap", "mode": "free"}),
+        ),
+        (
+            "record_attempt",
+            json!({"set_id": "set-1", "from_track": 1, "to_track": 2, "mode": "drill", "bpm": 128, "planned_bars": 16, "events": [{"time_sec": 2, "bar": 1, "deck": 1, "kind": "eq_low", "value": 0.5, "extra": "swap"}], "notes": "First take"}),
+        ),
+        ("list_attempts", json!({"limit": 5})),
+        ("get_attempt", json!({"attempt_id": 1})),
+        (
+            "review_attempt",
+            json!({"attempt_id": 1, "rating": "landed", "notes": "Good"}),
+        ),
+        ("list_learn_videos", json!({})),
+        (
+            "save_learn_video",
+            json!({"url": "https://youtu.be/abcdefghijk", "kind": "set", "topic": "house", "title": "Mix", "notes": "First track", "chapters": [{"start": 0, "title": "Opening"}]}),
+        ),
+        (
+            "update_learn_video",
+            json!({"video_id": "abcdefghijk", "status": "watching", "notes": "Good", "position": 20, "topic": "house"}),
+        ),
+        ("remove_learn_video", json!({"video_id": "abcdefghijk"})),
+        (
+            "decompose_mix",
+            json!({"video_id": "abcdefghijk", "audio_path": "mix.wav"}),
+        ),
+        ("get_mix_decomposition", json!({"video_id": "abcdefghijk"})),
+        (
+            "match_audio_library",
+            json!({"path": "mix.wav", "start_sec": 0, "duration_sec": 5, "limit": 2}),
+        ),
+        (
+            "send_mix_to_set",
+            json!({"video_id": "abcdefghijk", "set_name": "Mix", "set_id": "set-1"}),
+        ),
+    ];
+    assert_eq!(tools.len(), cases.len());
+    for (name, arguments) in cases {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert!(!tool["description"].as_str().unwrap().is_empty());
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        let properties = schema["properties"].as_object().unwrap();
+        assert!(!properties.contains_key("action"));
+        assert_eq!(
+            properties.len(),
+            arguments.as_object().unwrap().len(),
+            "{name}"
+        );
+        assert_schema_refs_resolve(schema, schema);
+
+        let mut tagged = arguments;
+        tagged["action"] = json!(name);
+        let action: Action = serde_json::from_value(tagged.clone())?;
+        assert_eq!(serde_json::to_value(action)?["action"], name);
+        let required = schema["required"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assert!(
+            required
+                .iter()
+                .all(|field| properties.contains_key(field.as_str().unwrap()))
+        );
+        for field in properties.keys() {
+            let mut invalid = tagged.clone();
+            assert!(
+                invalid.as_object_mut().unwrap().remove(field).is_some(),
+                "{name}: {field}"
+            );
+            assert_eq!(
+                serde_json::from_value::<Action>(invalid.clone()).is_err(),
+                required.iter().any(|required| required == field),
+                "{name}: {field}",
+            );
+            invalid[field] = json!({"invalid": true});
+            assert!(
+                serde_json::from_value::<Action>(invalid).is_err(),
+                "{name}: {field}"
+            );
+        }
+    }
 
     let result = rpc(&server, "tools/call", json!({ "name": "library_summary" }))?;
     assert_eq!(
@@ -160,16 +250,27 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
         json!({ "name": "select_track", "arguments": { "track": "x" } }),
     )?;
     assert_eq!(invalid["error"]["code"], -32602);
-    let forbidden = rpc(&server, "tools/call", json!({ "name": "apply_fs" }))?;
-    assert_eq!(forbidden["error"]["code"], -32602);
+    for name in [
+        "apply_rekordbox",
+        "apply_fs",
+        "delete_files",
+        "stage_deletes",
+    ] {
+        assert!(tools.iter().all(|tool| tool["name"] != name));
+        let forbidden = rpc(&server, "tools/call", json!({ "name": name }))?;
+        assert_eq!(forbidden["error"]["code"], -32602);
+    }
 
     let listed = rpc(&server, "resources/list", Value::Null)?;
     let resources = listed["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 3);
+    assert_eq!(resources.len(), 6);
     for uri in [
         "headroom://library",
         "headroom://sets",
         "headroom://set/active",
+        "headroom://live",
+        "headroom://attempts",
+        "headroom://learn",
     ] {
         assert!(resources.iter().any(|resource| resource["uri"] == uri));
         let read = rpc(&server, "resources/read", json!({ "uri": uri }))?;
@@ -180,13 +281,37 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
         match uri {
             "headroom://library" => assert_eq!(value["track_count"], 0),
             "headroom://sets" => assert_eq!(value[0]["name"], "My first set"),
-            _ => {
+            "headroom://set/active" => {
                 assert_eq!(value["draft"]["name"], "My first set");
                 assert_eq!(value["gaps"], json!([]));
             }
+            "headroom://live" => assert_eq!(value, json!({"available": false})),
+            "headroom://attempts" => assert_eq!(value, json!([])),
+            "headroom://learn" => assert_eq!(value, json!({"videos": [], "decompositions": []})),
+            _ => unreachable!(),
         }
     }
     Ok(())
+}
+
+fn assert_schema_refs_resolve(schema: &Value, item: &Value) {
+    match item {
+        Value::Object(fields) => {
+            if let Some(reference) = fields.get("$ref") {
+                let pointer = reference.as_str().unwrap().strip_prefix('#').unwrap();
+                assert!(schema.pointer(pointer).is_some(), "{pointer}");
+            }
+            for value in fields.values() {
+                assert_schema_refs_resolve(schema, value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_schema_refs_resolve(schema, item);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
@@ -194,7 +319,7 @@ fn http_rejects_missing_and_invalid_tokens_on_every_route() -> Result<()> {
     let server = headless()?;
     assert_eq!(server.addr.ip(), Ipv4Addr::LOCALHOST);
     assert_eq!(Uuid::parse_str(&server.token)?.get_version_num(), 4);
-    for path in ["/mcp", "/ipc/ui", "/ipc/invalidate"] {
+    for path in ["/mcp", "/ipc/ui", "/ipc/invalidate", "/ipc/live"] {
         for token in [None, Some("wrong-token")] {
             let (status, body) = post(&server, path, token, Value::Null)?;
             assert_eq!(status, 401);
@@ -208,6 +333,7 @@ fn http_rejects_missing_and_invalid_tokens_on_every_route() -> Result<()> {
 struct Gui {
     commands: Mutex<Vec<UiCommand>>,
     invalidation: Mutex<Vec<Invalidation>>,
+    live: Option<Value>,
 }
 
 impl UiControl for Gui {
@@ -220,6 +346,12 @@ impl UiControl for Gui {
 impl Invalidator for Gui {
     fn invalidate(&self, scopes: &[Invalidation]) {
         self.invalidation.lock().unwrap().extend_from_slice(scopes);
+    }
+}
+
+impl LiveStateReader for Gui {
+    fn read(&self) -> Option<Value> {
+        self.live.clone()
     }
 }
 
@@ -239,13 +371,48 @@ fn bridge_forwards_to_live_gui_and_falls_back_headless() -> Result<()> {
     let (ui, invalidator) = connect_gui_bridge(path);
     assert!(!ui.send(UiCommand::PreviewPause));
 
-    let gui = Arc::new(Gui::default());
-    let server = serve_http(Arc::new(Dispatcher::new(
-        Arc::new(Backend::open_in(path.to_path_buf())?),
-        gui.clone(),
-        gui.clone(),
+    let live = json!({
+        "available": true,
+        "decks": [{"deck": 1, "playing": true}, {"deck": 2, "playing": false}],
+        "controller": {"name": "DDJ-FLX4"},
+    });
+    let gui = Arc::new(Gui {
+        live: Some(live.clone()),
+        ..Gui::default()
+    });
+    let stdio_dispatcher = Arc::new(Dispatcher::new(
+        Arc::new(Backend::open_in_memory()?),
+        ui.clone(),
+        invalidator.clone(),
         Arc::new(NoopAnalysis),
-    )))?;
+    ));
+    let stdio_handler = server::Headroom {
+        dispatcher: stdio_dispatcher,
+    };
+    let read_live = || -> Result<Value> {
+        let result =
+            stdio_handler.run_tool(serde_json::from_value(json!({"name": "live_status"}))?)?;
+        Ok(result.structured_content.unwrap()["data"].clone())
+    };
+    assert_eq!(read_live()?, json!({"available": false}));
+    let server = serve_http(Arc::new(
+        Dispatcher::new(
+            Arc::new(Backend::open_in(path.to_path_buf())?),
+            gui.clone(),
+            gui.clone(),
+            Arc::new(NoopAnalysis),
+        )
+        .with_live_state(gui.clone()),
+    ))?;
+    assert_eq!(read_live()?, live);
+    assert_eq!(IpcUiBridge::new(path).read(), Some(live.clone()));
+    let resource = stdio_handler.resource("headroom://live".into())?;
+    let contents = serde_json::to_value(resource)?;
+    assert_eq!(
+        serde_json::from_str::<Value>(contents["contents"][0]["text"].as_str().unwrap())?,
+        live
+    );
+
     let endpoint = std::fs::read(&discovery)?;
     let command = UiCommand::ShowTab { tab: Tab::Set };
     assert!(ui.send(command.clone()));
@@ -262,8 +429,196 @@ fn bridge_forwards_to_live_gui_and_falls_back_headless() -> Result<()> {
     assert!(TcpStream::connect(addr).is_err());
     std::fs::write(&discovery, endpoint)?;
     assert!(!ui.send(UiCommand::PreviewPause));
+    assert_eq!(read_live()?, json!({"available": false}));
     invalidator.invalidate(&[Invalidation::Library]);
     assert_eq!(gui.commands.lock().unwrap().len(), 1);
     assert_eq!(gui.invalidation.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+fn call_tool(server: &HttpServer, name: &str, arguments: Value) -> Result<Value> {
+    let response = rpc(
+        server,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )?;
+    assert!(response.get("error").is_none(), "{response}");
+    Ok(response["result"].clone())
+}
+
+#[test]
+fn live_tools_dispatch_to_gui_and_reject_invalid_arguments() -> Result<()> {
+    let backend = Arc::new(Backend::open_in_memory()?);
+    let from = backend.register_audio_file(Path::new("From.wav"))?;
+    let to = backend.register_audio_file(Path::new("To.wav"))?;
+    let live = json!({"available": true, "decks": [{"deck": 1}, {"deck": 2}]});
+    let gui = Arc::new(Gui {
+        live: Some(live.clone()),
+        ..Gui::default()
+    });
+    let server = serve_http(Arc::new(
+        Dispatcher::new(backend, gui.clone(), gui.clone(), Arc::new(NoopAnalysis))
+            .with_live_state(gui.clone()),
+    ))?;
+    assert_eq!(
+        call_tool(&server, "live_status", json!({}))?["structuredContent"]["data"],
+        live
+    );
+
+    for (name, arguments) in [
+        (
+            "deck_load",
+            json!({"deck": 1, "track": from, "cue_sec": 3.5}),
+        ),
+        (
+            "deck_transport",
+            json!({"deck": 2, "playing": true, "cue": false, "seek_sec": 4.0, "jump_bars": -8}),
+        ),
+        (
+            "deck_controls",
+            json!({"deck": 1, "eq_low": 0.0, "eq_mid": 0.5, "eq_high": 1.0, "cfx": 0.5, "fader": 1.0, "echo": true, "loop_bars": 4, "loop_active": true, "sync": false}),
+        ),
+        ("crossfader", json!({"value": 0.5})),
+        (
+            "headphone_cue",
+            json!({"deck": 2, "enabled": true, "mix": 0.5}),
+        ),
+        (
+            "start_drill",
+            json!({"from_track": from, "to_track": to, "bars": 8, "preset": "bass-swap", "mode": "run_through"}),
+        ),
+    ] {
+        let result = call_tool(&server, name, arguments.clone())?;
+        let outcome = &result["structuredContent"];
+        assert_eq!(outcome["ui_dispatched"], true, "{name}: {result}");
+        assert_eq!(outcome["data"], arguments, "{name}");
+    }
+
+    for (name, arguments, error) in [
+        (
+            "deck_load",
+            json!({"deck": 0, "track": from}),
+            "deck must be 1 or 2",
+        ),
+        ("deck_transport", json!({"deck": 3}), "deck must be 1 or 2"),
+        (
+            "deck_controls",
+            json!({"deck": 1, "eq_low": 2}),
+            "eq_low must be between 0 and 1",
+        ),
+        (
+            "crossfader",
+            json!({"value": -0.1}),
+            "value must be between 0 and 1",
+        ),
+        (
+            "headphone_cue",
+            json!({"deck": 1, "enabled": true, "mix": 1.1}),
+            "mix must be between 0 and 1",
+        ),
+        (
+            "start_drill",
+            json!({"from_track": from, "to_track": to, "bars": 0}),
+            "bars must be between 1 and 64",
+        ),
+    ] {
+        let result = call_tool(&server, name, arguments)?;
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert_eq!(result["content"][0]["text"], error);
+    }
+
+    assert_eq!(
+        serde_json::to_value(&*gui.commands.lock().unwrap())?,
+        json!([
+            {"command": "deck_load", "deck": 1, "track": from, "cue_sec": 3.5},
+            {"command": "deck_transport", "deck": 2, "playing": true, "cue": false, "seek_sec": 4.0, "jump_bars": -8},
+            {"command": "deck_controls", "deck": 1, "eq_low": 0.0, "eq_mid": 0.5, "eq_high": 1.0, "cfx": 0.5, "fader": 1.0, "echo": true, "loop_bars": 4, "loop_active": true, "sync": false},
+            {"command": "crossfader", "value": 0.5},
+            {"command": "headphone_cue", "deck": 2, "enabled": true, "mix": 0.5},
+            {"command": "start_drill", "from_track": from, "to_track": to, "bars": 8, "preset": "bass-swap", "mode": "run_through"},
+            {"command": "show_tab", "tab": "practise"},
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn practice_and_learn_tools_return_reads_and_validation_errors() -> Result<()> {
+    let server = headless()?;
+    let temp = TempDir(std::env::temp_dir().join(format!("headroom-match-{}", Uuid::new_v4())));
+    std::fs::create_dir(&temp.0)?;
+    let path = temp.0.join("mix.wav");
+    let sample_rate = 22_050u32;
+    let data_len = sample_rate * 4 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + data_len).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(sample_rate.to_le_bytes());
+    wav.extend((sample_rate * 2).to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(data_len.to_le_bytes());
+    wav.resize(wav.len() + data_len as usize, 0);
+    std::fs::write(&path, wav)?;
+
+    for (name, arguments, expected) in [
+        ("list_attempts", json!({"limit": 2}), json!([])),
+        ("list_learn_videos", json!({}), json!([])),
+        (
+            "get_mix_decomposition",
+            json!({"video_id": "mix"}),
+            json!({"video_id": "mix", "segments": []}),
+        ),
+        (
+            "match_audio_library",
+            json!({"path": path, "start_sec": 0, "duration_sec": 4, "limit": 2}),
+            json!([]),
+        ),
+    ] {
+        let result = call_tool(&server, name, arguments)?;
+        assert_eq!(
+            result["structuredContent"]["data"], expected,
+            "{name}: {result}"
+        );
+    }
+
+    for (name, arguments, error) in [
+        (
+            "get_attempt",
+            json!({"attempt_id": -1}),
+            "Attempt not found",
+        ),
+        (
+            "record_attempt",
+            json!({"mode": "unknown", "events": []}),
+            "Invalid attempt mode",
+        ),
+        (
+            "review_attempt",
+            json!({"attempt_id": -1, "rating": "unknown"}),
+            "Invalid attempt rating",
+        ),
+        (
+            "save_learn_video",
+            json!({"url": ""}),
+            "url must not be empty",
+        ),
+        (
+            "update_learn_video",
+            json!({"video_id": "mix", "status": "unknown"}),
+            "Invalid Learn status",
+        ),
+        (
+            "match_audio_library",
+            json!({"path": ""}),
+            "path must not be empty",
+        ),
+    ] {
+        let result = call_tool(&server, name, arguments)?;
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert_eq!(result["content"][0]["text"], error);
+    }
     Ok(())
 }

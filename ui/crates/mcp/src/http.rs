@@ -266,6 +266,7 @@ fn route(server: &Headroom, request: Request) -> Response {
             Ok(command) => Response::json("200 OK", server.dispatcher.send_ui(command)),
             Err(_) => Response::bad_request(),
         },
+        "/ipc/live" => Response::json("200 OK", server.dispatcher.live_state()),
         "/ipc/invalidate" => match serde_json::from_slice::<Vec<Invalidation>>(&request.body) {
             Ok(scopes) => {
                 server.dispatcher.invalidate(&scopes);

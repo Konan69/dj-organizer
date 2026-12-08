@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use actions::{Invalidation, Invalidator, LiveStateReader, UiCommand, UiControl};
 use anyhow::Result;
-use actions::{Invalidation, Invalidator, UiCommand, UiControl};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 const DISCOVERY_FILE: &str = "gui-ipc.json";
 const GUI_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -75,9 +77,13 @@ impl IpcUiBridge {
         }
     }
 
-    fn post<T: Serialize + ?Sized>(&self, path: &str, value: &T) -> Result<bool> {
+    fn post<T: Serialize + ?Sized, R: DeserializeOwned>(
+        &self,
+        path: &str,
+        value: &T,
+    ) -> Result<Option<R>> {
         let Some(Endpoint { addr, token }) = read_endpoint(&self.path) else {
-            return Ok(false);
+            return Ok(None);
         };
         let body = serde_json::to_vec(value)?;
         let mut stream = TcpStream::connect_timeout(&addr, GUI_REPLY_TIMEOUT)?;
@@ -90,16 +96,16 @@ impl IpcUiBridge {
         )?;
         stream.write_all(&body)?;
 
-        let mut response = BufReader::new(stream.take(4096));
+        let mut response = BufReader::new(stream.take(2 * 1024 * 1024));
         let mut line = String::new();
         response.read_line(&mut line)?;
         if !line.starts_with("HTTP/1.1 200 ") {
-            return Ok(false);
+            return Ok(None);
         }
         loop {
             line.clear();
             if response.read_line(&mut line)? == 0 {
-                return Ok(false);
+                return Ok(None);
             }
             if line == "\r\n" {
                 break;
@@ -111,13 +117,26 @@ impl IpcUiBridge {
 
 impl UiControl for IpcUiBridge {
     fn send(&self, command: UiCommand) -> bool {
-        self.post("/ipc/ui", &command).unwrap_or(false)
+        self.post("/ipc/ui", &command)
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    fn live_state(&self) -> Option<Value> {
+        self.read()
+    }
+}
+
+impl LiveStateReader for IpcUiBridge {
+    fn read(&self) -> Option<Value> {
+        self.post("/ipc/live", &()).ok().flatten()
     }
 }
 
 impl Invalidator for IpcUiBridge {
     fn invalidate(&self, scopes: &[Invalidation]) {
-        let _ = self.post("/ipc/invalidate", scopes);
+        let _ = self.post::<_, bool>("/ipc/invalidate", scopes);
     }
 }
 

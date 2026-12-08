@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 const LIBRARY: &str = "headroom://library";
 const SETS: &str = "headroom://sets";
 const ACTIVE_SET: &str = "headroom://set/active";
+const LIVE: &str = "headroom://live";
+const ATTEMPTS: &str = "headroom://attempts";
+const LEARN: &str = "headroom://learn";
 
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let schema = schemars::schema_for!(Action).to_value();
@@ -84,6 +87,9 @@ impl Headroom {
                 (LIBRARY, "Library summary"),
                 (SETS, "Saved sets"),
                 (ACTIVE_SET, "Active set"),
+                (LIVE, "Live decks & controller"),
+                (ATTEMPTS, "Recent practice takes"),
+                (LEARN, "Saved mixes and decompositions"),
             ]
             .into_iter()
             .map(|(uri, name)| Resource::new(uri, name).with_mime_type("application/json"))
@@ -106,6 +112,17 @@ impl Headroom {
                 let set_id = draft["set_id"].as_str().map(str::to_owned);
                 let gaps = read(Action::SetGaps { set_id })?;
                 json!({ "draft": draft, "gaps": gaps })
+            }
+            LIVE => read(Action::LiveStatus)?,
+            ATTEMPTS => read(Action::ListAttempts { limit: Some(20) })?,
+            LEARN => {
+                let videos = read(Action::ListLearnVideos)?;
+                let decompositions = self
+                    .dispatcher
+                    .backend()
+                    .list_mix_decompositions()
+                    .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                json!({ "videos": videos, "decompositions": decompositions })
             }
             _ => {
                 return Err(ErrorData::resource_not_found(

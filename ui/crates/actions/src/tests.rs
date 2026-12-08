@@ -267,3 +267,188 @@ fn destructive_external_actions_cannot_be_deserialized() {
         assert!(serde_json::from_value::<Action>(json!({ "action": name })).is_err());
     }
 }
+
+#[test]
+fn live_dispatch_checks_decks_tracks_and_levels() -> Result<()> {
+    let backend = Arc::new(Backend::open_in_memory()?);
+    let recorded = Arc::new(Recorder::default());
+    let dispatch = Dispatcher::new(
+        backend.clone(),
+        recorded.clone(),
+        recorded.clone(),
+        recorded.clone(),
+    );
+    let from = backend.register_audio_file(Path::new("From.wav"))?;
+    let to = backend.register_audio_file(Path::new("To.wav"))?;
+    assert_eq!(
+        dispatch.dispatch(Action::LiveStatus)?.data,
+        json!({"available": false})
+    );
+
+    let cases = [
+        (
+            json!({"action": "deck_load", "deck": 0, "track": from}),
+            "deck must be 1 or 2",
+        ),
+        (
+            json!({"action": "deck_load", "deck": 1, "track": -1}),
+            "Track not found",
+        ),
+        (
+            json!({"action": "deck_transport", "deck": 3}),
+            "deck must be 1 or 2",
+        ),
+        (
+            json!({"action": "deck_controls", "deck": 0}),
+            "deck must be 1 or 2",
+        ),
+        (
+            json!({"action": "deck_controls", "deck": 1, "loop_bars": 0}),
+            "loop_bars must be at least 1",
+        ),
+        (
+            json!({"action": "crossfader", "value": 1.1}),
+            "value must be between 0 and 1",
+        ),
+        (
+            json!({"action": "headphone_cue", "deck": 3, "enabled": true}),
+            "deck must be 1 or 2",
+        ),
+        (
+            json!({"action": "headphone_cue", "deck": 1, "enabled": true, "mix": -0.1}),
+            "mix must be between 0 and 1",
+        ),
+        (
+            json!({"action": "start_drill", "from_track": from, "to_track": to, "bars": 65}),
+            "bars must be between 1 and 64",
+        ),
+        (
+            json!({"action": "start_drill", "from_track": from, "to_track": to, "mode": "unknown"}),
+            "Invalid attempt mode",
+        ),
+        (
+            json!({"action": "start_drill", "from_track": from, "to_track": -1}),
+            "To track not found",
+        ),
+    ];
+    for (input, error) in cases {
+        assert_eq!(
+            dispatch
+                .dispatch(serde_json::from_value(input)?)
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+    for field in ["eq_low", "eq_mid", "eq_high", "cfx", "fader"] {
+        let mut input = json!({"action": "deck_controls", "deck": 1});
+        input[field] = json!(1.1);
+        assert_eq!(
+            dispatch
+                .dispatch(serde_json::from_value(input)?)
+                .unwrap_err()
+                .to_string(),
+            format!("{field} must be between 0 and 1")
+        );
+    }
+    assert!(recorded.commands.lock().unwrap().is_empty());
+
+    let drill = dispatch.dispatch(Action::StartDrill {
+        from_track: from,
+        to_track: to,
+        bars: None,
+        preset: None,
+        mode: None,
+    })?;
+    assert!(drill.ui_dispatched);
+    assert_eq!(
+        drill.data,
+        json!({
+            "from_track": from, "to_track": to, "bars": 16, "preset": null, "mode": "drill",
+        })
+    );
+    assert_eq!(
+        recorded.commands.lock().unwrap().as_slice(),
+        [
+            UiCommand::StartDrill {
+                from_track: from,
+                to_track: to,
+                bars: 16,
+                preset: None,
+                mode: "drill".into()
+            },
+            UiCommand::ShowTab { tab: Tab::Practise },
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn practice_and_learn_dispatch_validate_before_backend_calls() -> Result<()> {
+    let dispatch = Dispatcher::new(
+        Arc::new(Backend::open_in_memory()?),
+        Arc::new(NoopUi),
+        Arc::new(NoopInvalidator),
+        Arc::new(NoopAnalysis),
+    );
+    for (input, error) in [
+        (
+            json!({"action": "record_attempt", "mode": "bad", "events": []}),
+            "Invalid attempt mode",
+        ),
+        (
+            json!({"action": "review_attempt", "attempt_id": -1, "rating": "bad"}),
+            "Invalid attempt rating",
+        ),
+        (
+            json!({"action": "get_attempt", "attempt_id": -1}),
+            "Attempt not found",
+        ),
+        (
+            json!({"action": "save_learn_video", "url": "  "}),
+            "url must not be empty",
+        ),
+        (
+            json!({"action": "save_learn_video", "url": "mix", "kind": "bad"}),
+            "Invalid Learn kind",
+        ),
+        (
+            json!({"action": "update_learn_video", "video_id": "mix", "status": "bad"}),
+            "Invalid Learn status",
+        ),
+        (
+            json!({"action": "match_audio_library", "path": "  "}),
+            "path must not be empty",
+        ),
+        (
+            json!({"action": "send_mix_to_set", "video_id": "mix"}),
+            "No library tracks matched this mix",
+        ),
+    ] {
+        assert_eq!(
+            dispatch
+                .dispatch(serde_json::from_value(input)?)
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
+    for input in [
+        json!({"action": "list_attempts"}),
+        json!({"action": "list_learn_videos"}),
+    ] {
+        assert_eq!(
+            dispatch.dispatch(serde_json::from_value(input)?)?.data,
+            json!([])
+        );
+    }
+    assert_eq!(
+        dispatch
+            .dispatch(Action::GetMixDecomposition {
+                video_id: "mix".into()
+            })?
+            .data,
+        json!({"video_id": "mix", "segments": []})
+    );
+    Ok(())
+}
