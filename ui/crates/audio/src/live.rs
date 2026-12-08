@@ -140,6 +140,7 @@ struct DeckControl {
     gain: f32,
     track_revision: u64,
     position_revision: u64,
+    hard_seek: bool,
     play_revision: u64,
     pitch: f32,
     held: bool,
@@ -156,6 +157,7 @@ impl Default for DeckControl {
             gain: 1.0,
             track_revision: 0,
             position_revision: 0,
+            hard_seek: false,
             play_revision: 0,
             pitch: 0.0,
             held: false,
@@ -295,6 +297,23 @@ impl LiveDeckEngine {
             state.loop_active = false;
         }
         self.controls.decks[i].position_revision += 1;
+        self.controls.decks[i].hard_seek = true;
+        self.publish();
+    }
+
+    fn nudge_position(&mut self, deck: Deck, delta_sec: f64) {
+        let i = deck.index();
+        let current = self.deck_state(deck);
+        let target = if let Some((start, end)) = current.loop_range.filter(|_| current.loop_active)
+        {
+            let span = (end - start).max(1e-6);
+            start + (current.position_sec + delta_sec - start).rem_euclid(span)
+        } else {
+            (current.position_sec + delta_sec).clamp(0.0, current.duration_sec)
+        };
+        self.controls.snapshot.decks[i].position_sec = target;
+        self.controls.decks[i].position_revision += 1;
+        self.controls.decks[i].hard_seek = false;
         self.publish();
     }
 
@@ -483,10 +502,7 @@ impl LiveDeckEngine {
                 touched,
             } => {
                 let step = if touched { 0.003 } else { 0.0005 };
-                self.seek(
-                    deck,
-                    self.deck_state(deck).position_sec + f64::from(delta) * step,
-                );
+                self.nudge_position(deck, f64::from(delta) * step);
                 None
             }
             LoopIn {

@@ -246,6 +246,7 @@ pub enum Tab {
     Library,
     Set,
     Studio,
+    #[serde(alias = "practice")]
     Practise,
     Perform,
     Learn,
@@ -1101,7 +1102,7 @@ fn manual_video_id(url: &str) -> String {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     let id = match link.split_once('/') {
-        Some(("youtu.be" | "www.youtu.be", path)) => path.split(['?', '#']).next(),
+        Some(("youtu.be" | "www.youtu.be", path)) => path.split(['/', '?', '#']).next(),
         Some(("youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com", path)) => {
             let path = path.split('#').next().unwrap_or_default();
             let (path, query) = path.split_once('?').unwrap_or((path, ""));
@@ -1109,7 +1110,8 @@ fn manual_video_id(url: &str) -> String {
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("v="))
                 .or_else(|| {
-                    let (kind, id) = path.split_once('/')?;
+                    let (kind, rest) = path.split_once('/')?;
+                    let id = rest.split('/').next()?;
                     matches!(kind, "shorts" | "embed" | "live" | "v").then_some(id)
                 })
         }

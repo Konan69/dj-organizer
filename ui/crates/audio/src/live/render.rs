@@ -175,8 +175,10 @@ impl RenderDeck {
         if sought {
             self.progress.frame = deck.position_sec * SAMPLE_RATE;
             self.progress.position_revision = control.position_revision;
-            self.eq.reset_to(eq);
-            self.low_pass = [0.0; 2];
+            if control.hard_seek {
+                self.eq.reset_to(eq);
+                self.low_pass = [0.0; 2];
+            }
         }
         let filter = if (deck.cfx - 0.5).abs() <= 0.5 / 127.0 {
             None
@@ -201,8 +203,8 @@ impl RenderDeck {
             frame = loop_position(frame, range);
             self.progress.frame = frame;
         }
-        let stretch_settings = stretch.then_some((deck.rate, loop_frames));
-        if self.stretch.settings != stretch_settings || sought || control.held {
+        let stretch_settings = stretch.then_some(loop_frames);
+        if self.stretch.settings != stretch_settings || (sought && control.hard_seek) || control.held {
             self.stretch.settings = stretch_settings;
             self.stretch.ready = false;
         }
@@ -288,7 +290,7 @@ const BLOCK: usize = 128;
 
 struct LiveStretch {
     engine: Stretch,
-    settings: Option<(f64, Option<(f64, f64)>)>,
+    settings: Option<Option<(f64, f64)>>,
     ready: bool,
     priming: Vec<f32>,
     input: [f32; BLOCK * 8],

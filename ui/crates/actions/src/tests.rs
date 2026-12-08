@@ -452,3 +452,122 @@ fn practice_and_learn_dispatch_validate_before_backend_calls() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn integrated_attempt_diagnostics_and_mix_to_set_roundtrip() -> Result<()> {
+    let backend = Arc::new(Backend::open_in_memory()?);
+    let recorded = Arc::new(Recorder::default());
+    let dispatch = Dispatcher::new(
+        backend.clone(),
+        recorded.clone(),
+        recorded.clone(),
+        Arc::new(NoopAnalysis),
+    );
+    let track_a = backend.register_audio_file(Path::new("Turn On The Lights.wav"))?;
+    let track_b = backend.register_audio_file(Path::new("Crankdat Flip.wav"))?;
+
+    let attempt = dispatch.dispatch(Action::RecordAttempt {
+        set_id: None,
+        from_track: Some(track_a),
+        to_track: Some(track_b),
+        mode: Some("drill".into()),
+        bpm: Some(128.0),
+        planned_bars: Some(16),
+        events: vec![
+            AttemptEventInput {
+                time_sec: 0.0,
+                bar: Some(1.0),
+                deck: 1,
+                kind: "play".into(),
+                value: 1.0,
+                extra: None,
+            },
+            AttemptEventInput {
+                time_sec: 0.0,
+                bar: Some(1.0),
+                deck: 1,
+                kind: "eq_low".into(),
+                value: 0.55,
+                extra: None,
+            },
+            AttemptEventInput {
+                time_sec: 7.5,
+                bar: Some(5.0),
+                deck: 2,
+                kind: "play".into(),
+                value: 1.0,
+                extra: None,
+            },
+            AttemptEventInput {
+                time_sec: 7.5,
+                bar: Some(5.0),
+                deck: 2,
+                kind: "eq_low".into(),
+                value: 0.55,
+                extra: None,
+            },
+            AttemptEventInput {
+                time_sec: 15.0,
+                bar: Some(9.0),
+                deck: 1,
+                kind: "eq_low".into(),
+                value: 0.1,
+                extra: None,
+            },
+        ],
+        notes: None,
+    })?;
+    let attempt_id = attempt.data["attempt"]["id"].as_i64().unwrap();
+    assert_eq!(attempt.data["diagnostics"]["rating"], "clash");
+    assert_eq!(attempt.data["event_count"], 5);
+    let fetched = dispatch.dispatch(Action::GetAttempt { attempt_id })?;
+    assert_eq!(fetched.data["events"].as_array().unwrap().len(), 5);
+    let reviewed = dispatch.dispatch(Action::ReviewAttempt {
+        attempt_id,
+        rating: Some("needs_work".into()),
+        notes: Some("Cut low on bar 5".into()),
+    })?;
+    assert_eq!(reviewed.data["rating"], "needs_work");
+
+    let saved = dispatch.dispatch(Action::SaveLearnVideo {
+        url: "https://youtu.be/dQw4w9WgXcQ/".into(),
+        kind: Some("set".into()),
+        topic: None,
+        title: Some("Big Bootie Mix Vol. 24".into()),
+        notes: None,
+        chapters: Some(vec![
+            LearnChapterInput {
+                start: 860,
+                title: "Fred again.. - Turn On The Lights".into(),
+            },
+            LearnChapterInput {
+                start: 902,
+                title: "Crankdat - Crankdat Flip".into(),
+            },
+            LearnChapterInput {
+                start: 948,
+                title: "Burna Boy - Last Last".into(),
+            },
+        ]),
+    })?;
+    assert_eq!(saved.data["video"]["video_id"], "dQw4w9WgXcQ");
+    let decomposed = dispatch.dispatch(Action::DecomposeMix {
+        video_id: "dQw4w9WgXcQ".into(),
+        audio_path: None,
+    })?;
+    let segments = decomposed.data["segments"].as_array().unwrap();
+    assert_eq!(segments.len(), 3);
+    assert_eq!(segments[0]["matched_track_id"], track_a);
+    assert_eq!(segments[1]["matched_track_id"], track_b);
+    assert!(segments[2]["matched_track_id"].is_null());
+
+    let sent = dispatch.dispatch(Action::SendMixToSet {
+        video_id: "dQw4w9WgXcQ".into(),
+        set_name: Some("Mix Study".into()),
+        set_id: None,
+    })?;
+    assert_eq!(sent.data["added_tracks"], 2);
+    assert_eq!(sent.data["missing_segments"], 1);
+    assert_eq!(sent.data["draft"]["trackIds"], json!([track_a, track_b]));
+    Ok(())
+}

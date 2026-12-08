@@ -137,9 +137,9 @@ impl Flx4Parser {
                         0x54 => HeadphoneCue { deck, pressed },
                         0x10 => LoopIn { deck, pressed },
                         0x11 => LoopOut { deck, pressed },
-                        0x14 => LoopToggle { deck, pressed },
-                        0x12 if pressed => LoopHalve { deck },
-                        0x13 if pressed => LoopDouble { deck },
+                        0x14 | 0x4d => LoopToggle { deck, pressed },
+                        0x12 | 0x51 if pressed => LoopHalve { deck },
+                        0x13 | 0x53 if pressed => LoopDouble { deck },
                         0x36 => {
                             self.jog_touched[deck.index()] = pressed;
                             JogTouch {

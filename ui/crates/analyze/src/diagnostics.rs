@@ -41,37 +41,49 @@ pub fn analyze_attempt_events(
     planned_bars: u8,
 ) -> AttemptDiagnostics {
     let bar_seconds = 240.0 / bpm;
+    let origin = if events.iter().all(|event| event.bar.is_none())
+        || events
+            .iter()
+            .any(|event| event.bar.is_some_and(|bar| bar < 1.0))
+    {
+        0.0
+    } else {
+        1.0
+    };
     let mut timeline: Vec<_> = events
         .iter()
         .map(|event| {
             let bar = event
                 .bar
-                .or_else(|| (bpm > 0.0).then(|| event.time_sec / bar_seconds));
+                .or_else(|| (bpm > 0.0).then(|| origin + event.time_sec / bar_seconds));
             (bar, event)
         })
         .collect();
     let position = |(bar, event): &(Option<f64>, &AttemptEvent)| bar.unwrap_or(event.time_sec);
     timeline.sort_by(|left, right| position(left).total_cmp(&position(right)));
 
-    let origin = if events.iter().all(|event| event.bar.is_none())
-        || events.iter().any(|event| event.bar == Some(0.0))
-    {
-        0.0
-    } else {
-        1.0
-    };
     let mut decks = [Deck::default(), Deck::default()];
     let mut crossfader = 0.5;
     let mut phase = Average::default();
     let mut entry = None;
     let mut clash_start = None;
-    let mut first_clash = None;
+    let mut primary_clash: Option<(f64, f64)> = None;
     let mut low_clash_bars = 0.0;
     let mut end_bar = origin + f64::from(planned_bars);
     let mut close_clash = |start: f64, end: f64| {
-        if end > start {
-            low_clash_bars += end - start;
-            first_clash.get_or_insert((start, end));
+        let duration = end - start;
+        if duration > 0.0 {
+            low_clash_bars += duration;
+            let replace = match primary_clash {
+                None => true,
+                Some((prev_start, prev_end)) => {
+                    let prev_dur = prev_end - prev_start;
+                    (prev_dur < 0.5 && duration >= 0.5) || duration > prev_dur
+                }
+            };
+            if replace {
+                primary_clash = Some((start, end));
+            }
         }
     };
 
@@ -99,9 +111,11 @@ pub fn analyze_attempt_events(
             }
         }
         let [left, right] = &decks;
+        let xfade_left = ((1.0 - crossfader) * 2.0).clamp(0.0, 1.0);
+        let xfade_right = (crossfader * 2.0).clamp(0.0, 1.0);
         let audible = [
-            left.playing && left.fader * (1.0 - crossfader) > 0.25,
-            right.playing && right.fader * crossfader > 0.25,
+            left.playing && left.fader * xfade_left > 0.25,
+            right.playing && right.fader * xfade_right > 0.25,
         ];
         for &(_, event) in group {
             if matches!(event.kind.as_str(), "gain_db" | "peak_db")
@@ -141,7 +155,7 @@ pub fn analyze_attempt_events(
         .map(|(right, left)| right - left);
 
     let (rating, summary) =
-        if let Some((start, end)) = first_clash.filter(|_| low_clash_bars >= 1.5) {
+        if let Some((start, end)) = primary_clash.filter(|_| low_clash_bars >= 1.5) {
             let start = start.floor() + 1.0 - origin;
             let end = end.ceil() - origin;
             (

@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use backend::Backend;
 use backend::practice::MixSegment;
 
-use crate::match_audio_to_library;
+use crate::decode;
+use crate::match_pcm_to_library;
 
 #[derive(Debug, Clone, Default)]
 pub struct DecomposeOptions {
@@ -38,18 +39,18 @@ pub fn decompose_mix(
         .state()?
         .tracks
         .into_iter()
-        .filter_map(|track| {
-            Some((
-                track.id,
-                normalize(track.title.as_deref()?),
-                normalize(track.artist.as_deref().unwrap_or("")),
-            ))
+        .map(|track| {
+            let title = normalize(track.name());
+            let artist = normalize(track.artist.as_deref().unwrap_or(""));
+            (track.id, title, artist)
         })
         .collect();
-    let audio_path = options
+    let decoded_audio = options
         .audio_path
         .as_deref()
-        .filter(|path| options.use_audio_match && path.is_file());
+        .filter(|path| options.use_audio_match && path.is_file())
+        .map(decode::decode)
+        .transpose()?;
     let mut segments: Vec<MixSegment> = Vec::with_capacity(entries.len());
     for (idx, &(start_sec, label)) in entries.iter().enumerate() {
         let start_sec = start_sec as f64;
@@ -85,10 +86,14 @@ pub fn decompose_mix(
         let mut matched_track_id = text_match.map(|(id, _)| id);
         let mut match_score = text_match.map(|(_, score)| score);
         let mut match_offset_sec = None;
-        if let Some(path) = audio_path {
+        if let Some(pcm) = decoded_audio.as_ref() {
             let duration = end_sec.map_or(20.0, |end| (end - start_sec).min(20.0));
-            if let Some(audio) =
-                match_audio_to_library(backend, path, Some(start_sec), Some(duration), 1)?.pop()
+            let rate = f64::from(pcm.rate);
+            let start = ((start_sec * rate).round() as usize).min(pcm.mono.len());
+            let end = (start + (duration.max(0.0) * rate).round() as usize).min(pcm.mono.len());
+            let slice = &pcm.mono[start..end];
+            if !slice.is_empty()
+                && let Some(audio) = match_pcm_to_library(backend, slice, pcm.rate, 1)?.pop()
                 && audio.score >= 0.75
                 && (matched_track_id == Some(audio.track_id)
                     || match_score.is_none_or(|score| audio.score > score))
@@ -177,10 +182,21 @@ fn similarity(left: &[String], right: &[String]) -> f32 {
     } else {
         (right, left)
     };
-    if long.windows(short.len()).any(|window| window == short) {
-        return 0.9;
+    if short.len() >= 2 && long.windows(short.len()).any(|window| window == short) {
+        return 0.78 + 0.17 * (short.len() as f32 / long.len() as f32);
     }
-    let overlap = short.iter().filter(|word| long.contains(word)).count();
+    let mut used = vec![false; long.len()];
+    let mut overlap = 0usize;
+    for word in short {
+        if let Some(pos) = long
+            .iter()
+            .enumerate()
+            .position(|(idx, candidate)| !used[idx] && candidate == word)
+        {
+            used[pos] = true;
+            overlap += 1;
+        }
+    }
     2.0 * overlap as f32 / (left.len() + right.len()) as f32
 }
 
