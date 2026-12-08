@@ -200,12 +200,12 @@ fn apply_ui_command(s: &mut State, command: UiCommand) {
             s.library.select_track(track, s.data.as_ref(), &s.facts);
         }
         UiCommand::OpenSet { id } => views::set::open_set(s, &id),
-        UiCommand::DeckLoad { .. }
+        cmd @ (UiCommand::DeckLoad { .. }
         | UiCommand::DeckTransport { .. }
         | UiCommand::DeckControls { .. }
         | UiCommand::Crossfader { .. }
         | UiCommand::HeadphoneCue { .. }
-        | UiCommand::StartDrill { .. } => {}
+        | UiCommand::StartDrill { .. }) => views::practise::apply_command(s, cmd),
     }
 }
 
@@ -220,7 +220,10 @@ fn apply_invalidations(s: &mut State, scopes: Vec<Invalidation>) {
                 }
             }
             Invalidation::Analysis { tracks } => s.refresh_analysis(&tracks),
-            Invalidation::Attempts => {}
+            Invalidation::Attempts => {
+                views::practise::refresh_attempts(s);
+                views::learn::refresh_attempts(s);
+            }
             Invalidation::Learn => views::learn::on_open(s),
         }
     }
@@ -356,6 +359,7 @@ impl State {
         self.refresh_facts();
         self.refresh_overviews();
         views::studio::invalidate_analyses(self, tracks);
+        views::practise::invalidate_analyses(self, tracks);
     }
 
     fn install(&mut self, data: LibraryState) {
@@ -397,7 +401,10 @@ fn setup(s: &mut State, wake: Waker) {
         let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer {
             queue: queue.clone(),
         });
-        let dispatcher = Arc::new(Dispatcher::new(backend, ui, invalidator, analysis));
+        let dispatcher = Arc::new(
+            Dispatcher::new(backend, ui, invalidator, analysis)
+                .with_live_state(views::practise::live_state_reader(s)),
+        );
         match mcp::serve_http(dispatcher.clone()) {
             Ok(server) => s.mcp_http = Some(server),
             Err(error) => s.notice = Some(format!("Local MCP server unavailable: {error}")),
@@ -413,6 +420,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     kit::Covers::poll(s);
     let mut changed = s.player.poll(tx);
     changed |= views::studio::poll(s, tx);
+    changed |= views::practise::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
@@ -485,7 +493,7 @@ fn top(s: &State) -> El {
         (Tab::Library, "Library", "library"),
         (Tab::Set, "Set", "playlist"),
         (Tab::Studio, "Studio", "studio"),
-        (Tab::Practise, "Practise", "practise"),
+        (Tab::Practise, "Practice", "practise"),
         (Tab::Perform, "Perform", "perform"),
         (Tab::Learn, "Learn", "learn"),
     ] {
@@ -638,13 +646,30 @@ fn top(s: &State) -> El {
                 ),
         )
         .child(tabs)
-        .child(
-            row()
+        .child({
+            let mut right = row()
                 .grow(1.0)
                 .min_w(0.0)
                 .justify_end()
                 .center_y()
-                .gap(8.0)
+                .gap(10.0);
+            if let Some(secs) = views::practise::recording_secs(s) {
+                let total = secs.max(0.0).floor() as u64;
+                let rec_label = format!("REC {:02}:{:02}", total / 60, total % 60);
+                right = right.child(
+                    text(rec_label)
+                        .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
+                        .color(views::practise::rb_red()),
+                );
+            }
+            if views::practise::flx4_connected(s) {
+                right = right.child(
+                    text("DDJ-FLX4")
+                        .font(TextStyle::new(12.0, 700.0))
+                        .color(views::practise::rb_green()),
+                );
+            }
+            right
                 .child(clickable(
                     row()
                         .h(34.0)
@@ -684,8 +709,8 @@ fn top(s: &State) -> El {
                         s.set_picker = None;
                         s.menu = !s.menu;
                     },
-                )),
-        )
+                ))
+        })
 }
 
 fn set_menu_item(
@@ -966,10 +991,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         shell = shell.child(views::modals::menu(s, &k));
     }
     shell = shell.child(body.grow(1.0).min_h(0.0));
-    if matches!(
-        s.tab,
-        Tab::Library | Tab::Set | Tab::Practise | Tab::Perform
-    ) {
+    if matches!(s.tab, Tab::Library | Tab::Set | Tab::Perform) {
         shell = shell.child(player::view(s, &k));
     }
     if let Some(notice) = &s.notice {

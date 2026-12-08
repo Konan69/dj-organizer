@@ -28,18 +28,20 @@ The DJ plays and an agent works alongside, with full control of the app: everyth
 
 ## Capabilities and Constraints
 
-- Built (prototype, branch `poc/rune-ui`):
-  - YouTube Music discovery, downloads and sync
-  - in-process rekordbox import and Headroom-owned SQLite analysis store: playlists, folders, smart lists, history, My Tags, cues, beatgrids, phrases, waveforms, 3-band EQ curves
-  - saved sets with order, pair notes and rehearsal state
-  - Studio: two-deck audition with volume fades only; EQ is drawn but not applied
-  - Learn: a queue of reference videos
-  - current tabs: Library, Set, Studio, Learn
+- Built on branch `poc/rune-ui`:
+  - YouTube Music discovery, downloads, and sync
+  - in-process rekordbox import and Headroom-owned SQLite analysis store covering playlists, folders, smart lists, history, My Tags, cues, beatgrids, phrases, waveforms, and 3-band EQ curves
+  - local audio analysis engine covering beatgrid, downbeats, phrases, key, loudness, and RGB waveform curves, with automatic dB loudness leveling
+  - saved sets with ordering, pair notes, rehearsal state, gap checks, and next-track suggestions
+  - Studio two-deck audition with real-time 3-band EQ, beat-synced echo DSP, and loudness auto-gain
+  - Practice two-deck FLX4 booth with Pioneer DDJ-FLX4 MIDI input and LED feedback, real-time two-deck audio playback, pure-black RGB stacked waveforms, phrase bars, bar countdown, cue and beat-jump pads, auto-loop controls, take WAV recording, transition diagnostics, and a bottom crate browser
+  - Learn two-column mix and take study view with saved YouTube mixes and tutorials, timestamped mix decomposition cross-referenced against the local library, audio fingerprint matching, send-to-set creation, direct FLX4 deck loading, and recorded take review
+  - typed `Action` dispatcher, in-app command bar with OpenCode integration, and local HTTP and stdio MCP server with live deck state
+  - current tabs: Library, Set, Studio, Practice, Perform, Learn
 - Not built yet:
-  - the embedded agent and its Action enum and MCP server
-  - Headroom's own local GPU/ONNX audio analysis engine (beatgrid, downbeats, phrases, key, loudness, energy)
-  - dB leveling
-  - Studio real-time 3-band EQ and echo audio DSP
+  - stem separation audio DSP (stem mute buttons track deck state, awaiting separation models)
+  - key-shift pitch DSP on live decks
+  - hardware-tested 4-channel split WASAPI routing on Windows
 - rekordbox and the files on disk change only through staged plans the DJ applies. Destructive actions are staged and reversible.
 - Terms: a *phrase* is a span of bars inside a track (intro, up, chorus, down, outro). A *phase* is a stretch of a set. They are different things.
 - Undecided: how phrase-aware prep should work (browsing passages, matching phrase shapes, or timing mixes to phrase changes); the home screen and how present the agent is. The owner left both to design research.

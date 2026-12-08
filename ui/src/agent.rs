@@ -94,7 +94,9 @@ fn parse_tab(name: &str) -> Option<ActionTab> {
         "library" => Some(ActionTab::Library),
         "set" => Some(ActionTab::Set),
         "studio" => Some(ActionTab::Studio),
-        "practise" | "practice" => Some(ActionTab::Practise),
+        "practise" | "practice" => {
+            Some(ActionTab::Practise)
+        }
         "perform" => Some(ActionTab::Perform),
         "learn" => Some(ActionTab::Learn),
         _ => None,
@@ -106,7 +108,7 @@ fn tab_label(tab: ActionTab) -> &'static str {
         ActionTab::Library => "Library",
         ActionTab::Set => "Set",
         ActionTab::Studio => "Studio",
-        ActionTab::Practise => "Practise",
+        ActionTab::Practise => "Practice",
         ActionTab::Perform => "Perform",
         ActionTab::Learn => "Learn",
     }
@@ -251,6 +253,64 @@ fn summarize_outcome(action: &Action, outcome: &ActionOutcome) -> String {
             } else {
                 format!("{} gaps in active set", gaps.len())
             }
+        }
+        Action::DeckLoad { deck, track, .. } => format!("Loaded track {track} on Deck {deck}"),
+        Action::DeckTransport {
+            deck,
+            playing,
+            cue,
+            seek_sec,
+            jump_bars,
+        } => {
+            if let Some(bars) = jump_bars {
+                format!("Jumped Deck {deck} by {bars:+} bars")
+            } else if *cue == Some(true) {
+                format!("Cued Deck {deck}")
+            } else if let Some(true) = playing {
+                format!("Playing Deck {deck}")
+            } else if let Some(false) = playing {
+                format!("Paused Deck {deck}")
+            } else if let Some(sec) = seek_sec {
+                format!("Moved Deck {deck} to {:.1}s", sec)
+            } else {
+                format!("Updated Deck {deck}")
+            }
+        }
+        Action::StartDrill { bars, .. } => {
+            let bars = bars.unwrap_or(16);
+            format!("Loaded {bars}-bar drill on Deck 1 and Deck 2")
+        }
+        Action::RecordAttempt { .. } => outcome.data["diagnostics"]["summary"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "Saved practice take".into(), str::to_owned),
+        Action::DecomposeMix { .. } => {
+            let count = outcome.data["segments"]
+                .as_array()
+                .map_or(0, Vec::len);
+            if count == 0 {
+                "No timestamped tracks found in this mix".into()
+            } else if count == 1 {
+                "Broke down 1 track from this mix".into()
+            } else {
+                format!("Broke down {count} tracks from this mix")
+            }
+        }
+        Action::SendMixToSet { .. } => {
+            let added = outcome.data["added_tracks"].as_u64().unwrap_or(0);
+            let name = outcome.data["draft"]["name"].as_str().unwrap_or("set");
+            if added == 1 {
+                format!("Sent 1 track to {name}")
+            } else {
+                format!("Sent {added} tracks to {name}")
+            }
+        }
+        Action::SaveLearnVideo { .. } => {
+            let title = outcome.data["video"]["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("video");
+            format!("Saved {title}")
         }
         _ => match &outcome.data {
             Value::Null => "Done".into(),
