@@ -1,8 +1,10 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use backend::Backend;
 use backend::practice::MixSegment;
+
+use crate::match_audio_to_library;
 
 #[derive(Debug, Clone, Default)]
 pub struct DecomposeOptions {
@@ -11,9 +13,223 @@ pub struct DecomposeOptions {
 }
 
 pub fn decompose_mix(
-    _backend: &Backend,
-    _video_id: &str,
-    _options: &DecomposeOptions,
+    backend: &Backend,
+    video_id: &str,
+    options: &DecomposeOptions,
 ) -> Result<Vec<MixSegment>> {
-    Ok(Vec::new())
+    let video = backend
+        .learn_queue()?
+        .videos
+        .into_iter()
+        .find(|video| video.video_id == video_id)
+        .with_context(|| format!("Not in the watchlist: {video_id}"))?;
+    let mut entries: Vec<_> = if video.chapters.is_empty() {
+        video.notes.lines().filter_map(timestamped_line).collect()
+    } else {
+        video
+            .chapters
+            .iter()
+            .map(|chapter| (chapter.start, chapter.title.as_str()))
+            .collect()
+    };
+    entries.sort_by_key(|&(start, _)| start);
+
+    let tracks: Vec<_> = backend
+        .state()?
+        .tracks
+        .into_iter()
+        .filter_map(|track| {
+            Some((
+                track.id,
+                normalize(track.title.as_deref()?),
+                normalize(track.artist.as_deref().unwrap_or("")),
+            ))
+        })
+        .collect();
+    let audio_path = options
+        .audio_path
+        .as_deref()
+        .filter(|path| options.use_audio_match && path.is_file());
+    let mut segments: Vec<MixSegment> = Vec::with_capacity(entries.len());
+    for (idx, &(start_sec, label)) in entries.iter().enumerate() {
+        let start_sec = start_sec as f64;
+        let end_sec = entries
+            .get(idx + 1)
+            .map(|entry| entry.0)
+            .or(video.duration)
+            .map(|seconds| seconds as f64)
+            .filter(|end| *end > start_sec);
+        let (artist, title) = track_label(label);
+        let title_tokens = normalize(title);
+        let artist_tokens = normalize(artist);
+        let text_match = tracks
+            .iter()
+            .filter_map(|(id, track_title, track_artist)| {
+                let title_score = similarity(&title_tokens, track_title);
+                if title_score < 0.75 {
+                    return None;
+                }
+                let artist_score = if artist_tokens.is_empty() || track_artist.is_empty() {
+                    0.5
+                } else {
+                    similarity(&artist_tokens, track_artist)
+                };
+                Some((*id, 0.9 * title_score + 0.1 * artist_score))
+            })
+            .max_by(|left, right| {
+                left.1
+                    .total_cmp(&right.1)
+                    .then_with(|| right.0.cmp(&left.0))
+            });
+
+        let mut matched_track_id = text_match.map(|(id, _)| id);
+        let mut match_score = text_match.map(|(_, score)| score);
+        let mut match_offset_sec = None;
+        if let Some(path) = audio_path {
+            let duration = end_sec.map_or(20.0, |end| (end - start_sec).min(20.0));
+            if let Some(audio) =
+                match_audio_to_library(backend, path, Some(start_sec), Some(duration), 1)?.pop()
+                && audio.score >= 0.75
+                && (matched_track_id == Some(audio.track_id)
+                    || match_score.is_none_or(|score| audio.score > score))
+            {
+                matched_track_id = Some(audio.track_id);
+                match_score = Some(match_score.unwrap_or_default().max(audio.score));
+                match_offset_sec = Some(audio.offset_sec);
+            }
+        }
+        let info = matched_track_id
+            .map(|id| backend.track_info(id))
+            .transpose()?
+            .unwrap_or_default();
+        let (kind, bars, note) = segments.last().map_or(("", None, ""), |previous| {
+            transition(previous, info.bpm, info.key.as_deref())
+        });
+        segments.push(MixSegment {
+            idx,
+            start_sec,
+            end_sec,
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            transition_kind: kind.to_owned(),
+            transition_bars: bars,
+            coaching_note: note.to_owned(),
+            matched_track_id,
+            match_score,
+            match_offset_sec,
+            bpm: info.bpm,
+            key_label: info.key,
+        });
+    }
+    backend.replace_mix_decomposition(video_id, &segments)
+}
+
+fn timestamped_line(line: &str) -> Option<(u64, &str)> {
+    let (timestamp, label) = line.trim().split_once(char::is_whitespace)?;
+    let mut parts = timestamp.rsplit(':');
+    let seconds = parts.next()?.parse::<u64>().ok()?;
+    let minutes = parts.next()?.parse::<u64>().ok()?;
+    let hours = parts.next().map(str::parse::<u64>).transpose().ok()?;
+    let label = label.trim();
+    if parts.next().is_some()
+        || seconds >= 60
+        || hours.is_some_and(|_| minutes >= 60)
+        || label.is_empty()
+    {
+        return None;
+    }
+    let start = hours
+        .unwrap_or_default()
+        .checked_mul(3600)?
+        .checked_add(minutes.checked_mul(60)?)?
+        .checked_add(seconds)?;
+    Some((start, label))
+}
+
+fn track_label(label: &str) -> (&str, &str) {
+    for separator in [" - ", " – ", " — "] {
+        if let Some((artist, title)) = label.split_once(separator) {
+            return (artist.trim(), title.trim());
+        }
+    }
+    if let Some((title, artist)) = label.split_once(" by ") {
+        return (artist.trim(), title.trim());
+    }
+    ("", label.trim())
+}
+
+fn normalize(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn similarity(left: &[String], right: &[String]) -> f32 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    if left == right {
+        return 1.0;
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if long.windows(short.len()).any(|window| window == short) {
+        return 0.9;
+    }
+    let overlap = short.iter().filter(|word| long.contains(word)).count();
+    2.0 * overlap as f32 / (left.len() + right.len()) as f32
+}
+
+fn transition(
+    previous: &MixSegment,
+    bpm: Option<f64>,
+    key: Option<&str>,
+) -> (&'static str, Option<u8>, &'static str) {
+    let Some((from, to)) = previous.bpm.zip(bpm) else {
+        return ("", None, "");
+    };
+    if (from - to).abs() >= 6.0 {
+        return (
+            "Tempo bridge",
+            None,
+            "Use a breakdown to move into the new tempo.",
+        );
+    }
+    match previous.key_label.as_deref().zip(key) {
+        Some((from, to)) if compatible_keys(from, to) => (
+            "16-bar bass swap",
+            Some(16),
+            "Bring in the next track with the Low down. Swap the lows on the phrase.",
+        ),
+        Some(_) => (
+            "Echo + cut",
+            None,
+            "Echo out on the last beat and bring the next track in on the one.",
+        ),
+        None => (
+            "8-bar blend",
+            Some(8),
+            "Bring the next track in on the phrase and listen for the swap.",
+        ),
+    }
+}
+
+fn compatible_keys(left: &str, right: &str) -> bool {
+    fn camelot(key: &str) -> Option<(u8, u8)> {
+        let (&mode, digits) = key.as_bytes().split_last()?;
+        let number = std::str::from_utf8(digits).ok()?.parse().ok()?;
+        (matches!(mode, b'A' | b'B') && (1..=12).contains(&number)).then_some((number, mode))
+    }
+    if left == right {
+        return true;
+    }
+    camelot(left)
+        .zip(camelot(right))
+        .is_some_and(|((left, a), (right, b))| {
+            left == right || (a == b && matches!(left.abs_diff(right), 1 | 11))
+        })
 }

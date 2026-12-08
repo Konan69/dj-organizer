@@ -240,3 +240,200 @@ fn queue_prioritizes_and_cancels_without_writing_cancelled_tracks() {
         AnalysisStatus::Missing
     );
 }
+
+#[test]
+fn matches_noisy_excerpt_to_the_correct_library_track_and_offset() -> Result<()> {
+    fn music(track: usize, time: f64) -> f64 {
+        let roots = [
+            [48, 53, 55, 45, 50, 47, 48],
+            [51, 58, 49, 56, 53, 59, 54],
+            [46, 54, 57, 47, 52, 60, 50],
+        ];
+        let beat = time / [0.39, 0.52, 0.61][track];
+        let chord = roots[track][((beat / 3.0) as usize) % 7];
+        let envelope = 0.3 + 0.7 * (-4.0 * beat.fract()).exp();
+        let third = [4, 3, 4][track];
+        [0, third, 7]
+            .into_iter()
+            .map(|interval| {
+                let hz = 440.0 * 2.0_f64.powf(f64::from(chord + interval - 69) / 12.0);
+                let phase = TAU * hz * time;
+                0.16 * (phase.sin() + 0.4 * (2.0 * phase).sin() + 0.2 * (3.0 * phase).sin())
+            })
+            .sum::<f64>()
+            * envelope
+    }
+    let fixture = Fixture::new();
+    let backend = Backend::open_in_memory()?;
+    let ids: Vec<_> = (0..3)
+        .map(|track| {
+            let path = fixture.wav(&format!("Track {}.wav", track + 1), 12, 1, |time| {
+                music(track, time)
+            });
+            backend.register_audio_file(&path)
+        })
+        .collect::<Result<_>>()?;
+    backend.register_audio_file(&fixture.0.join("missing.wav"))?;
+    assert_eq!(index_library_fingerprints(&backend)?, 3);
+    assert_eq!(index_library_fingerprints(&backend)?, 0);
+
+    let rate = 22_050;
+    let start = 4.7;
+    let mut noise = 7u32;
+    let excerpt: Vec<_> = (0..4 * rate)
+        .map(|index| {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            let disturbance = (2.0 * f64::from(noise) / f64::from(u32::MAX) - 1.0) * 0.06;
+            (music(1, start + f64::from(index) / f64::from(rate)) + disturbance) as f32
+        })
+        .collect();
+    let matches = match_pcm_to_library(&backend, &excerpt, rate, 3)?;
+    assert_eq!(matches.len(), 3);
+    assert_eq!(matches[0].track_id, ids[1], "{matches:?}");
+    assert_eq!(matches[0].title, "Track 2");
+    assert!((matches[0].offset_sec - start).abs() < 0.4, "{matches:?}");
+    assert!(matches[0].score > 0.7, "{matches:?}");
+
+    let mix = fixture.wav("mix.wav", 5, 1, |time| {
+        if time < 1.0 {
+            music(0, time)
+        } else {
+            music(1, start + time - 1.0)
+        }
+    });
+    backend.learn_add_manual(
+        "audio-set",
+        "Set",
+        None,
+        Some(5),
+        backend::LearnKind::Set,
+        "0:01 Unknown tune",
+        &[],
+    )?;
+    let segments = decompose_mix(
+        &backend,
+        "audio-set",
+        &DecomposeOptions {
+            audio_path: Some(mix),
+            use_audio_match: true,
+        },
+    )?;
+    assert_eq!(segments[0].matched_track_id, Some(ids[1]));
+    assert!((segments[0].match_offset_sec.unwrap() - start).abs() < 0.4);
+    Ok(())
+}
+
+#[test]
+fn reports_low_clash_and_a_clean_bass_swap() {
+    use backend::practice::{AttemptEvent, AttemptRating};
+
+    let event = |bar: f64, deck, kind: &str, value| AttemptEvent {
+        id: 0,
+        attempt_id: 1,
+        time_sec: (bar - 1.0) * 2.0,
+        bar: Some(bar),
+        deck,
+        kind: kind.into(),
+        value,
+        extra: None,
+    };
+    let mut events = [
+        event(1.0, 1, "play", 1.0),
+        event(1.0, 1, "eq_low", 0.55),
+        event(1.0, 2, "channel_fader", 0.0),
+        event(1.0, 2, "play", 1.0),
+        event(5.0, 2, "eq_low", 0.55),
+        event(5.0, 2, "channel_fader", 1.0),
+        event(9.0, 1, "eq_low", 0.0),
+        event(13.0, 1, "stop", 0.0),
+    ];
+    let clash = analyze_attempt_events(&events, 120.0, 16);
+    assert_eq!(clash.rating, AttemptRating::Clash);
+    assert!((clash.low_clash_bars - 4.0).abs() < 0.01);
+    assert_eq!(
+        clash.summary,
+        "Low clash on bars 5–8. Cut Deck 1 Low at bar 5."
+    );
+    assert_eq!(clash.entry_bar_offset, Some(0.0));
+
+    events[4].value = 0.0;
+    let mut clean = events.to_vec();
+    clean.push(event(9.0, 2, "eq_low", 0.55));
+    let landed = analyze_attempt_events(&clean, 120.0, 16);
+    assert_eq!(landed.rating, AttemptRating::Landed);
+    assert_eq!(landed.low_clash_bars, 0.0);
+    assert_eq!(landed.summary, "Clean 16-bar swap.");
+}
+
+#[test]
+fn decomposes_saved_chapters_and_timestamped_notes_against_library() -> Result<()> {
+    use backend::{LearnChapter, LearnKind};
+
+    let backend = Backend::open_in_memory()?;
+    let first = backend.register_audio_file(Path::new("/library/Turn On The Lights.wav"))?;
+    let second = backend.register_audio_file(Path::new("/library/Hold On.wav"))?;
+    for (track, bpm, key) in [(first, 126.0, "8A"), (second, 128.0, "9A")] {
+        backend.write_analysis(
+            track,
+            &source(),
+            &AnalysisPayload {
+                bpm: Some(bpm),
+                key: Some(key.into()),
+                ..Default::default()
+            },
+        )?;
+    }
+    let video = backend.learn_add_manual(
+        "set",
+        "Club set",
+        Some("DJ"),
+        Some(360),
+        LearnKind::Set,
+        "0:01 Ignore this while chapters exist",
+        &[
+            LearnChapter {
+                start: 120,
+                title: "Hold On by Artist".into(),
+            },
+            LearnChapter {
+                start: 0,
+                title: "Fred again.. – Turn On The Lights".into(),
+            },
+            LearnChapter {
+                start: 240,
+                title: "Someone — Unreleased Dub".into(),
+            },
+        ],
+    )?;
+    let segments = decompose_mix(&backend, &video.video_id, &DecomposeOptions::default())?;
+    assert_eq!(segments.len(), 3);
+    assert_eq!(segments[0].matched_track_id, Some(first));
+    assert_eq!(segments[0].artist, "Fred again..");
+    assert_eq!(segments[0].end_sec, Some(120.0));
+    assert_eq!(segments[1].matched_track_id, Some(second));
+    assert_eq!(segments[1].bpm, Some(128.0));
+    assert_eq!(segments[1].key_label.as_deref(), Some("9A"));
+    assert_eq!(segments[1].transition_kind, "16-bar bass swap");
+    assert_eq!(segments[1].transition_bars, Some(16));
+    assert_eq!(segments[2].matched_track_id, None);
+    assert_eq!(segments[2].end_sec, Some(360.0));
+    assert_eq!(backend.get_mix_decomposition(&video.video_id)?, segments);
+
+    backend.learn_add_manual(
+        "set",
+        "Club set",
+        None,
+        None,
+        LearnKind::Set,
+        "notes\n14:20 Fred again.. - Turn On The Lights\n01:05:00 Hold On by Artist",
+        &[],
+    )?;
+    let segments = decompose_mix(&backend, "set", &DecomposeOptions::default())?;
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].start_sec, 860.0);
+    assert_eq!(segments[0].matched_track_id, Some(first));
+    assert_eq!(segments[1].start_sec, 3900.0);
+    assert_eq!(segments[1].matched_track_id, Some(second));
+    assert_eq!(backend.get_mix_decomposition("set")?, segments);
+    Ok(())
+}
