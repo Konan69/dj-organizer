@@ -1,21 +1,27 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod keys;
 mod kit;
 mod player;
 mod views;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use actions::{AnalysisEnqueuer, Dispatcher, Invalidation, Invalidator, UiCommand, UiControl};
+use analyze::{AnalysisQueue, Priority as AnalysisPriority, QueueEvent};
 use backend::{Backend, Id, LibraryState, prep::TrackFacts};
+use mcp::HttpServer;
 use player::Preview;
 use rune::{
-    App, AppSpec, Color, Cx, El, TextEdit, TextStyle, Tx, Waker, col, el, oklch, row, text,
+    App, AppSpec, Color, Cx, El, KeyEvent, TextEdit, TextStyle, Tx, Waker, col, el, oklch, row,
+    text,
 };
 use rune_kit::{Button, ButtonVariant, Kit, Placement, TextInput, popover};
 use views::library::Library;
@@ -111,7 +117,106 @@ enum Tab {
     Learn,
 }
 
+impl Tab {
+    fn from_action(tab: actions::Tab) -> Self {
+        match tab {
+            actions::Tab::Library => Self::Library,
+            actions::Tab::Set => Self::Set,
+            actions::Tab::Studio => Self::Studio,
+            actions::Tab::Practise => Self::Practise,
+            actions::Tab::Perform => Self::Perform,
+            actions::Tab::Learn => Self::Learn,
+        }
+    }
+}
+
+fn switch_tab(s: &mut State, tab: Tab) {
+    s.tab = tab;
+    s.menu = false;
+    s.set_picker = None;
+    s.modal = None;
+    match tab {
+        Tab::Set => views::set::on_open(s),
+        Tab::Studio => views::studio::on_open(s),
+        Tab::Practise => views::practise::on_open(s),
+        Tab::Perform => views::perform::on_open(s),
+        Tab::Learn => views::learn::on_open(s),
+        Tab::Library => {}
+    }
+}
+
 type Update = Box<dyn FnOnce(&mut State) + Send>;
+
+#[derive(Clone)]
+struct UiBridge {
+    tx: Sender<Update>,
+    wake: Waker,
+}
+
+impl UiBridge {
+    fn post(&self, update: impl FnOnce(&mut State) + Send + 'static) -> bool {
+        if self.tx.send(Box::new(update)).is_ok() {
+            (self.wake)();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl UiControl for UiBridge {
+    fn send(&self, command: UiCommand) -> bool {
+        self.post(move |s| apply_ui_command(s, command))
+    }
+}
+
+impl Invalidator for UiBridge {
+    fn invalidate(&self, scopes: &[Invalidation]) {
+        let scopes = scopes.to_vec();
+        self.post(move |s| apply_invalidations(s, scopes));
+    }
+}
+
+struct QueueEnqueuer {
+    queue: Arc<AnalysisQueue>,
+}
+
+impl AnalysisEnqueuer for QueueEnqueuer {
+    fn enqueue(&self, tracks: &[Id]) -> usize {
+        for &track in tracks {
+            self.queue.enqueue(track, AnalysisPriority::Foreground);
+        }
+        tracks.len()
+    }
+}
+
+fn apply_ui_command(s: &mut State, command: UiCommand) {
+    match command {
+        UiCommand::PreviewPlay { track } => s.player.play(track, s.backend.as_deref()),
+        UiCommand::PreviewPause => s.player.pause(),
+        UiCommand::ShowTab { tab } => switch_tab(s, Tab::from_action(tab)),
+        UiCommand::SelectTrack { track } => {
+            switch_tab(s, Tab::Library);
+            s.library.select_track(track, s.data.as_ref(), &s.facts);
+        }
+        UiCommand::OpenSet { id } => views::set::open_set(s, &id),
+    }
+}
+
+fn apply_invalidations(s: &mut State, scopes: Vec<Invalidation>) {
+    for scope in scopes {
+        match scope {
+            Invalidation::Library => s.reload(),
+            Invalidation::Sets => {
+                views::set::on_open(s);
+                if s.tab == Tab::Studio {
+                    views::studio::on_open(s);
+                }
+            }
+            Invalidation::Analysis { tracks } => s.refresh_analysis(&tracks),
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -131,9 +236,15 @@ struct State {
     loading: bool,
     reload_id: u64,
     facts_loading: bool,
+    facts_dirty: bool,
     overviews_loading: bool,
+    overviews_dirty: bool,
     results: Option<(Sender<Update>, Waker)>,
     updates: Option<Receiver<Update>>,
+    analysis_queue: Option<Arc<AnalysisQueue>>,
+    dispatcher: Option<Arc<Dispatcher>>,
+    mcp_http: Option<HttpServer>,
+    agent: agent::AgentState,
     set: views::set::SetState,
     studio: views::studio::StudioState,
     practise: views::practise::PractiseState,
@@ -182,31 +293,61 @@ impl State {
                 Err(error) => s.notice = Some(error),
             }
         });
-        if self.facts.is_empty() && !self.facts_loading {
-            self.facts_loading = true;
-            self.request(Backend::suggestion_model, |s, result| {
-                s.facts_loading = false;
-                if let Ok(facts) = result {
-                    s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
-                    s.refresh_rows();
+        if self.facts.is_empty() {
+            self.refresh_facts();
+        }
+        if self.overviews.is_empty() {
+            self.refresh_overviews();
+        }
+    }
+
+    fn refresh_facts(&mut self) {
+        if self.facts_loading {
+            self.facts_dirty = true;
+            return;
+        }
+        self.facts_loading = true;
+        self.facts_dirty = false;
+        self.request(Backend::suggestion_model, |s, result| {
+            s.facts_loading = false;
+            if let Ok(facts) = result {
+                s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
+                s.refresh_rows();
+            }
+            if s.facts_dirty {
+                s.refresh_facts();
+            }
+        });
+    }
+
+    fn refresh_overviews(&mut self) {
+        if self.overviews_loading {
+            self.overviews_dirty = true;
+            return;
+        }
+        self.overviews_loading = true;
+        self.overviews_dirty = false;
+        self.request(
+            |backend| backend.overview_waveforms(64),
+            |s, result| {
+                s.overviews_loading = false;
+                if let Ok(waves) = result {
+                    s.overviews = waves
+                        .into_iter()
+                        .map(|(id, wave)| (id, Arc::new(wave.rgb)))
+                        .collect();
                 }
-            });
-        }
-        if self.overviews.is_empty() && !self.overviews_loading {
-            self.overviews_loading = true;
-            self.request(
-                |backend| backend.overview_waveforms(64),
-                |s, result| {
-                    s.overviews_loading = false;
-                    if let Ok(waves) = result {
-                        s.overviews = waves
-                            .into_iter()
-                            .map(|(id, wave)| (id, Arc::new(wave.rgb)))
-                            .collect();
-                    }
-                },
-            );
-        }
+                if s.overviews_dirty {
+                    s.refresh_overviews();
+                }
+            },
+        );
+    }
+
+    fn refresh_analysis(&mut self, tracks: &[Id]) {
+        self.refresh_facts();
+        self.refresh_overviews();
+        views::studio::invalidate_analyses(self, tracks);
     }
 
     fn install(&mut self, data: LibraryState) {
@@ -228,16 +369,42 @@ fn setup(s: &mut State, wake: Waker) {
     s.player.waker = Some(wake.clone());
     s.covers.setup(wake.clone());
     let (results, updates) = mpsc::channel();
+    let bridge = UiBridge {
+        tx: results.clone(),
+        wake: wake.clone(),
+    };
     s.results = Some((results, wake));
     s.updates = Some(updates);
+    if let Some(backend) = s.backend.clone() {
+        let queue_bridge = bridge.clone();
+        let queue = Arc::new(AnalysisQueue::start(backend.clone(), move |event| {
+            if let QueueEvent::Finished(report) = event {
+                let track = report.track_id;
+                queue_bridge.post(move |s| s.refresh_analysis(&[track]));
+            }
+        }));
+        let _ = queue.enqueue_missing();
+        let ui: Arc<dyn UiControl> = Arc::new(bridge.clone());
+        let invalidator: Arc<dyn Invalidator> = Arc::new(bridge);
+        let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer {
+            queue: queue.clone(),
+        });
+        let dispatcher = Arc::new(Dispatcher::new(backend, ui, invalidator, analysis));
+        match mcp::serve_http(dispatcher.clone()) {
+            Ok(server) => s.mcp_http = Some(server),
+            Err(error) => s.notice = Some(format!("Local MCP server unavailable: {error}")),
+        }
+        s.analysis_queue = Some(queue);
+        s.dispatcher = Some(dispatcher);
+    }
     s.reload();
     views::set::ensure_loaded(s);
 }
 
-fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     kit::Covers::poll(s);
     let mut changed = s.player.poll(tx);
-    changed |= views::studio::poll(s, now, tx);
+    changed |= views::studio::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
@@ -344,20 +511,7 @@ fn top(s: &State) -> El {
             col().child(label).child(bar),
             title,
             format!("tab-{title}"),
-            move |s| {
-                s.tab = tab;
-                s.menu = false;
-                s.set_picker = None;
-                s.modal = None;
-                match tab {
-                    Tab::Set => views::set::on_open(s),
-                    Tab::Studio => views::studio::on_open(s),
-                    Tab::Practise => views::practise::on_open(s),
-                    Tab::Perform => views::perform::on_open(s),
-                    Tab::Learn => views::learn::on_open(s),
-                    Tab::Library => {}
-                }
-            },
+            move |s| switch_tab(s, tab),
         ));
     }
     let (status, tool, stale) = s
@@ -838,12 +992,116 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .h_full(),
         );
     }
+    if let Some(bar) = agent::view(s, &k) {
+        layer.push(bar);
+    }
     rune_kit::root(shell, layer)
+}
+
+fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    agent::on_key_capture(s, event, tx) || views::library::on_escape(s, event, tx)
+}
+
+fn run_mcp() -> ExitCode {
+    let backend = match Backend::open() {
+        Ok(backend) => Arc::new(backend),
+        Err(error) => {
+            eprintln!("Could not open the library: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (ui, invalidator) = mcp::connect_gui_bridge(backend.data_dir());
+    let queue_invalidator = invalidator.clone();
+    let queue = Arc::new(AnalysisQueue::start(backend.clone(), move |event| {
+        if let QueueEvent::Finished(report) = event {
+            queue_invalidator.invalidate(&[Invalidation::Analysis {
+                tracks: vec![report.track_id],
+            }]);
+        }
+    }));
+    let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer { queue });
+    let dispatcher = Arc::new(Dispatcher::new(backend, ui, invalidator, analysis));
+    match mcp::serve_stdio(dispatcher) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("MCP stdio server failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+enum AnalyzeTarget {
+    File(OsString),
+    Track(Id),
+}
+
+fn run_analyze(args: Vec<OsString>) -> ExitCode {
+    let mut targets = Vec::with_capacity(args.len());
+    for arg in args {
+        if Path::new(&arg).exists() {
+            targets.push(AnalyzeTarget::File(arg));
+        } else if let Some(id) = arg.to_str().and_then(|s| s.parse::<Id>().ok()) {
+            targets.push(AnalyzeTarget::Track(id));
+        } else {
+            eprintln!("Usage: headroom --analyze [path|track-id ...]");
+            return ExitCode::FAILURE;
+        }
+    }
+    let backend = match Backend::open() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("Could not open the library: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result: anyhow::Result<String> = if targets.is_empty() {
+        analyze::analyze_missing(&backend).and_then(|reports| Ok(serde_json::to_string_pretty(&reports)?))
+    } else {
+        let mut reports = Vec::with_capacity(targets.len());
+        for target in targets {
+            let report = match target {
+                AnalyzeTarget::File(path) => analyze::analyze_file_into(&backend, Path::new(&path)),
+                AnalyzeTarget::Track(id) => analyze::analyze_track(&backend, id),
+            };
+            match report {
+                Ok(report) => reports.push(report),
+                Err(error) => {
+                    eprintln!("Analysis failed: {error:#}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        if reports.len() == 1 {
+            serde_json::to_string_pretty(&reports[0]).map_err(Into::into)
+        } else {
+            serde_json::to_string_pretty(&reports).map_err(Into::into)
+        }
+    };
+    match result {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Analysis failed: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref().is_some_and(|arg| arg == "--mcp") {
+        if args.next().is_some() {
+            eprintln!("Usage: headroom --mcp");
+            return ExitCode::FAILURE;
+        }
+        return run_mcp();
+    }
+    if command.as_deref().is_some_and(|arg| arg == "--analyze") {
+        return run_analyze(args.collect());
+    }
     if command
         .as_deref()
         .is_some_and(|arg| arg == "--import-legacy")
@@ -905,7 +1163,7 @@ fn main() -> ExitCode {
             backend: Some(backend),
             ..State::default()
         })
-        .on_key_capture(views::library::on_escape)
+        .on_key_capture(on_key_capture)
         .settle_ready(Duration::from_secs(10), |s| {
             !s.loading
                 && !s.facts_loading

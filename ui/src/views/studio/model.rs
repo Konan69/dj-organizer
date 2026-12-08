@@ -1,13 +1,17 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use backend::Id;
+use audio::{ClipPlan, MixPlan, TransitionPlan};
+pub(super) use backend::analysis::Analysis;
+use backend::loudness_gain::AutoGain;
+use backend::prep::TrackFacts;
+use backend::{Backend, Id};
 pub(super) use backend::prep::{
     Band, Draft, Mode, Point, PointKind, Preset, Rehearsal, Transition as Prep,
 };
-pub(super) use backend::analysis::Analysis;
 use backend::{
-    prep::anchors,
     analysis::{AnalysisBeat, Cue, CueKind},
+    prep::anchors,
 };
 
 use crate::State;
@@ -306,4 +310,86 @@ fn entry_point(analysis: Option<&Analysis>, prep: &Prep, duration: f64) -> (f64,
         }
     }
     (0.0, "Track start".into())
+}
+
+fn tempo_rate(out_bpm: Option<f64>, in_bpm: Option<f64>) -> f64 {
+    let (Some(out_bpm), Some(in_bpm)) = (out_bpm, in_bpm) else {
+        return 1.0;
+    };
+    if !out_bpm.is_finite() || !in_bpm.is_finite() || out_bpm <= 0.0 || in_bpm <= 0.0 {
+        return 1.0;
+    }
+    let mut ratio = out_bpm / in_bpm;
+    if ratio > 1.4 {
+        ratio *= 0.5;
+    } else if ratio < 0.7 {
+        ratio *= 2.0;
+    }
+    ratio.clamp(0.85, 1.15)
+}
+
+pub(super) fn mix_plan(
+    timeline: &Timeline,
+    backend: Option<&Backend>,
+    facts: &HashMap<Id, TrackFacts>,
+    loop_range: Option<(f64, f64)>,
+    auto_gain: bool,
+) -> (MixPlan, Vec<(f64, f64, String)>) {
+    let mut missing = Vec::new();
+    let clips = timeline
+        .clips
+        .iter()
+        .enumerate()
+        .map(|(i, clip)| {
+            let path = match backend.and_then(|b| b.audio_path(clip.id)) {
+                Some(path) => path,
+                None => {
+                    missing.push((clip.start, clip.end, clip.name.clone()));
+                    PathBuf::new()
+                }
+            };
+            let loudness = facts
+                .get(&clip.id)
+                .and_then(|f| f.loudness)
+                .or_else(|| backend.and_then(|b| b.track_loudness(clip.id).ok().flatten()));
+            let rate = if i > 0 && i - 1 < timeline.transitions.len() {
+                tempo_rate(timeline.clips[i - 1].bpm, clip.bpm)
+            } else {
+                1.0
+            };
+            ClipPlan {
+                track: clip.id,
+                path,
+                start: clip.start,
+                end: clip.end,
+                source_start: clip.source_start,
+                rate,
+                bpm: clip.bpm,
+                gain: AutoGain::compute(loudness),
+            }
+        })
+        .collect();
+    let transitions = timeline
+        .transitions
+        .iter()
+        .enumerate()
+        .map(|(i, tr)| TransitionPlan {
+            outgoing: i,
+            incoming: i + 1,
+            start: tr.start,
+            end: tr.end,
+            beat_sec: tr.beat,
+            eq: tr.prep.eq(),
+            fx: tr.prep.fx(),
+        })
+        .collect();
+    (
+        MixPlan {
+            clips,
+            transitions,
+            loop_range,
+            auto_gain,
+        },
+        missing,
+    )
 }

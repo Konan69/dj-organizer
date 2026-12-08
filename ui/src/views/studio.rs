@@ -6,12 +6,15 @@ mod playback;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use rune::{El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use backend::Id;
 
-use crate::{ACCENT, CONTROL, INK, MUTED, RAISED, SURFACE, State, Tab, button, kit};
+use crate::{
+    ACCENT, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab, button,
+    clickable, kit,
+};
 
 use model::{Analysis, Draft, Prep, Timeline, clock};
 use paint::Viewport;
@@ -70,7 +73,7 @@ pub(crate) fn on_open(s: &mut State) {
                 .is_none_or(|old| old.set_id == draft.set_id);
             if !same_set {
                 s.studio.selected = None;
-                s.studio.audition = Audition::default();
+                s.studio.audition.reset();
                 s.studio.zoom = 1.0;
                 s.studio.from = 0.0;
                 s.studio.looping = false;
@@ -140,6 +143,31 @@ fn complete_load(s: &mut State) {
     s.studio.reset_notes();
 }
 
+pub(crate) fn invalidate_analyses(s: &mut State, tracks: &[Id]) {
+    let analyses = Arc::make_mut(&mut s.studio.analyses);
+    if tracks.is_empty() {
+        analyses.clear();
+    } else {
+        for id in tracks {
+            analyses.remove(id);
+        }
+    }
+    if s.tab == Tab::Studio {
+        on_open(s);
+    }
+}
+
+fn sync_audio(s: &mut State) {
+    let loop_range = s.studio.loop_range();
+    s.studio.audition.sync(
+        s.studio.drawing,
+        &s.studio.timeline,
+        loop_range,
+        s.backend.as_deref(),
+        &s.facts,
+    );
+}
+
 pub(crate) fn rebuild(s: &mut State) {
     if s.studio.loading {
         return;
@@ -155,6 +183,7 @@ pub(crate) fn rebuild(s: &mut State) {
         d.looping = false;
     }
     d.audition.time = d.audition.time.min(d.timeline.duration);
+    sync_audio(s);
 }
 
 fn edit_transition(s: &mut State, f: impl FnOnce(&mut Prep)) {
@@ -313,16 +342,17 @@ impl StudioState {
     }
 }
 
-pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let d = &mut s.studio;
+pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if s.tab != Tab::Studio || s.modal.is_some() {
-        return d.audition.pause();
+        return s.studio.audition.pause();
     }
-    if d.audition.playing() {
-        let loop_range = d.loop_range();
-        return d.audition.tick(now, &d.timeline, loop_range, tx);
+    if s.studio
+        .audition
+        .needs_sync(s.studio.drawing, s.studio.loop_range())
+    {
+        sync_audio(s);
     }
-    false
+    s.studio.audition.tick(tx)
 }
 
 pub(crate) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -335,36 +365,39 @@ pub(crate) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return false;
     }
-    let d = &mut s.studio;
     match &event.key {
         Key::Text(key) if key == " " => toggle(s, tx),
-        Key::Left => d.step(false),
-        Key::Right => d.step(true),
-        Key::Text(key) if key.eq_ignore_ascii_case("l") => d.toggle_loop(),
-        Key::Text(key) if key == "+" || key == "=" => d.zoom_center(1.5),
-        Key::Text(key) if key == "-" || key == "_" => d.zoom_center(1.0 / 1.5),
+        Key::Left => s.studio.step(false),
+        Key::Right => s.studio.step(true),
+        Key::Text(key) if key.eq_ignore_ascii_case("l") => s.studio.toggle_loop(),
+        Key::Text(key) if key == "+" || key == "=" => s.studio.zoom_center(1.5),
+        Key::Text(key) if key == "-" || key == "_" => s.studio.zoom_center(1.0 / 1.5),
         Key::Escape => {
-            if d.point_menu.take().is_none() {
-                d.selected = None;
-                d.looping = false;
+            if s.studio.point_menu.take().is_none() {
+                s.studio.selected = None;
+                s.studio.looping = false;
             }
         }
         _ => return false,
+    }
+    if s.studio
+        .audition
+        .needs_sync(s.studio.drawing, s.studio.loop_range())
+    {
+        sync_audio(s);
     }
     true
 }
 
 fn toggle(s: &mut State, tx: &mut Tx) {
-    let waker = s.player.waker.clone();
-    let d = &mut s.studio;
-    if !d.loading && d.timeline.duration > 0.0 && !d.audition.pause() {
-        let loop_range = d.loop_range();
-        d.audition.start(
-            tx.clock(),
-            &d.timeline,
+    if !s.studio.loading && s.studio.timeline.duration > 0.0 && !s.studio.audition.pause() {
+        let loop_range = s.studio.loop_range();
+        s.studio.audition.start(
+            s.studio.drawing,
+            &s.studio.timeline,
             loop_range,
-            waker,
-            s.backend.clone(),
+            s.backend.as_deref(),
+            &s.facts,
             tx,
         );
     }
@@ -641,7 +674,10 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
     let nav = |label, key, next| {
         Button::new(label)
             .disabled(no_transitions)
-            .on_press(move |s: &mut State| s.studio.step(next))
+            .on_press(move |s: &mut State| {
+                s.studio.step(next);
+                sync_audio(s);
+            })
             .build(k)
             .key(key)
     };
@@ -669,7 +705,10 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
         .child(
             Button::new("Loop")
                 .disabled(no_transitions)
-                .on_press(|s: &mut State| s.studio.toggle_loop())
+                .on_press(|s: &mut State| {
+                    s.studio.toggle_loop();
+                    sync_audio(s);
+                })
                 .build(k)
                 .key("studio-loop")
                 .fill(if d.looping {
@@ -678,6 +717,40 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
                     CONTROL
                 }),
         );
+    let gain_label = if !d.audition.auto_gain {
+        "TRIM OFF".to_owned()
+    } else if let Some(gain) = d.audition.active_gain() {
+        gain.format_db()
+    } else {
+        "AUTO".to_owned()
+    };
+    let auto_gain_pill = clickable(
+        el().h(28.0)
+            .px(8.0)
+            .center()
+            .radius(6.0)
+            .fill(if d.audition.auto_gain {
+                CONTROL
+            } else {
+                SURFACE
+            })
+            .border(1.0, if d.audition.auto_gain { HIGHLIGHT } else { LINE })
+            .child(
+                text(gain_label)
+                    .font(TextStyle::new(10.5, 650.0).features("'tnum' 1"))
+                    .color(if d.audition.auto_gain {
+                        SECONDARY
+                    } else {
+                        MUTED
+                    }),
+            ),
+        "Toggle auto-gain leveling",
+        "studio-auto-gain",
+        |s| {
+            s.studio.audition.auto_gain = !s.studio.audition.auto_gain;
+            sync_audio(s);
+        },
+    );
     let active_bars = selected.map_or(16, |i| d.timeline.transitions[i].prep.bars());
     let mut bars = row().gap(2.0).center_y();
     for count in [1, 2, 4, 8, 16, 32] {
@@ -709,6 +782,7 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
                 .justify_end()
                 .center_y()
                 .gap(12.0)
+                .child(auto_gain_pill)
                 .child(bars)
                 .child(
                     text(format!(

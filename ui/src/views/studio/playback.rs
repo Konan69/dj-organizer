@@ -1,202 +1,203 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::time::Duration;
 
-use rune::{Tx, Waker};
-use rune_media::{Player, PlayerState};
-
+use audio::{MixPlan, StudioEngine};
+use backend::loudness_gain::AutoGain;
+use backend::prep::TrackFacts;
 use backend::{Backend, Id};
+use rune::Tx;
 
-use super::model::{Clip, Timeline};
+use super::model::{self, Timeline};
 
-const GAIN_UPDATE: Duration = Duration::from_millis(50);
+const PLAYHEAD_UPDATE: Duration = Duration::from_millis(33);
 
-#[derive(Default)]
+#[derive(PartialEq)]
+struct SyncKey {
+    drawing: u64,
+    loop_range: Option<(f64, f64)>,
+    auto_gain: bool,
+}
+
 pub(super) struct Audition {
     pub time: f64,
     pub issue: Option<String>,
-    decks: [Option<Deck>; 2],
-    ticked_at: Option<f64>,
-    seek_pending: bool,
-    waker: Option<Waker>,
-    backend: Option<Arc<Backend>>,
+    pub auto_gain: bool,
+    engine: Option<StudioEngine>,
+    synced: Option<SyncKey>,
+    missing: Vec<(f64, f64, String)>,
+    clip_gains: Vec<(f64, f64, AutoGain)>,
+    was_playing: bool,
 }
 
-struct Deck {
-    index: usize,
-    id: Id,
-    origin: f64,
-    player: Player,
-}
-
-impl Deck {
-    fn new(index: usize, clip: &Clip, path: PathBuf, waker: Option<&Waker>) -> Self {
-        let player = Player::audio(path);
-        if let Some(waker) = waker {
-            player.set_waker(waker.clone());
-        }
-        player.set_volume(0.0);
-        player.preload();
+impl Default for Audition {
+    fn default() -> Self {
         Self {
-            index,
-            id: clip.id,
-            origin: clip.source_at(0.0),
-            player,
+            time: 0.0,
+            issue: None,
+            auto_gain: true,
+            engine: None,
+            synced: None,
+            missing: Vec::new(),
+            clip_gains: Vec::new(),
+            was_playing: false,
         }
     }
 }
 
 impl Audition {
+    pub fn reset(&mut self) {
+        self.pause();
+        self.time = 0.0;
+        self.issue = None;
+        self.synced = None;
+        self.missing.clear();
+        self.clip_gains.clear();
+        self.was_playing = false;
+        if let Some(engine) = &mut self.engine {
+            engine.load(MixPlan::default());
+        }
+    }
+
     pub fn playing(&self) -> bool {
-        self.ticked_at.is_some()
+        self.engine.as_ref().is_some_and(StudioEngine::playing)
+    }
+
+    pub fn active_gain(&self) -> Option<AutoGain> {
+        self.clip_gains
+            .iter()
+            .find(|(start, end, _)| (*start..*end).contains(&self.time))
+            .map(|(_, _, gain)| *gain)
+    }
+
+    pub fn needs_sync(&self, drawing: u64, loop_range: Option<(f64, f64)>) -> bool {
+        self.synced.as_ref()
+            != Some(&SyncKey {
+                drawing,
+                loop_range,
+                auto_gain: self.auto_gain,
+            })
+    }
+
+    pub fn sync(
+        &mut self,
+        drawing: u64,
+        timeline: &Timeline,
+        loop_range: Option<(f64, f64)>,
+        backend: Option<&Backend>,
+        facts: &HashMap<Id, TrackFacts>,
+    ) {
+        let key = SyncKey {
+            drawing,
+            loop_range,
+            auto_gain: self.auto_gain,
+        };
+        if self.synced.as_ref() == Some(&key) {
+            return;
+        }
+        let (plan, missing) = model::mix_plan(timeline, backend, facts, loop_range, self.auto_gain);
+        self.clip_gains = plan
+            .clips
+            .iter()
+            .map(|clip| (clip.start, clip.end, clip.gain))
+            .collect();
+        self.missing = missing;
+        let was_playing = self.playing();
+        let pos = self.time.clamp(0.0, timeline.duration);
+        self.time = pos;
+        if plan.clips.is_empty() {
+            if let Some(engine) = &mut self.engine {
+                engine.load(plan);
+            }
+            self.was_playing = false;
+        } else {
+            let engine = self.engine.get_or_insert_with(StudioEngine::new);
+            engine.load(plan);
+            if was_playing {
+                engine.play(pos);
+                self.was_playing = true;
+            } else if pos > 0.0 {
+                engine.seek(pos);
+            }
+        }
+        self.synced = Some(key);
     }
 
     pub fn pause(&mut self) -> bool {
-        if self.ticked_at.take().is_none() {
+        let Some(engine) = &mut self.engine else {
+            return false;
+        };
+        if !engine.playing() && !self.was_playing {
             return false;
         }
-        for deck in self.decks.iter().flatten() {
-            deck.player.pause();
-        }
+        self.time = engine.position();
+        engine.pause();
+        self.was_playing = false;
         true
     }
 
     pub fn seek(&mut self, time: f64, timeline: &Timeline) {
         self.time = time.clamp(0.0, timeline.duration);
-        if self.playing() {
-            for deck in self.decks.iter().flatten() {
-                deck.player.pause();
-            }
+        self.issue = None;
+        if let Some(engine) = &mut self.engine {
+            engine.seek(self.time);
         }
-        self.seek_pending = true;
     }
 
     pub fn start(
         &mut self,
-        now: f64,
+        drawing: u64,
         timeline: &Timeline,
         loop_range: Option<(f64, f64)>,
-        waker: Option<Waker>,
-        backend: Option<Arc<Backend>>,
+        backend: Option<&Backend>,
+        facts: &HashMap<Id, TrackFacts>,
         tx: &mut Tx,
     ) {
         self.issue = None;
         if self.time >= timeline.duration {
             self.time = loop_range.map_or(0.0, |range| range.0);
         }
-        self.waker = waker;
-        self.backend = backend;
-        self.ticked_at = Some(now);
-        self.seek_pending = true;
-        self.tick(now, timeline, loop_range, tx);
+        self.sync(drawing, timeline, loop_range, backend, facts);
+        if let Some((_, _, name)) = self
+            .missing
+            .iter()
+            .find(|(start, end, _)| (*start..*end).contains(&self.time))
+        {
+            self.issue = Some(format!("Audio file unavailable for {name}"));
+            return;
+        }
+        if let Some(engine) = &mut self.engine {
+            engine.play(self.time);
+            self.was_playing = true;
+            tx.wake_after(PLAYHEAD_UPDATE);
+        }
     }
 
-    pub fn tick(
-        &mut self,
-        now: f64,
-        timeline: &Timeline,
-        loop_range: Option<(f64, f64)>,
-        tx: &mut Tx,
-    ) -> bool {
-        let Some(previous) = self.ticked_at.replace(now) else {
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        let Some(engine) = &self.engine else {
             return false;
         };
-        let old_time = self.time;
-        let seeking = std::mem::take(&mut self.seek_pending);
-        let waiting = self.decks.iter().flatten().any(|deck| {
-            timeline.clips.get(deck.index).is_some_and(|clip| {
-                clip.id == deck.id
-                    && (clip.start..clip.end).contains(&old_time)
-                    && (deck.player.state() == PlayerState::Loading || deck.player.is_seeking())
-            })
-        });
-        if !seeking && !waiting {
-            self.time += (now - previous).max(0.0);
+        let playing = engine.playing();
+        if !playing && !self.was_playing {
+            return false;
         }
-        let wrapping = loop_range.is_some_and(|(_, end)| self.time >= end);
-        if wrapping {
-            self.time = loop_range.unwrap().0;
-        } else if self.time >= timeline.duration {
-            self.time = timeline.duration;
-            return self.pause();
+        let pos = engine.position();
+        let issue = engine.issue();
+        if playing {
+            tx.wake_after(PLAYHEAD_UPDATE);
         }
-        let crossfade = timeline
-            .transitions
-            .iter()
-            .enumerate()
-            .find(|(_, tr)| (tr.start..tr.end).contains(&self.time));
-
-        for lane in 0..2 {
-            let active = timeline
-                .clips
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.lane == lane && (c.start..c.end).contains(&self.time));
-            let next =
-                timeline.clips.iter().enumerate().find(|(_, c)| {
-                    c.lane == lane && c.start > self.time && c.start - self.time <= 2.0
-                });
-            let slot = &mut self.decks[lane];
-            let Some((index, clip)) = active.or(next) else {
-                *slot = None;
-                continue;
-            };
-            let replaced = slot
-                .as_ref()
-                .is_none_or(|deck| deck.id != clip.id || deck.index != index);
-            if replaced {
-                let path = self
-                    .backend
-                    .as_ref()
-                    .and_then(|backend| backend.audio_path(clip.id));
-                *slot = path.map(|path| Deck::new(index, clip, path, self.waker.as_ref()));
-            }
-            let Some(deck) = slot.as_mut() else {
-                if active.is_some() {
-                    self.issue = Some(format!("Audio file unavailable for {}", clip.name));
-                    return self.pause();
-                }
-                continue;
-            };
-            let player = &deck.player;
-            let shifted = (deck.origin - clip.source_at(0.0)).abs() > 1e-6;
-            deck.origin = clip.source_at(0.0);
-            let sounding = active.is_some();
-            let gain = if !sounding {
-                0.0
-            } else if let Some((out, tr)) =
-                crossfade.filter(|(out, _)| index == *out || index == *out + 1)
-            {
-                let progress = ((self.time - tr.start) / (tr.end - tr.start)).clamp(0.0, 1.0);
-                tr.prep.eq().volume.gain(progress, index != out)
-            } else {
-                1.0
-            };
-            player.set_volume(gain * 0.8);
-            if replaced
-                || shifted
-                || seeking
-                || wrapping
-                || (sounding && !player.is_playing() && player.state() != PlayerState::Ended)
-            {
-                player.seek(
-                    clip.source_at(self.time)
-                        .clamp(clip.source_start, clip.duration),
-                );
-            }
-            if sounding {
-                if let PlayerState::Failed(error) = player.state() {
-                    self.issue = Some(format!("Audio unavailable for {} · {error}", clip.name));
-                    return self.pause();
-                }
-                if !player.is_playing() && player.state() != PlayerState::Ended {
-                    player.play();
-                }
-            } else if player.is_playing() {
-                player.pause();
-            }
+        let changed = (self.time - pos).abs() > 1e-4
+            || (issue.is_some() && self.issue != issue)
+            || self.was_playing != playing;
+        self.time = pos;
+        if let Some(err) = issue {
+            self.issue = Some(
+                self.missing
+                    .iter()
+                    .find(|(start, end, _)| (*start..*end).contains(&pos))
+                    .map_or(err, |(_, _, name)| format!("Audio file unavailable for {name}")),
+            );
         }
-        tx.wake_after(GAIN_UPDATE);
-        self.time != old_time || seeking
+        self.was_playing = playing;
+        changed
     }
 }

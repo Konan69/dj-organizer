@@ -217,6 +217,25 @@ impl Library {
         }
     }
 
+    pub fn select_track(
+        &mut self,
+        id: Id,
+        data: Option<&LibraryState>,
+        facts: &HashMap<Id, TrackFacts>,
+    ) {
+        let key = id.to_string();
+        if !self.rows.iter().any(|(_, row_id)| row_id == &key) {
+            self.collection = Collection::All;
+            self.search = TextEdit::default();
+            self.filters = Filters::default();
+            if let Some(data) = data {
+                self.refresh(data, facts);
+            }
+        }
+        self.table.clear_selection();
+        self.table.select(key);
+    }
+
     pub fn step_track(&self, current: Option<Id>, delta: isize, data: &LibraryState) -> Option<Id> {
         if self.rows.is_empty() {
             return None;
