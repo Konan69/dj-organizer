@@ -14,6 +14,14 @@ pub struct CurvePayload {
     pub data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RekordboxLayers {
+    pub beats: bool,
+    pub phrases: bool,
+    pub key: bool,
+    pub curves: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AnalysisPayload {
     pub duration: Option<f64>,
@@ -156,14 +164,48 @@ impl Backend {
             .optional()?)
     }
 
+    pub fn rekordbox_layers(&self, track: TrackId) -> Result<RekordboxLayers> {
+        let store = self.store.lock().unwrap();
+        let row = store.conn.query_row(
+            "SELECT
+                EXISTS(SELECT 1 FROM beats WHERE track_id=?1 AND source='rekordbox'),
+                EXISTS(SELECT 1 FROM sections WHERE track_id=?1 AND source='rekordbox'),
+                EXISTS(SELECT 1 FROM key_segments WHERE track_id=?1 AND source='rekordbox')
+                    OR EXISTS(SELECT 1 FROM track_info WHERE track_id=?1 AND source='rekordbox' AND key IS NOT NULL AND TRIM(key)!=''),
+                EXISTS(SELECT 1 FROM curves WHERE track_id=?1 AND source='rekordbox' AND kind='low')",
+            [track],
+            |r| {
+                Ok(RekordboxLayers {
+                    beats: r.get(0)?,
+                    phrases: r.get(1)?,
+                    key: r.get(2)?,
+                    curves: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
     pub fn tracks_missing_analysis(&self) -> Result<Vec<TrackId>> {
         let store = self.store.lock().unwrap();
         let mut query = store.conn.prepare(
             "SELECT t.id FROM tracks t
              WHERE t.missing=0
                AND (NOT EXISTS(SELECT 1 FROM beats b WHERE b.track_id=t.id)
-                    OR NOT EXISTS(SELECT 1 FROM loudness l WHERE l.track_id=t.id)
                     OR NOT EXISTS(SELECT 1 FROM curves c WHERE c.track_id=t.id AND c.kind='low'))
+             ORDER BY t.id",
+        )?;
+        Ok(query
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn tracks_missing_loudness(&self) -> Result<Vec<TrackId>> {
+        let store = self.store.lock().unwrap();
+        let mut query = store.conn.prepare(
+            "SELECT t.id FROM tracks t
+             WHERE t.missing=0
+               AND NOT EXISTS(SELECT 1 FROM loudness l WHERE l.track_id=t.id)
              ORDER BY t.id",
         )?;
         Ok(query
@@ -318,6 +360,59 @@ mod tests {
             Some(-0.1)
         );
         assert!(backend.tracks_missing_analysis().unwrap().is_empty());
+        assert!(backend.tracks_missing_loudness().unwrap().is_empty());
+
+        let rb_only: TrackId = {
+            let store = backend.store.lock().unwrap();
+            store
+                .conn
+                .query_row(
+                    "INSERT INTO tracks(path,filename,title,duration,missing)
+                     VALUES('/tmp/rb.wav','rb.wav','RB Track',180.0,0) RETURNING id",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        backend
+            .write_analysis(
+                rb_only,
+                &Source::Rekordbox,
+                &AnalysisPayload {
+                    bpm: Some(128.0),
+                    key: Some("8A".into()),
+                    beats: vec![AnalysisBeat {
+                        time: 0.5,
+                        beat: 1,
+                        bpm: 128.0,
+                    }],
+                    phrases: vec![AnalysisPhrase {
+                        start: 0.0,
+                        end: 32.0,
+                        label: "Intro".into(),
+                        kind: 1,
+                        mood: 1,
+                    }],
+                    curves: vec![CurvePayload {
+                        kind: "low",
+                        rate: Some(150.0),
+                        data: vec![10, 20],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(backend.tracks_missing_analysis().unwrap().is_empty());
+        assert_eq!(backend.tracks_missing_loudness().unwrap(), vec![rb_only]);
+        assert_eq!(
+            backend.rekordbox_layers(rb_only).unwrap(),
+            RekordboxLayers {
+                beats: true,
+                phrases: true,
+                key: true,
+                curves: true,
+            }
+        );
 
         let _ = Path::new(":memory:");
     }

@@ -1,16 +1,29 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use backend::Backend;
 use backend::Id as TrackId;
 
-use crate::{TrackReport, analyze_track_with, source};
+use crate::{TrackReport, analyze_track_with, measure_loudness_track_with, source};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     Background,
     Foreground,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Full,
+    Loudness,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueStatus {
+    pub pending: usize,
+    pub loudness_only: bool,
+    pub active: Option<TrackId>,
 }
 
 #[derive(Debug, Clone)]
@@ -25,29 +38,34 @@ pub enum QueueEvent {
 struct State {
     foreground: VecDeque<TrackId>,
     background: VecDeque<TrackId>,
-    pending: HashSet<TrackId>,
+    pending: HashMap<TrackId, JobKind>,
     active: Option<TrackId>,
     shutdown: bool,
 }
 
 impl State {
-    fn enqueue(&mut self, track: TrackId, priority: Priority) -> bool {
-        if self.active == Some(track) && self.pending.contains(&track) {
+    fn enqueue(&mut self, track: TrackId, priority: Priority, kind: JobKind) -> bool {
+        if self.active == Some(track) && self.pending.contains_key(&track) {
             return false;
         }
-        let inserted = self.pending.insert(track);
-        if inserted {
-            match priority {
-                Priority::Foreground => self.foreground.push_back(track),
-                Priority::Background => self.background.push_back(track),
+        if let Some(existing) = self.pending.get_mut(&track) {
+            if kind == JobKind::Full {
+                *existing = JobKind::Full;
             }
-        } else if priority == Priority::Foreground
-            && let Some(index) = self.background.iter().position(|&id| id == track)
-        {
-            self.background.remove(index);
-            self.foreground.push_back(track);
+            if priority == Priority::Foreground
+                && let Some(index) = self.background.iter().position(|&id| id == track)
+            {
+                self.background.remove(index);
+                self.foreground.push_back(track);
+            }
+            return false;
         }
-        inserted
+        self.pending.insert(track, kind);
+        match priority {
+            Priority::Foreground => self.foreground.push_back(track),
+            Priority::Background => self.background.push_back(track),
+        }
+        true
     }
 }
 
@@ -65,7 +83,7 @@ impl AnalysisQueue {
         let worker = thread::spawn(move || {
             let (mutex, ready) = &*worker_state;
             loop {
-                let track = {
+                let (track, kind) = {
                     let mut state = ready
                         .wait_while(mutex.lock().unwrap(), |state| {
                             !state.shutdown && state.pending.is_empty()
@@ -79,25 +97,32 @@ impl AnalysisQueue {
                         .pop_front()
                         .or_else(|| state.background.pop_front())
                         .unwrap();
+                    let kind = state.pending.get(&track).copied().unwrap_or(JobKind::Full);
                     state.active = Some(track);
-                    track
+                    (track, kind)
                 };
                 on_event(QueueEvent::Started(track));
-                let analyzed = if mutex.lock().unwrap().pending.contains(&track) {
-                    analyze_track_with(&worker_backend, track, |payload| {
-                        if !mutex.lock().unwrap().pending.contains(&track) {
+                let analyzed = if mutex.lock().unwrap().pending.contains_key(&track) {
+                    let commit = |payload: &backend::analysis_write::AnalysisPayload| {
+                        if !mutex.lock().unwrap().pending.contains_key(&track) {
                             return Ok(false);
                         }
                         worker_backend.write_analysis(track, &source(), payload)?;
                         Ok(true)
-                    })
+                    };
+                    match kind {
+                        JobKind::Full => analyze_track_with(&worker_backend, track, commit),
+                        JobKind::Loudness => {
+                            measure_loudness_track_with(&worker_backend, track, commit)
+                        }
+                    }
                 } else {
                     Ok(None)
                 };
                 let was_pending = {
                     let mut state = mutex.lock().unwrap();
                     state.active = None;
-                    state.pending.remove(&track)
+                    state.pending.remove(&track).is_some()
                 };
                 match analyzed {
                     Ok(Some(report)) => on_event(QueueEvent::Finished(report)),
@@ -120,7 +145,22 @@ impl AnalysisQueue {
 
     pub fn enqueue(&self, track: TrackId, priority: Priority) {
         let (mutex, ready) = &*self.shared;
-        if mutex.lock().unwrap().enqueue(track, priority) {
+        if mutex
+            .lock()
+            .unwrap()
+            .enqueue(track, priority, JobKind::Full)
+        {
+            ready.notify_one();
+        }
+    }
+
+    pub fn enqueue_loudness(&self, track: TrackId, priority: Priority) {
+        let (mutex, ready) = &*self.shared;
+        if mutex
+            .lock()
+            .unwrap()
+            .enqueue(track, priority, JobKind::Loudness)
+        {
             ready.notify_one();
         }
     }
@@ -131,7 +171,21 @@ impl AnalysisQueue {
         let mut state = mutex.lock().unwrap();
         let count = missing
             .into_iter()
-            .filter(|&track| state.enqueue(track, Priority::Background))
+            .filter(|&track| state.enqueue(track, Priority::Background, JobKind::Full))
+            .count();
+        if count > 0 {
+            ready.notify_one();
+        }
+        Ok(count)
+    }
+
+    pub fn enqueue_missing_loudness(&self) -> anyhow::Result<usize> {
+        let missing = self.backend.tracks_missing_loudness()?;
+        let (mutex, ready) = &*self.shared;
+        let mut state = mutex.lock().unwrap();
+        let count = missing
+            .into_iter()
+            .filter(|&track| state.enqueue(track, Priority::Background, JobKind::Loudness))
             .count();
         if count > 0 {
             ready.notify_one();
@@ -141,14 +195,33 @@ impl AnalysisQueue {
 
     pub fn cancel(&self, track: TrackId) {
         let mut state = self.shared.0.lock().unwrap();
-        if state.pending.remove(&track) {
+        if state.pending.remove(&track).is_some() {
             state.foreground.retain(|&id| id != track);
             state.background.retain(|&id| id != track);
         }
     }
 
+    pub fn cancel_all(&self) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.pending.clear();
+        state.foreground.clear();
+        state.background.clear();
+    }
+
     pub fn pending(&self) -> usize {
         self.shared.0.lock().unwrap().pending.len()
+    }
+
+    pub fn status(&self) -> QueueStatus {
+        let state = self.shared.0.lock().unwrap();
+        let pending = state.pending.len();
+        let loudness_only =
+            pending > 0 && state.pending.values().all(|&kind| kind == JobKind::Loudness);
+        QueueStatus {
+            pending,
+            loudness_only,
+            active: state.active,
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use backend::Backend;
 use backend::Id as TrackId;
 use backend::analysis::Source;
-use backend::analysis_write::AnalysisPayload;
+use backend::analysis_write::{AnalysisPayload, RekordboxLayers};
 use serde::Serialize;
 
 mod beats;
@@ -26,7 +26,7 @@ pub use fingerprint::{
     AudioMatch, FINGERPRINT_VERSION, compute_fingerprint, compute_fingerprint_pcm,
     index_library_fingerprints, match_audio_to_library, match_pcm_to_library,
 };
-pub use queue::{AnalysisQueue, Priority, QueueEvent};
+pub use queue::{AnalysisQueue, JobKind, Priority, QueueEvent, QueueStatus};
 
 pub const MODEL_VERSION: &str = "1";
 
@@ -90,6 +90,77 @@ pub fn analyze_file(path: &Path, models_dir: &Path) -> Result<Analyzed> {
     })
 }
 
+pub fn measure_loudness_file(path: &Path) -> Result<AnalysisPayload> {
+    let pcm = decode::decode(path).with_context(|| format!("decode {}", path.display()))?;
+    let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
+    let loudness = loudness::measure(&pcm.stereo, pcm.rate)?;
+    Ok(AnalysisPayload {
+        duration: Some(duration),
+        loudness: Some(loudness),
+        ..Default::default()
+    })
+}
+
+pub fn measure_loudness_track(backend: &Backend, track: TrackId) -> Result<TrackReport> {
+    measure_loudness_track_with(backend, track, |payload| {
+        backend.write_analysis(track, &source(), payload)?;
+        Ok(true)
+    })?
+    .context("analysis cancelled")
+}
+
+fn measure_loudness_track_with(
+    backend: &Backend,
+    track: TrackId,
+    commit: impl FnOnce(&AnalysisPayload) -> Result<bool>,
+) -> Result<Option<TrackReport>> {
+    let path = backend
+        .audio_path(track)
+        .with_context(|| format!("audio file unavailable for track {track}"))?;
+    let payload = measure_loudness_file(&path)?;
+    if !commit(&payload)? {
+        return Ok(None);
+    }
+    let loudness = payload.loudness;
+    Ok(Some(TrackReport {
+        track_id: track,
+        path,
+        source: source().as_str().into_owned(),
+        engine: None,
+        duration: payload.duration,
+        bpm: None,
+        key: None,
+        beats: 0,
+        downbeats: 0,
+        phrases: Vec::new(),
+        integrated_lufs: loudness.and_then(|level| level.integrated_lufs),
+        peak_db: loudness.and_then(|level| level.peak_db),
+        curves: Vec::new(),
+        error: None,
+    }))
+}
+
+fn preserve_rekordbox_layers(
+    payload: &mut AnalysisPayload,
+    engine: BeatEngine,
+    existing: RekordboxLayers,
+) {
+    if existing.beats && engine != BeatEngine::BeatThis {
+        payload.beats.clear();
+        payload.bpm = None;
+    }
+    if existing.phrases {
+        payload.phrases.clear();
+    }
+    if existing.key {
+        payload.keys.clear();
+        payload.key = None;
+    }
+    if existing.curves {
+        payload.curves.retain(|curve| curve.kind == "energy");
+    }
+}
+
 pub fn analyze_track(backend: &Backend, track: TrackId) -> Result<TrackReport> {
     analyze_track_with(backend, track, |payload| {
         backend.write_analysis(track, &source(), payload)?;
@@ -106,7 +177,11 @@ fn analyze_track_with(
     let path = backend
         .audio_path(track)
         .with_context(|| format!("audio file unavailable for track {track}"))?;
-    let Analyzed { payload, engine } = analyze_file(&path, &backend.models_dir())?;
+    let Analyzed {
+        mut payload,
+        engine,
+    } = analyze_file(&path, &backend.models_dir())?;
+    preserve_rekordbox_layers(&mut payload, engine, backend.rekordbox_layers(track)?);
     if !commit(&payload)? {
         return Ok(None);
     }

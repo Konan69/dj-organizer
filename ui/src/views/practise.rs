@@ -1487,7 +1487,12 @@ fn mini_wave(overview: Option<Arc<Vec<[u8; 3]>>>) -> El {
     .clip_rounded(2.0)
 }
 
-fn phrase_ribbon(analysis: Option<&Analysis>, duration: f64) -> El {
+fn phrase_ribbon(
+    s: &State,
+    track_id: Option<Id>,
+    analysis: Option<&Analysis>,
+    duration: f64,
+) -> El {
     let mut strip = row().w_full().h(15.0).gap(1.0).fill(rb_black()).pt(1.0);
     if let Some(a) = analysis.filter(|a| !a.phrases.is_empty()) {
         let total = duration.max(a.duration).max(1.0);
@@ -1511,19 +1516,35 @@ fn phrase_ribbon(analysis: Option<&Analysis>, duration: f64) -> El {
             );
         }
     } else {
-        strip = strip.child(
-            row()
-                .grow(1.0)
-                .h(14.0)
-                .pl(4.0)
-                .center_y()
-                .fill(srgb_color(0x1b, 0x1b, 0x22))
-                .child(
-                    text("UNANALYZED")
-                        .font(TextStyle::new(8.5, 600.0))
-                        .color(rb_dim()),
-                ),
-        );
+        let analyzing = track_id.is_some() && s.analysis_status.active == track_id;
+        let label = if analyzing {
+            "ANALYZING..."
+        } else if track_id.is_some() {
+            "UNANALYZED · CLICK TO ANALYZE"
+        } else {
+            "UNANALYZED"
+        };
+        let empty = row()
+            .grow(1.0)
+            .h(14.0)
+            .pl(4.0)
+            .center_y()
+            .fill(srgb_color(0x1b, 0x1b, 0x22))
+            .child(
+                text(label)
+                    .font(TextStyle::new(8.5, 600.0))
+                    .color(if analyzing { rb_blue() } else { rb_dim() }),
+            );
+        let empty = match track_id.filter(|_| !analyzing) {
+            Some(id) => clickable(
+                empty,
+                "Analyze loaded track",
+                format!("analyze-deck-track-{id}"),
+                move |s| s.enqueue_analysis(&[id]),
+            ),
+            None => empty,
+        };
+        strip = strip.child(empty);
     }
     strip
 }
@@ -1825,7 +1846,7 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         .pt(3.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
         .child(overview_wave(analysis.clone(), overview, played_frac, 28.0))
-        .child(phrase_ribbon(analysis.as_deref(), duration));
+        .child(phrase_ribbon(s, track_id, analysis.as_deref(), duration));
 
     let stems_spec: [(&str, Color, Color); 4] = [
         ("VOCAL", srgb_color(0x29, 0x9e, 0x5e), srgb_color(0x54, 0xe0, 0x95)),

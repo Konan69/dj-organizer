@@ -15,7 +15,7 @@ use crate::{
     ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
     WARN, button, clickable, keys, kit, player,
 };
-use backend::{Id, LibraryState, PlaylistKind, Track, prep::TrackFacts};
+use backend::{Id, LibraryState, PlaylistKind, Track, analysis::Source, prep::TrackFacts};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Collection {
@@ -67,6 +67,8 @@ struct Filters {
     duplicates: bool,
     shared: bool,
     staged: bool,
+    unanalyzed: bool,
+    no_loudness: bool,
     quality: Option<bool>,
 }
 
@@ -136,10 +138,18 @@ impl Library {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
+                let fact = facts.get(&t.id);
+                let analyzed = fact.is_some_and(|f| f.beat_source.is_some());
+                let has_loudness = fact
+                    .and_then(|f| f.loudness)
+                    .and_then(|l| l.integrated_lufs)
+                    .is_some();
                 relevant(t)
                     && (!self.filters.duplicates || duplicates.contains(&t.id))
                     && (!self.filters.shared || t.playlists.len() > 1)
                     && (!self.filters.staged || t.pending_delete)
+                    && (!self.filters.unanalyzed || !analyzed)
+                    && (!self.filters.no_loudness || (analyzed && !has_loudness))
                     && self
                         .filters
                         .quality
@@ -192,6 +202,19 @@ impl Library {
                         (bpm.unwrap_or(0.0) * 1000.0) as i64,
                         String::new(),
                     )
+                }
+                "analysis" => {
+                    let rank = match fact.and_then(|f| f.beat_source.as_ref()) {
+                        Some(Source::UserEdit) => 0,
+                        Some(Source::Model(_)) => 1,
+                        Some(Source::Rekordbox) => 2,
+                        None => 3,
+                    };
+                    let has_lufs = fact
+                        .and_then(|f| f.loudness)
+                        .and_then(|l| l.integrated_lufs)
+                        .is_some();
+                    (rank == 3, rank * 2 + i64::from(!has_lufs), String::new())
                 }
                 _ => (
                     false,
@@ -513,6 +536,40 @@ fn track_add(s: &State, track: &Track) -> El {
     }
 }
 
+fn analysis_cell(s: &State, id: Id, facts: Option<&TrackFacts>) -> El {
+    if s.analysis_status.active == Some(id) {
+        return text("Analyzing...")
+            .font(TextStyle::new(12.0, 550.0))
+            .color(ACCENT);
+    }
+    let lufs = facts
+        .and_then(|f| f.loudness)
+        .and_then(|l| l.integrated_lufs);
+    let fmt_with_lufs = |name: &str| match lufs {
+        Some(db) => format!("{name} · {db:.1}"),
+        None => name.to_owned(),
+    };
+    match facts.and_then(|f| f.beat_source.as_ref()) {
+        None => clickable(
+            text("Unanalyzed")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(WARN),
+            "Analyze track",
+            format!("analyze-track-{id}"),
+            move |s| s.enqueue_analysis(&[id]),
+        ),
+        Some(Source::Rekordbox) => text(fmt_with_lufs("Rekordbox"))
+            .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
+            .color(if lufs.is_some() { SECONDARY } else { MUTED }),
+        Some(Source::Model(_)) => text(fmt_with_lufs("Headroom"))
+            .font(TextStyle::new(12.0, 550.0).features("'tnum' 1"))
+            .color(SECONDARY),
+        Some(Source::UserEdit) => text(fmt_with_lufs("Edited"))
+            .font(TextStyle::new(12.0, 550.0).features("'tnum' 1"))
+            .color(ACCENT),
+    }
+}
+
 fn table(s: &State, k: &Kit) -> El {
     let mut style = TableStyle::from_kit(k);
     let compact = s.library.mode == Mode::Compact;
@@ -599,6 +656,13 @@ fn table(s: &State, k: &Kit) -> El {
                 .sortable()
                 .resizable(false),
         )
+        .column(
+            TableColumn::new("analysis", "Analysis")
+                .width(126.0)
+                .align(Align::End)
+                .sortable()
+                .resizable(false),
+        )
         .column(TableColumn::new("add", " ").width(126.0).resizable(false))
         .cell(move |s: &State, i, column| {
             let track = track_at(s, i);
@@ -679,6 +743,7 @@ fn table(s: &State, k: &Kit) -> El {
                         .font(TextStyle::new(14.0, 550.0))
                         .color(INK),
                 ),
+                "analysis" => Cell::el(analysis_cell(s, track.id, facts)),
                 _ => Cell::el(track_add(s, track)),
             }
         })
@@ -1105,15 +1170,34 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         .child(text("/").font(TextStyle::new(11.0, 500.0)).color(MUTED)),
                 ),
         );
+        let unanalyzed_count = data
+            .tracks
+            .iter()
+            .filter(|t| {
+                s.facts
+                    .get(&t.id)
+                    .is_none_or(|f| f.beat_source.is_none())
+            })
+            .count();
+        let no_loudness_count = data
+            .tracks
+            .iter()
+            .filter(|t| {
+                s.facts.get(&t.id).is_some_and(|f| {
+                    f.beat_source.is_some()
+                        && f.loudness.and_then(|l| l.integrated_lufs).is_none()
+                })
+            })
+            .count();
         let f = &s.library.filters;
         let mut pills = row().gap(8.0).center_y().mx(8.0);
-        for (label, key, count, active, toggle) in [
+        let mut pill_specs: Vec<(&str, &str, usize, bool, fn(&mut Filters))> = vec![
             (
                 "Duplicates",
                 "filter-duplicates",
                 data.counts.duplicates,
                 f.duplicates,
-                (|f: &mut Filters| f.duplicates = !f.duplicates) as fn(&mut Filters),
+                |f| f.duplicates = !f.duplicates,
             ),
             ("In 2+ playlists", "filter-shared", 0, f.shared, |f| {
                 f.shared = !f.shared
@@ -1121,7 +1205,26 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             ("Deleting", "filter-deleting", 0, f.staged, |f| {
                 f.staged = !f.staged
             }),
-        ] {
+        ];
+        if unanalyzed_count > 0 || f.unanalyzed {
+            pill_specs.push((
+                "Unanalyzed",
+                "filter-unanalyzed",
+                unanalyzed_count,
+                f.unanalyzed,
+                |f| f.unanalyzed = !f.unanalyzed,
+            ));
+        }
+        if no_loudness_count > 0 || f.no_loudness {
+            pill_specs.push((
+                "No loudness",
+                "filter-no-loudness",
+                no_loudness_count,
+                f.no_loudness,
+                |f| f.no_loudness = !f.no_loudness,
+            ));
+        }
+        for (label, key, count, active, toggle) in pill_specs {
             let fill = if active {
                 ACCENT.alpha(0.16)
             } else {
@@ -1217,7 +1320,13 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .border(1.0, LINE),
             )
             .children(
-                (f.duplicates || f.shared || f.staged || f.quality.is_some()).then(|| {
+                (f.duplicates
+                    || f.shared
+                    || f.staged
+                    || f.unanalyzed
+                    || f.no_loudness
+                    || f.quality.is_some())
+                .then(|| {
                     clickable(
                         row()
                             .h(30.0)
@@ -1299,6 +1408,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 s.library.pick(Picker::Add)
             }));
         if let Collection::Playlist(playlist) = s.library.collection {
+            let remove_ids = selected.clone();
             tools = tools
                 .child(button("Copy to playlist…", "copy-to-playlist", k, |s| {
                     s.library.pick(Picker::Copy)
@@ -1310,7 +1420,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     membership(
                         s,
                         vec![Membership {
-                            ids: selected.clone(),
+                            ids: remove_ids.clone(),
                             playlist,
                             add: false,
                         }],
@@ -1318,6 +1428,26 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     );
                 }));
         }
+        let missing_selected_loudness = selected.iter().any(|id| {
+            s.facts
+                .get(id)
+                .and_then(|f| f.loudness)
+                .and_then(|l| l.integrated_lufs)
+                .is_none()
+        });
+        if missing_selected_loudness {
+            let ids = selected.clone();
+            tools = tools.child(button(
+                "Measure loudness",
+                "measure-selected-loudness",
+                k,
+                move |s| s.enqueue_loudness(&ids),
+            ));
+        }
+        let analyze_ids = selected.clone();
+        tools = tools.child(button("Analyze", "analyze-selected", k, move |s| {
+            s.enqueue_analysis(&analyze_ids)
+        }));
         let restore = s.library.collection == Collection::Pending;
         tools = tools.child(button(
             if restore { "Restore" } else { "Delete" },
@@ -1401,6 +1531,52 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             move |s| s.library.mode = mode,
         ));
     }
+    let missing_loudness = data
+        .tracks
+        .iter()
+        .filter(|t| {
+            s.facts.get(&t.id).is_some_and(|f| {
+                f.beat_source.is_some()
+                    && f.loudness.and_then(|l| l.integrated_lufs).is_none()
+            })
+        })
+        .count();
+    let loudness_action = if s.analysis_status.pending > 0 {
+        let label = if s.analysis_status.loudness_only {
+            format!("Measuring loudness · {} left", s.analysis_status.pending)
+        } else {
+            format!("Analyzing · {} left", s.analysis_status.pending)
+        };
+        Some(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(kit::chip(&label, kit::Tone::Accent))
+                .child(button("Stop", "stop-analysis", k, |s| s.cancel_analysis())),
+        )
+    } else if missing_loudness > 0 {
+        Some(row().center_y().child(clickable(
+            row()
+                .h(32.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .radius(8.0)
+                .fill(RAISED)
+                .border(1.0, LINE)
+                .hover_fill(CONTROL)
+                .child(
+                    text(format!("Measure loudness ({missing_loudness})"))
+                        .font(TextStyle::new(13.0, 550.0))
+                        .color(SECONDARY),
+                ),
+            "Optional: measure LUFS auto-gain without changing rekordbox beatgrids, phrases, key, or cues",
+            "upgrade-library-loudness",
+            |s| s.enqueue_missing_loudness(),
+        )))
+    } else {
+        None
+    };
     let mut main = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1419,6 +1595,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 )
                 .child(text(meta).font(TextStyle::new(14.0, 500.0)).color(MUTED))
                 .child(el().grow(1.0))
+                .children(loudness_action)
                 .child(modes),
         )
         .child(toolbar(s, k, data, s.library.selected(), layer));

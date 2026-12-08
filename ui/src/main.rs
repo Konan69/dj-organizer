@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use actions::{AnalysisEnqueuer, Dispatcher, Invalidation, Invalidator, UiCommand, UiControl};
-use analyze::{AnalysisQueue, Priority as AnalysisPriority, QueueEvent};
+use analyze::{AnalysisQueue, Priority as AnalysisPriority, QueueEvent, QueueStatus};
 use backend::{Backend, Id, LibraryState, prep::TrackFacts};
 use mcp::HttpServer;
 use player::Preview;
@@ -253,6 +253,7 @@ struct State {
     results: Option<(Sender<Update>, Waker)>,
     updates: Option<Receiver<Update>>,
     analysis_queue: Option<Arc<AnalysisQueue>>,
+    analysis_status: QueueStatus,
     dispatcher: Option<Arc<Dispatcher>>,
     mcp_http: Option<HttpServer>,
     agent: agent::AgentState,
@@ -362,6 +363,47 @@ impl State {
         views::practise::invalidate_analyses(self, tracks);
     }
 
+    pub(crate) fn sync_analysis_status(&mut self) {
+        self.analysis_status = self
+            .analysis_queue
+            .as_ref()
+            .map_or_default(|queue| queue.status());
+    }
+
+    pub(crate) fn enqueue_analysis(&mut self, tracks: &[Id]) {
+        if let Some(queue) = self.analysis_queue.as_ref() {
+            for &track in tracks {
+                queue.enqueue(track, AnalysisPriority::Foreground);
+            }
+        }
+        self.sync_analysis_status();
+    }
+
+    pub(crate) fn enqueue_loudness(&mut self, tracks: &[Id]) {
+        if let Some(queue) = self.analysis_queue.as_ref() {
+            for &track in tracks {
+                queue.enqueue_loudness(track, AnalysisPriority::Foreground);
+            }
+        }
+        self.sync_analysis_status();
+    }
+
+    pub(crate) fn enqueue_missing_loudness(&mut self) {
+        if let Some(queue) = self.analysis_queue.as_ref()
+            && let Err(error) = queue.enqueue_missing_loudness()
+        {
+            self.notice = Some(error.to_string());
+        }
+        self.sync_analysis_status();
+    }
+
+    pub(crate) fn cancel_analysis(&mut self) {
+        if let Some(queue) = self.analysis_queue.as_ref() {
+            queue.cancel_all();
+        }
+        self.sync_analysis_status();
+    }
+
     fn install(&mut self, data: LibraryState) {
         self.data = Some(data);
         self.refresh_rows();
@@ -390,9 +432,17 @@ fn setup(s: &mut State, wake: Waker) {
     if let Some(backend) = s.backend.clone() {
         let queue_bridge = bridge.clone();
         let queue = Arc::new(AnalysisQueue::start(backend.clone(), move |event| {
-            if let QueueEvent::Finished(report) = event {
-                let track = report.track_id;
-                queue_bridge.post(move |s| s.refresh_analysis(&[track]));
+            match event {
+                QueueEvent::Finished(report) => {
+                    let track = report.track_id;
+                    queue_bridge.post(move |s| {
+                        s.sync_analysis_status();
+                        s.refresh_analysis(&[track]);
+                    });
+                }
+                QueueEvent::Started(_) | QueueEvent::Failed(_, _) | QueueEvent::Idle => {
+                    queue_bridge.post(State::sync_analysis_status);
+                }
             }
         }));
         let _ = queue.enqueue_missing();
@@ -410,6 +460,7 @@ fn setup(s: &mut State, wake: Waker) {
             Err(error) => s.notice = Some(format!("Local MCP server unavailable: {error}")),
         }
         s.analysis_queue = Some(queue);
+        s.sync_analysis_status();
         s.dispatcher = Some(dispatcher);
     }
     s.reload();

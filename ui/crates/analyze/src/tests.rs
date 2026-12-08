@@ -458,3 +458,133 @@ fn irons_fast_quantized_beats_above_150_bpm() {
         assert_eq!(number, (index % 4 + 1) as u8);
     }
 }
+
+#[test]
+fn preserves_rekordbox_layers_and_makes_loudness_upgrade_optional() {
+    use backend::analysis::{AnalysisBeat, AnalysisPhrase, KeySegment};
+    use backend::analysis_write::CurvePayload;
+
+    let fixture = Fixture::new();
+    let path = fixture.wav("rb-track.wav", 12, 1, |time| {
+        kick(time) + 0.08 * (TAU * 440.0 * time).sin()
+    });
+    let backend = Backend::open_in(fixture.0.join("library")).unwrap();
+    let id = backend.register_audio_file(&path).unwrap();
+    backend
+        .write_analysis(
+            id,
+            &Source::Rekordbox,
+            &AnalysisPayload {
+                duration: Some(12.0),
+                bpm: Some(140.0),
+                key: Some("9A".into()),
+                beats: vec![AnalysisBeat {
+                    time: 0.25,
+                    beat: 1,
+                    bpm: 140.0,
+                }],
+                phrases: vec![AnalysisPhrase {
+                    start: 0.0,
+                    end: 12.0,
+                    label: "Chorus".into(),
+                    kind: 5,
+                    mood: 1,
+                }],
+                keys: vec![KeySegment {
+                    start: 0.0,
+                    end: Some(12.0),
+                    key: "9A".into(),
+                }],
+                curves: vec![
+                    CurvePayload {
+                        kind: "low",
+                        rate: Some(150.0),
+                        data: vec![12, 34, 56],
+                    },
+                    CurvePayload {
+                        kind: "mid",
+                        rate: Some(150.0),
+                        data: vec![20, 30, 40],
+                    },
+                    CurvePayload {
+                        kind: "high",
+                        rate: Some(150.0),
+                        data: vec![5, 10, 15],
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(backend.tracks_missing_analysis().unwrap().is_empty());
+    assert_eq!(backend.tracks_missing_loudness().unwrap(), vec![id]);
+
+    let loudness_report = measure_loudness_track(&backend, id).unwrap();
+    assert!(loudness_report.integrated_lufs.is_some());
+    assert!(backend.tracks_missing_loudness().unwrap().is_empty());
+
+    let after_loudness = backend.analysis(id).unwrap();
+    assert_eq!(after_loudness.beats.len(), 1);
+    assert_eq!(after_loudness.beats[0].bpm, 140.0);
+    assert_eq!(after_loudness.phrases[0].label, "Chorus");
+    assert_eq!(after_loudness.keys[0].key, "9A");
+    assert_eq!(after_loudness.bands.as_ref().unwrap().rate, 150.0);
+
+    let full_report = analyze_track(&backend, id).unwrap();
+    assert_eq!(full_report.engine, Some(BeatEngine::Dsp));
+    let after_dsp = backend.analysis(id).unwrap();
+    assert_eq!(after_dsp.beats.len(), 1);
+    assert_eq!(after_dsp.beats[0].bpm, 140.0);
+    assert_eq!(after_dsp.phrases[0].label, "Chorus");
+    assert_eq!(after_dsp.keys[0].key, "9A");
+    assert_eq!(after_dsp.bands.as_ref().unwrap().rate, 150.0);
+    assert!(after_dsp.loudness.is_some());
+
+    let mut beat_this_payload = AnalysisPayload {
+        bpm: Some(128.0),
+        key: Some("4B".into()),
+        beats: vec![AnalysisBeat {
+            time: 0.08,
+            beat: 1,
+            bpm: 128.0,
+        }],
+        phrases: vec![AnalysisPhrase {
+            start: 0.0,
+            end: 12.0,
+            label: "Intro".into(),
+            kind: 1,
+            mood: 1,
+        }],
+        keys: vec![KeySegment {
+            start: 0.0,
+            end: Some(12.0),
+            key: "4B".into(),
+        }],
+        curves: vec![
+            CurvePayload {
+                kind: "low",
+                rate: Some(25.0),
+                data: vec![1, 2],
+            },
+            CurvePayload {
+                kind: "energy",
+                rate: Some(1.0),
+                data: vec![50],
+            },
+        ],
+        ..Default::default()
+    };
+    preserve_rekordbox_layers(
+        &mut beat_this_payload,
+        BeatEngine::BeatThis,
+        backend.rekordbox_layers(id).unwrap(),
+    );
+    assert_eq!(beat_this_payload.beats.len(), 1);
+    assert_eq!(beat_this_payload.bpm, Some(128.0));
+    assert!(beat_this_payload.phrases.is_empty());
+    assert!(beat_this_payload.keys.is_empty());
+    assert!(beat_this_payload.key.is_none());
+    assert_eq!(beat_this_payload.curves.len(), 1);
+    assert_eq!(beat_this_payload.curves[0].kind, "energy");
+}
