@@ -26,7 +26,7 @@ pub(crate) struct AgentState {
     running: bool,
     status: Option<Status>,
     generation: Arc<AtomicU64>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<(u64, Child)>>>,
 }
 
 impl Drop for AgentState {
@@ -48,12 +48,14 @@ impl AgentState {
 
     pub fn close(&mut self) {
         self.cancel();
+        self.status = None;
         self.open = false;
     }
 }
 
-fn kill_child(slot: &Mutex<Option<Child>>) {
-    if let Some(mut child) = slot.lock().unwrap().take() {
+fn kill_child(slot: &Mutex<Option<(u64, Child)>>) {
+    let child = slot.lock().unwrap().take().map(|(_, child)| child);
+    if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -74,6 +76,7 @@ pub(crate) fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bo
             s.set_picker = None;
             s.agent.open = true;
             s.agent.input = TextEdit::default();
+            s.agent.status = None;
             tx.focus("command-bar-input", true);
         }
         return true;
@@ -261,7 +264,7 @@ fn one_line(raw: &str) -> String {
 }
 
 fn extract_opencode_reply(stdout: &str, stderr: &str, success: bool) -> Result<String, String> {
-    let mut last_text = None;
+    let mut parts = Vec::new();
     let mut last_error = None;
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -280,26 +283,24 @@ fn extract_opencode_reply(stdout: &str, stderr: &str, success: bool) -> Result<S
             }
             if let Some(msg) = value
                 .pointer("/part/text")
-                .or_else(|| value.pointer("/text"))
-                .or_else(|| value.pointer("/content"))
-                .or_else(|| value.pointer("/message"))
                 .and_then(Value::as_str)
                 .map(one_line)
                 .filter(|s| !s.is_empty())
             {
-                last_text = Some(msg);
+                parts.push(msg);
             }
         } else {
             let cleaned = one_line(trimmed);
             if !cleaned.is_empty() {
-                last_text = Some(cleaned);
+                parts.push(cleaned);
             }
         }
     }
     if let Some(error) = last_error {
         return Err(error);
     }
-    if let Some(reply) = last_text {
+    if !parts.is_empty() {
+        let reply = one_line(&parts.join(" "));
         return if success { Ok(reply) } else { Err(reply) };
     }
     let err = one_line(stderr);
@@ -453,7 +454,7 @@ fn run_opencode(
     config: &str,
     generation: u64,
     active_gen: &AtomicU64,
-    child_slot: &Mutex<Option<Child>>,
+    child_slot: &Mutex<Option<(u64, Child)>>,
 ) -> Result<String, String> {
     if active_gen.load(Ordering::Acquire) != generation {
         return Err("Cancelled".into());
@@ -479,11 +480,12 @@ fn run_opencode(
     {
         let mut slot = child_slot.lock().unwrap();
         if active_gen.load(Ordering::Acquire) != generation {
+            drop(slot);
             let _ = child.kill();
             let _ = child.wait();
             return Err("Cancelled".into());
         }
-        *slot = Some(child);
+        *slot = Some((generation, child));
     }
     let (out_text, err_text) = std::thread::scope(|scope| {
         let err_reader = scope.spawn(move || {
@@ -500,11 +502,15 @@ fn run_opencode(
         let err_buf = err_reader.join().unwrap_or_default();
         (out_buf, err_buf)
     });
-    let status = child_slot
-        .lock()
-        .unwrap()
-        .take()
-        .and_then(|mut child| child.wait().ok());
+    let child = {
+        let mut slot = child_slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|(stored, _)| *stored == generation) {
+            slot.take().map(|(_, child)| child)
+        } else {
+            None
+        }
+    };
+    let status = child.and_then(|mut child| child.wait().ok());
     if active_gen.load(Ordering::Acquire) != generation {
         return Err("Cancelled".into());
     }

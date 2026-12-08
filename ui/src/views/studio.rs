@@ -358,6 +358,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
 pub(crate) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.tab != Tab::Studio
         || s.modal.is_some()
+        || s.agent.open
         || tx.text_focused()
         || event.mods.cmd
         || event.mods.ctrl

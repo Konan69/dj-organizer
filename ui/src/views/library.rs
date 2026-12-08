@@ -1467,6 +1467,7 @@ pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.tab != Tab::Library
         || s.modal.is_some()
+        || s.agent.open
         || s.library.picker.is_some()
         || s.library.search.focused
     {

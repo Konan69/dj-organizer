@@ -173,7 +173,7 @@ impl Audition {
     }
 
     pub fn tick(&mut self, tx: &mut Tx) -> bool {
-        let Some(engine) = &self.engine else {
+        let Some(engine) = &mut self.engine else {
             return false;
         };
         let playing = engine.playing();
@@ -181,21 +181,26 @@ impl Audition {
             return false;
         }
         let pos = engine.position();
-        let issue = engine.issue();
+        let raw_issue = engine.issue();
         if playing {
             tx.wake_after(PLAYHEAD_UPDATE);
+        } else {
+            engine.pause();
         }
+        let mapped_issue = raw_issue.map(|err| {
+            self.missing
+                .iter()
+                .find(|(start, end, _)| (*start - 0.5..*end).contains(&pos))
+                .map_or(err, |(_, _, name)| {
+                    format!("Audio file unavailable for {name}")
+                })
+        });
         let changed = (self.time - pos).abs() > 1e-4
-            || (issue.is_some() && self.issue != issue)
+            || (mapped_issue.is_some() && self.issue != mapped_issue)
             || self.was_playing != playing;
         self.time = pos;
-        if let Some(err) = issue {
-            self.issue = Some(
-                self.missing
-                    .iter()
-                    .find(|(start, end, _)| (*start..*end).contains(&pos))
-                    .map_or(err, |(_, _, name)| format!("Audio file unavailable for {name}")),
-            );
+        if let Some(err) = mapped_issue {
+            self.issue = Some(err);
         }
         self.was_playing = playing;
         changed
