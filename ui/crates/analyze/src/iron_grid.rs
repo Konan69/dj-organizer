@@ -100,16 +100,17 @@ fn line(points: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64)> {
     })
 }
 
-fn estimate_steady_period(beats: &[f64], fallback: f64) -> (f64, f64) {
+fn estimate_steady_period(beats: &[f64], fallback: f64, fps: f64) -> (f64, f64) {
     let intervals: Vec<_> = beats.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let period = median(intervals.clone()).unwrap_or(fallback);
     if beats.len() < 8 {
         return (period, beats[0]);
     }
+    let tolerance = (0.05 * period).max(1.25 / fps);
     let mut longest = (0, 0);
     let mut start = 0;
     for (index, interval) in intervals.into_iter().enumerate() {
-        if (interval - period).abs() < 0.05 * period {
+        if (interval - period).abs() < tolerance {
             if index + 1 - start > longest.1 - longest.0 {
                 longest = (start, index + 1);
             }
@@ -187,7 +188,7 @@ pub(crate) fn fit_ironed_grid(
     duration: f64,
     fallback_period: f64,
 ) -> (Vec<f64>, Vec<u8>, f64) {
-    let (mut period, mut anchor) = estimate_steady_period(&beats, fallback_period);
+    let (mut period, mut anchor) = estimate_steady_period(&beats, fallback_period, fps);
     if beats.len() >= 16 {
         for _ in 0..5 {
             let inliers: Vec<_> = beats

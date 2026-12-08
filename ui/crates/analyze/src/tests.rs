@@ -437,3 +437,24 @@ fn decomposes_saved_chapters_and_timestamped_notes_against_library() -> Result<(
     assert_eq!(backend.get_mix_decomposition("set")?, segments);
     Ok(())
 }
+
+#[test]
+fn irons_fast_quantized_beats_above_150_bpm() {
+    let fps = 50.0;
+    let period = 60.0 / 160.0;
+    let duration = 60.0;
+    let beats: Vec<f64> = (0..160)
+        .map(|i| ((i as f64 * period) * fps).round() / fps)
+        .collect();
+    let downbeats: Vec<f64> = beats.iter().step_by(4).copied().collect();
+    let accents = vec![0.1; (duration * fps) as usize + 1];
+    let (grid, numbers, bpm) =
+        iron_grid::fit_ironed_grid(beats, &downbeats, &accents, fps, &[], duration, period);
+    assert!((bpm - 160.0).abs() < 0.05, "bpm={bpm}");
+    for pair in grid.windows(2) {
+        assert!((pair[1] - pair[0] - period).abs() < 0.0005);
+    }
+    for (index, &number) in numbers.iter().enumerate() {
+        assert_eq!(number, (index % 4 + 1) as u8);
+    }
+}
