@@ -137,6 +137,7 @@ pub(crate) fn refresh_attempts(s: &mut State) {
             if let Ok(attempts) = result {
                 s.learn.attempts = attempts;
                 ensure_selection(s);
+                sync_selected_take_notes(s);
                 ensure_selected_analyses(s);
             }
         },
@@ -148,8 +149,29 @@ pub(crate) fn open_take(s: &mut State, attempt_id: i64) {
     select_take(s, attempt_id);
 }
 
+fn sync_selected_take_notes(s: &mut State) {
+    if let Some(SelectedItem::Take(id)) = s.learn.selected
+        && s.learn.take_notes_id != Some(id)
+        && let Some(attempt) = s.learn.attempts.iter().find(|a| a.id == id)
+    {
+        s.learn.take_notes = TextEdit::new(&attempt.notes);
+        s.learn.take_notes_id = Some(id);
+    }
+}
+
 fn ensure_selection(s: &mut State) {
-    if s.learn.selected.is_some() {
+    let valid = match &s.learn.selected {
+        Some(SelectedItem::Video(id)) => {
+            s.learn.loading || s.learn.videos().iter().any(|v| &v.video_id == id)
+        }
+        Some(SelectedItem::Take(id)) => {
+            s.learn.attempts_loading
+                || s.learn.loading_events.contains(id)
+                || s.learn.attempts.iter().any(|a| a.id == *id)
+        }
+        None => false,
+    };
+    if valid {
         return;
     }
     if let Some(video) = s.learn.videos().first() {
@@ -158,6 +180,8 @@ fn ensure_selection(s: &mut State) {
     } else if let Some(attempt) = s.learn.attempts.first() {
         let id = attempt.id;
         select_take(s, id);
+    } else {
+        s.learn.selected = None;
     }
 }
 
@@ -205,6 +229,8 @@ fn ensure_attempt_events(s: &mut State, attempt_id: i64) {
             if let Ok(Some((attempt, events))) = result {
                 s.learn.replace_attempt(attempt);
                 s.learn.attempt_events.insert(attempt_id, events);
+                sync_selected_take_notes(s);
+                ensure_selected_analyses(s);
             }
         },
     );
@@ -1099,7 +1125,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
             .child(text("Track").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).grow(1.5).min_w(0.0))
             .child(text("Transition").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(144.0))
             .child(text("Library").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(86.0))
-            .child(el().w(168.0));
+            .child(el().w(220.0));
         lower = lower.child(th);
 
         for (i, seg) in segments.iter().enumerate() {
@@ -1125,7 +1151,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
             let action_el = if let Some(track_id) = matched_id {
                 let in_set = set::contains_track(s, track_id);
                 row()
-                    .w(168.0)
+                    .w(220.0)
                     .gap(4.0)
                     .justify_end()
                     .child(compact_btn(
@@ -1153,7 +1179,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                         },
                     ))
             } else {
-                row().w(168.0).justify_end().child(
+                row().w(220.0).justify_end().child(
                     el().h(24.0)
                         .px(10.0)
                         .center()

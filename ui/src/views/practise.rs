@@ -507,7 +507,15 @@ fn ensure_analysis(s: &mut State, track_id: Id) {
 }
 
 fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
+    s.player.pause();
     s.practise.deck_tracks[deck.index()] = Some(track_id);
+    if s.practise
+        .live_coach
+        .as_ref()
+        .is_some_and(|(msg, _)| msg == "Both lows are up. Cut Deck 1 Low on the phrase.")
+    {
+        s.practise.live_coach = None;
+    }
     ensure_analysis(s, track_id);
     let bpm = s.facts.get(&track_id).and_then(|f| f.bpm);
     let duration = s
@@ -550,6 +558,7 @@ pub(crate) fn open_pair_on_flx4(
     preset: Option<String>,
     bars: u8,
 ) {
+    s.practise.auto_loaded = true;
     switch_tab(s, Tab::Practise);
     if let Some(preset) = preset.filter(|p| !p.trim().is_empty()) {
         s.practise.active_preset = preset;
@@ -563,6 +572,7 @@ pub(crate) fn open_pair_on_flx4(
 }
 
 pub(crate) fn load_and_open(s: &mut State, deck: Deck, track: Id, cue_sec: Option<f64>) {
+    s.practise.auto_loaded = true;
     switch_tab(s, Tab::Practise);
     load_deck(s, deck, track, cue_sec);
 }
@@ -879,6 +889,7 @@ fn stop_take(s: &mut State) {
         return;
     };
     let data_dir = s.backend.as_ref().map(|backend| backend.data_dir().to_path_buf());
+    let mut stopped_capture = false;
     let wav_path = data_dir.and_then(|dir| {
         let dir = dir.join("takes");
         std::fs::create_dir_all(&dir).ok()?;
@@ -887,9 +898,15 @@ fn stop_take(s: &mut State) {
             .unwrap_or_default()
             .as_secs();
         let path: PathBuf = dir.join(format!("take-{ts}.wav"));
+        stopped_capture = true;
         let saved = ensure_engine(s).stop_capture_to_wav(&path).ok()?;
         (saved > 0.0).then(|| path.to_string_lossy().into_owned())
     });
+    if !stopped_capture {
+        let fallback_path = std::env::temp_dir().join("headroom-take-discard.wav");
+        let _ = ensure_engine(s).stop_capture_to_wav(&fallback_path);
+        let _ = std::fs::remove_file(&fallback_path);
+    }
     let eval_events: Vec<AttemptEvent> = active
         .events
         .iter()
@@ -1007,34 +1024,46 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
 
-    if any_playing {
+    let live_clash = if any_playing {
         let xf_l = ((1.0 - snap.crossfader) * 2.0).clamp(0.0, 1.0);
         let xf_r = (snap.crossfader * 2.0).clamp(0.0, 1.0);
         let audible_both = snap.decks[0].playing
             && snap.decks[1].playing
             && snap.decks[0].fader * xf_l > 0.25
             && snap.decks[1].fader * xf_r > 0.25;
-        if audible_both && snap.decks[0].eq[0] > 0.35 && snap.decks[1].eq[0] > 0.35 {
-            s.practise.live_coach = Some((
-                "Both lows are up. Cut Deck 1 Low on the phrase.".into(),
-                AttemptRating::Clash,
-            ));
-        }
+        audible_both && snap.decks[0].eq[0] > 0.35 && snap.decks[1].eq[0] > 0.35
+    } else {
+        false
+    };
+    if live_clash {
+        s.practise.live_coach = Some((
+            "Both lows are up. Cut Deck 1 Low on the phrase.".into(),
+            AttemptRating::Clash,
+        ));
+    } else if s
+        .practise
+        .live_coach
+        .as_ref()
+        .is_some_and(|(msg, _)| msg == "Both lows are up. Cut Deck 1 Low on the phrase.")
+    {
+        s.practise.live_coach = None;
     }
 
+    let midi_changed = changed;
+    if any_playing {
+        s.player.pause();
+    }
     if any_playing || recording {
         tx.wake_after(PLAYHEAD_TICK);
         changed = true;
     }
 
-    if changed
-        || s.practise
-            .last_live_publish
-            .is_none_or(|t| t.elapsed() >= LIVE_PUBLISH_INTERVAL)
-    {
-        if any_playing || recording || changed {
-            publish_live_state(s);
-        }
+    let publish_due = s
+        .practise
+        .last_live_publish
+        .is_none_or(|t| t.elapsed() >= LIVE_PUBLISH_INTERVAL);
+    if midi_changed || ((any_playing || recording) && publish_due) {
+        publish_live_state(s);
     }
 
     if s.tab == Tab::Practise && !s.practise.auto_loaded && s.data.is_some() {
@@ -1306,10 +1335,13 @@ pub(crate) fn zoomed_wave_lane(
         if s1 - s0 > 0.05 {
             let (_, fg) = phrase_palette(&p.label);
             let label = p.label.to_uppercase();
+            let width = ((s1 - s0) * lane_width.max(320.0) - 8.0).max(20.0);
             container = container.child(
                 text(label)
                     .font(TextStyle::new(8.5, 700.0))
                     .color(fg)
+                    .w(width)
+                    .truncate()
                     .pin(Some(s0 * lane_width.max(320.0) + 4.0), None, None, Some(1.0)),
             );
         }
@@ -1335,7 +1367,7 @@ fn overview_wave(
         if let Some(bands) = analysis
             .as_ref()
             .and_then(|a| a.bands.as_ref())
-            .filter(|b| !b.low.is_empty())
+            .filter(|b| !b.low.is_empty() && !b.mid.is_empty() && !b.high.is_empty())
         {
             let len = bands.low.len().min(bands.mid.len()).min(bands.high.len());
             let mut x = 0.0_f32;
@@ -2609,7 +2641,7 @@ fn crate_browser(s: &State) -> El {
 
     row()
         .grow(1.0)
-        .min_h(160.0)
+        .min_h(0.0)
         .gap(1.0)
         .fill(rb_gap())
         .child(left_pane)
