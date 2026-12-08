@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
@@ -167,6 +169,35 @@ impl Backend {
         Ok(query
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn register_audio_file(&self, path: &Path) -> Result<TrackId> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let raw_path = canonical.to_string_lossy().into_owned();
+        let filename = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_path.clone());
+        let title = canonical
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| filename.clone());
+        let ext = canonical
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let store = self.store.lock().unwrap();
+        store.conn.execute(
+            "INSERT INTO tracks(path,filename,ext,title,missing)
+             VALUES(?1,?2,?3,?4,0)
+             ON CONFLICT(path) DO UPDATE SET missing=0",
+            params![raw_path, filename, ext, title],
+        )?;
+        let id: TrackId = store.conn.query_row(
+            "SELECT id FROM tracks WHERE path=?1",
+            params![raw_path],
+            |r| r.get(0),
+        )?;
+        Ok(id)
     }
 }
 

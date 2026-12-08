@@ -110,6 +110,10 @@ impl Transition {
         self.eq
             .unwrap_or_else(|| self.preset.unwrap_or_default().spec().1)
     }
+    pub fn fx(&self) -> Option<Fx> {
+        self.fx
+            .unwrap_or_else(|| self.preset.unwrap_or_default().spec().2)
+    }
     pub fn rehearsal(&self) -> Rehearsal {
         self.rehearsal.unwrap_or(if self.practiced {
             Rehearsal::Works
