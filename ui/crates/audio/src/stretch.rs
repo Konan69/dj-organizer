@@ -5,9 +5,16 @@ pub struct Stretch {
 
 impl Stretch {
     pub fn new(sample_rate: u32, rate: f64) -> Self {
+        if (rate - 1.0).abs() >= 1e-4 {
+            Self::active(sample_rate, rate)
+        } else {
+            Self { engine: None, rate }
+        }
+    }
+
+    pub(crate) fn active(sample_rate: u32, rate: f64) -> Self {
         Self {
-            engine: ((rate - 1.0).abs() >= 1e-4)
-                .then(|| signalsmith_stretch::Stretch::preset_default(2, sample_rate)),
+            engine: Some(signalsmith_stretch::Stretch::preset_default(2, sample_rate)),
             rate,
         }
     }
@@ -34,8 +41,12 @@ impl Stretch {
     }
 
     pub(crate) fn prime(&mut self, input: &[f32]) {
+        self.prime_at_rate(input, self.rate);
+    }
+
+    pub(crate) fn prime_at_rate(&mut self, input: &[f32], rate: f64) {
         if let Some(engine) = &mut self.engine {
-            engine.seek(input, self.rate);
+            engine.seek(input, rate);
         }
     }
 }

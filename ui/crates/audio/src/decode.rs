@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -246,7 +247,7 @@ impl Deck {
             clip.rate
         };
         let mut deck = Self {
-            source: Source::open(clip)?,
+            source: Source::open(&clip.path)?,
             stretch: Stretch::new(DEFAULT_SAMPLE_RATE, rate),
             rate,
             input: Vec::new(),
@@ -327,13 +328,13 @@ struct Source {
 }
 
 impl Source {
-    fn open(clip: &ClipPlan) -> Result<Self> {
+    fn open(path: &Path) -> Result<Self> {
         let stream = MediaSourceStream::new(
-            Box::new(File::open(&clip.path)?),
+            Box::new(File::open(path)?),
             MediaSourceStreamOptions::default(),
         );
         let mut hint = Hint::new();
-        if let Some(extension) = clip.path.extension().and_then(|ext| ext.to_str()) {
+        if let Some(extension) = path.extension().and_then(|ext| ext.to_str()) {
             hint.with_extension(extension);
         }
         let reader = symphonia::default::get_probe()
@@ -464,4 +465,24 @@ impl Source {
         }
         Ok([0.0; 2])
     }
+}
+
+pub(crate) fn decode_pcm(path: &Path) -> Result<Vec<[f32; 2]>> {
+    let mut source = Source::open(path)?;
+    let mut samples = Vec::new();
+    loop {
+        let position = source.position;
+        let frame = source.next()?;
+        if source.eof {
+            let last_packet_frames = source
+                .packet
+                .as_ref()
+                .map_or(0, |packet| packet.len() / source.packet_channels);
+            if position >= (source.packet_start + last_packet_frames as u64) as f64 {
+                break;
+            }
+        }
+        samples.push(frame);
+    }
+    Ok(samples)
 }

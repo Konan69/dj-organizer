@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+use crate::live::LiveMixer;
 use crate::mixer::Mixer;
 
 #[derive(Default)]
@@ -12,9 +13,17 @@ pub(crate) struct Output {
 
 impl Output {
     pub fn start(mixer: Mixer) -> Self {
+        Self::spawn(move |stop| platform::run(mixer, stop))
+    }
+
+    pub fn start_live(mixer: LiveMixer, split: Arc<AtomicBool>) -> Self {
+        Self::spawn(move |stop| platform::run_live(mixer, stop, &split))
+    }
+
+    fn spawn(run: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
-        let worker = thread::spawn(move || platform::run(mixer, &worker_stop));
+        let worker = thread::spawn(move || run(&worker_stop));
         Self {
             worker: Some(worker),
             stop,
@@ -163,12 +172,20 @@ mod platform {
     }
 
     pub fn run(mut mixer: Mixer, stop: &AtomicBool) {
+        run_stereo(|block| mixer.render_block(block), stop);
+    }
+
+    pub fn run_live(mut mixer: LiveMixer, stop: &AtomicBool, _split: &AtomicBool) {
+        run_stereo(|block| mixer.render_stereo(block), stop);
+    }
+
+    fn run_stereo(mut render: impl FnMut(&mut [f32]), stop: &AtomicBool) {
         let mut sink = Pulse::open();
         let period = Duration::from_secs_f64(BLOCK as f64 / f64::from(DEFAULT_SAMPLE_RATE));
         let mut deadline = Instant::now();
         let mut block = [0.0; BLOCK * 2];
         while !stop.load(Ordering::Acquire) {
-            mixer.render_block(&mut block);
+            render(&mut block);
             if sink.as_ref().is_some_and(|pulse| pulse.write(&block)) {
                 deadline = Instant::now();
                 continue;
@@ -191,7 +208,7 @@ mod platform {
     use super::*;
     use crate::DEFAULT_SAMPLE_RATE;
 
-    pub fn run(mixer: Mixer, stop: &AtomicBool) {
+    pub fn run(mut mixer: Mixer, stop: &AtomicBool) {
         let Some(device) = cpal::default_host().default_output_device() else {
             return;
         };
@@ -206,8 +223,12 @@ mod platform {
         };
         let config = supported.config();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => stream::<f32>(&device, config, mixer),
-            SampleFormat::I16 => stream::<i16>(&device, config, mixer),
+            SampleFormat::F32 => {
+                stream::<f32>(&device, config, 2, move |block| mixer.render_block(block))
+            }
+            SampleFormat::I16 => {
+                stream::<i16>(&device, config, 2, move |block| mixer.render_block(block))
+            }
             _ => return,
         };
         if let Ok(stream) = stream
@@ -219,17 +240,95 @@ mod platform {
         }
     }
 
+    pub fn run_live(mixer: LiveMixer, stop: &AtomicBool, split: &AtomicBool) {
+        let host = cpal::default_host();
+        let mut devices: Vec<_> = host.default_output_device().into_iter().collect();
+        if let Ok(outputs) = host.output_devices() {
+            devices.extend(outputs);
+        }
+        devices.sort_by_key(|device| {
+            !device
+                .description()
+                .is_ok_and(|description| description.name().to_ascii_lowercase().contains("flx4"))
+        });
+        for channels in [4, 2] {
+            for device in &devices {
+                let Ok(configs) = device.supported_output_configs() else {
+                    continue;
+                };
+                let mut configs: Vec<_> = configs
+                    .filter(|config| config.channels() == channels)
+                    .filter(|config| {
+                        matches!(
+                            config.sample_format(),
+                            SampleFormat::F32
+                                | SampleFormat::I16
+                                | SampleFormat::I32
+                                | SampleFormat::U16
+                        )
+                    })
+                    .map(|config| {
+                        let rate = DEFAULT_SAMPLE_RATE
+                            .clamp(config.min_sample_rate(), config.max_sample_rate());
+                        config.with_sample_rate(rate)
+                    })
+                    .collect();
+                configs.sort_by_key(|config| {
+                    (
+                        config.sample_rate().abs_diff(DEFAULT_SAMPLE_RATE),
+                        config.sample_format() != SampleFormat::F32,
+                    )
+                });
+                for supported in configs {
+                    let (mut handoff, mut receive) = rtrb::RingBuffer::new(1);
+                    let mut received = None::<LiveMixer>;
+                    let render = move |block: &mut [f32]| {
+                        if received.is_none() {
+                            received = receive.pop().ok();
+                        }
+                        match (&mut received, channels) {
+                            (Some(mixer), 4) => mixer.render_4ch(block),
+                            (Some(mixer), _) => mixer.render_stereo(block),
+                            (None, _) => block.fill(0.0),
+                        }
+                    };
+                    let width = usize::from(channels);
+                    let config = supported.config();
+                    let stream = match supported.sample_format() {
+                        SampleFormat::F32 => stream::<f32>(device, config, width, render),
+                        SampleFormat::I16 => stream::<i16>(device, config, width, render),
+                        SampleFormat::I32 => stream::<i32>(device, config, width, render),
+                        SampleFormat::U16 => stream::<u16>(device, config, width, render),
+                        _ => continue,
+                    };
+                    if let Ok(stream) = stream
+                        && stream.play().is_ok()
+                    {
+                        let _ = handoff.push(mixer);
+                        split.store(channels == 4, Ordering::Release);
+                        while !stop.load(Ordering::Acquire) {
+                            thread::park();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn stream<T: SizedSample + FromSample<f32>>(
         device: &Device,
         config: StreamConfig,
-        mut mixer: Mixer,
+        width: usize,
+        mut render: impl FnMut(&mut [f32]) + Send + 'static,
     ) -> Result<Stream, cpal::Error> {
         let channels = usize::from(config.channels);
         let step = f64::from(DEFAULT_SAMPLE_RATE) / f64::from(config.sample_rate);
-        let mut stereo = [0.0; 256];
-        let mut cursor = stereo.len();
-        let mut previous = [0.0; 2];
-        let mut next = [0.0; 2];
+        let mut samples = [0.0; 128 * 4];
+        let block_len = 128 * width;
+        let mut cursor = block_len;
+        let mut previous = [0.0; 4];
+        let mut next = [0.0; 4];
         let mut phase = 1.0;
         device.build_output_stream::<T, _, _>(
             config,
@@ -237,16 +336,16 @@ mod platform {
                 let mut frames = out.chunks_exact_mut(channels);
                 for frame in &mut frames {
                     while phase >= 1.0 {
-                        if cursor == stereo.len() {
-                            mixer.render_block(&mut stereo);
+                        if cursor == block_len {
+                            render(&mut samples[..block_len]);
                             cursor = 0;
                         }
                         previous = next;
-                        next = [stereo[cursor], stereo[cursor + 1]];
-                        cursor += 2;
+                        next[..width].copy_from_slice(&samples[cursor..cursor + width]);
+                        cursor += width;
                         phase -= 1.0;
                     }
-                    let sample: [f32; 2] = std::array::from_fn(|ch| {
+                    let sample: [f32; 4] = std::array::from_fn(|ch| {
                         if step == 1.0 {
                             next[ch]
                         } else {
@@ -258,8 +357,9 @@ mod platform {
                     if channels == 1 {
                         frame[0] = T::from_sample_((sample[0] + sample[1]) * 0.5);
                     } else {
-                        frame[0] = T::from_sample_(sample[0]);
-                        frame[1] = T::from_sample_(sample[1]);
+                        for (out, value) in frame.iter_mut().zip(&sample[..width]) {
+                            *out = T::from_sample_(*value);
+                        }
                     }
                 }
                 frames.into_remainder().fill(T::from_sample_(0.0));
