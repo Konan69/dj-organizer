@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 backend.workspace = true
+midi.workspace = true
 rtrb.workspace = true
+serde.workspace = true
 signalsmith-stretch.workspace = true
 symphonia.workspace = true
 triple_buffer.workspace = true

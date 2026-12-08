@@ -103,6 +103,129 @@ pub enum Action {
     ShowTab { tab: Tab },
     #[schemars(description = "Select a track in the GUI.")]
     SelectTrack { track: TrackId },
+    #[schemars(description = "Read live two-deck playback and controller state.")]
+    LiveStatus,
+    #[schemars(description = "Load a library track onto deck 1 or deck 2.")]
+    DeckLoad {
+        deck: u8,
+        track: TrackId,
+        cue_sec: Option<f64>,
+    },
+    #[schemars(description = "Control deck play, pause, cue, seek, or bar jump such as -8 bars.")]
+    DeckTransport {
+        deck: u8,
+        playing: Option<bool>,
+        cue: Option<bool>,
+        seek_sec: Option<f64>,
+        jump_bars: Option<i32>,
+    },
+    #[schemars(description = "Adjust deck EQ, filter, fader, echo, loop, or beat sync.")]
+    DeckControls {
+        deck: u8,
+        eq_low: Option<f32>,
+        eq_mid: Option<f32>,
+        eq_high: Option<f32>,
+        cfx: Option<f32>,
+        fader: Option<f32>,
+        echo: Option<bool>,
+        loop_bars: Option<u8>,
+        loop_active: Option<bool>,
+        sync: Option<bool>,
+    },
+    #[schemars(description = "Set the crossfader position from 0.0 (deck 1) to 1.0 (deck 2).")]
+    Crossfader { value: f32 },
+    #[schemars(description = "Toggle headphone cue monitoring for deck 1 or deck 2 and optional cue/master mix.")]
+    HeadphoneCue {
+        deck: u8,
+        enabled: bool,
+        mix: Option<f32>,
+    },
+    #[schemars(description = "Load a transition drill onto decks 1 and 2 and switch to Practise.")]
+    StartDrill {
+        from_track: TrackId,
+        to_track: TrackId,
+        bars: Option<u8>,
+        preset: Option<String>,
+        mode: Option<String>,
+    },
+    #[schemars(description = "Record a practice take with its telemetry events and run diagnostics.")]
+    RecordAttempt {
+        set_id: Option<String>,
+        from_track: Option<TrackId>,
+        to_track: Option<TrackId>,
+        mode: Option<String>,
+        bpm: Option<f64>,
+        planned_bars: Option<u8>,
+        events: Vec<AttemptEventInput>,
+        notes: Option<String>,
+    },
+    #[schemars(description = "List recent practice attempts and diagnostics.")]
+    ListAttempts { limit: Option<usize> },
+    #[schemars(description = "Read a practice attempt and its recorded telemetry events.")]
+    GetAttempt { attempt_id: i64 },
+    #[schemars(description = "Update the rating or coaching notes on a practice attempt.")]
+    ReviewAttempt {
+        attempt_id: i64,
+        rating: Option<String>,
+        notes: Option<String>,
+    },
+    #[schemars(description = "List saved mixes and tutorial videos in Learn.")]
+    ListLearnVideos,
+    #[schemars(description = "Save a YouTube mix or tutorial video into Learn.")]
+    SaveLearnVideo {
+        url: String,
+        kind: Option<String>,
+        topic: Option<String>,
+        title: Option<String>,
+        notes: Option<String>,
+        chapters: Option<Vec<LearnChapterInput>>,
+    },
+    #[schemars(description = "Update status, notes, topic, or saved playback position on a Learn video.")]
+    UpdateLearnVideo {
+        video_id: String,
+        status: Option<String>,
+        notes: Option<String>,
+        position: Option<u64>,
+        topic: Option<String>,
+    },
+    #[schemars(description = "Remove a saved video from Learn.")]
+    RemoveLearnVideo { video_id: String },
+    #[schemars(description = "Decompose a saved mix into timestamped segments cross-referenced with the library.")]
+    DecomposeMix {
+        video_id: String,
+        audio_path: Option<String>,
+    },
+    #[schemars(description = "Read the saved tracklist decomposition for a Learn mix.")]
+    GetMixDecomposition { video_id: String },
+    #[schemars(description = "Match a local audio file or snippet against library track fingerprints.")]
+    MatchAudioLibrary {
+        path: String,
+        start_sec: Option<f64>,
+        duration_sec: Option<f64>,
+        limit: Option<usize>,
+    },
+    #[schemars(description = "Create or update a set from the library tracks matched in a decomposed mix.")]
+    SendMixToSet {
+        video_id: String,
+        set_name: Option<String>,
+        set_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AttemptEventInput {
+    pub time_sec: f64,
+    pub bar: Option<f64>,
+    pub deck: u8,
+    pub kind: String,
+    pub value: f64,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct LearnChapterInput {
+    pub start: u64,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -133,6 +256,43 @@ pub enum UiCommand {
     ShowTab { tab: Tab },
     SelectTrack { track: TrackId },
     OpenSet { id: String },
+    DeckLoad {
+        deck: u8,
+        track: TrackId,
+        cue_sec: Option<f64>,
+    },
+    DeckTransport {
+        deck: u8,
+        playing: Option<bool>,
+        cue: Option<bool>,
+        seek_sec: Option<f64>,
+        jump_bars: Option<i32>,
+    },
+    DeckControls {
+        deck: u8,
+        eq_low: Option<f32>,
+        eq_mid: Option<f32>,
+        eq_high: Option<f32>,
+        cfx: Option<f32>,
+        fader: Option<f32>,
+        echo: Option<bool>,
+        loop_bars: Option<u8>,
+        loop_active: Option<bool>,
+        sync: Option<bool>,
+    },
+    Crossfader { value: f32 },
+    HeadphoneCue {
+        deck: u8,
+        enabled: bool,
+        mix: Option<f32>,
+    },
+    StartDrill {
+        from_track: TrackId,
+        to_track: TrackId,
+        bars: u8,
+        preset: Option<String>,
+        mode: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -141,6 +301,8 @@ pub enum Invalidation {
     Library,
     Sets,
     Analysis { tracks: Vec<TrackId> },
+    Attempts,
+    Learn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -160,6 +322,19 @@ pub trait Invalidator: Send + Sync {
 
 pub trait AnalysisEnqueuer: Send + Sync {
     fn enqueue(&self, tracks: &[TrackId]) -> usize;
+}
+
+pub trait LiveStateReader: Send + Sync {
+    fn read(&self) -> Option<Value>;
+}
+
+#[derive(Default)]
+pub struct NoopLiveState;
+
+impl LiveStateReader for NoopLiveState {
+    fn read(&self) -> Option<Value> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -192,6 +367,7 @@ pub struct Dispatcher {
     ui: Arc<dyn UiControl>,
     invalidator: Arc<dyn Invalidator>,
     analysis: Arc<dyn AnalysisEnqueuer>,
+    live_state: Arc<dyn LiveStateReader>,
 }
 
 impl Dispatcher {
@@ -206,7 +382,17 @@ impl Dispatcher {
             ui,
             invalidator,
             analysis,
+            live_state: Arc::new(NoopLiveState),
         }
+    }
+
+    pub fn with_live_state(mut self, live_state: Arc<dyn LiveStateReader>) -> Self {
+        self.live_state = live_state;
+        self
+    }
+
+    pub fn live_state(&self) -> Option<Value> {
+        self.live_state.read()
     }
 
     pub fn backend(&self) -> &Arc<Backend> {
@@ -505,6 +691,28 @@ impl Dispatcher {
             Action::SelectTrack { track } => {
                 ui_dispatched = self.send_ui(UiCommand::SelectTrack { track });
                 Value::Null
+            }
+            Action::LiveStatus
+            | Action::DeckLoad { .. }
+            | Action::DeckTransport { .. }
+            | Action::DeckControls { .. }
+            | Action::Crossfader { .. }
+            | Action::HeadphoneCue { .. }
+            | Action::StartDrill { .. }
+            | Action::RecordAttempt { .. }
+            | Action::ListAttempts { .. }
+            | Action::GetAttempt { .. }
+            | Action::ReviewAttempt { .. }
+            | Action::ListLearnVideos
+            | Action::SaveLearnVideo { .. }
+            | Action::UpdateLearnVideo { .. }
+            | Action::RemoveLearnVideo { .. }
+            | Action::DecomposeMix { .. }
+            | Action::GetMixDecomposition { .. }
+            | Action::MatchAudioLibrary { .. }
+            | Action::SendMixToSet { .. } => {
+                let _ = ui_dispatched;
+                anyhow::bail!("action not implemented")
             }
         };
         self.invalidate(&invalidation);

@@ -9,6 +9,7 @@ members = [
     "crates/backend",
     "crates/analyze",
     "crates/audio",
+    "crates/midi",
     "crates/actions",
     "crates/mcp",
 ]
@@ -23,6 +24,7 @@ license = "GPL-3.0-or-later"
 backend = { path = "crates/backend" }
 analyze = { path = "crates/analyze" }
 audio = { path = "crates/audio" }
+midi = { path = "crates/midi" }
 actions = { path = "crates/actions" }
 mcp = { path = "crates/mcp" }
 serde = { version = "1", features = ["derive"] }
@@ -49,6 +51,7 @@ anyhow.workspace = true
 backend.workspace = true
 analyze.workspace = true
 audio.workspace = true
+midi.workspace = true
 actions.workspace = true
 mcp.workspace = true
 serde.workspace = true

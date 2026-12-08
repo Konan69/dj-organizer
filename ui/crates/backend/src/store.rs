@@ -38,6 +38,12 @@ impl Store {
             tx.pragma_update(None, "user_version", 1)?;
             tx.commit()?;
         }
+        if version < 2 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(include_str!("store/migrate_v2.sql"))?;
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
         Ok(Self { conn })
     }
 

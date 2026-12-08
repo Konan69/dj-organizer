@@ -14,6 +14,7 @@ mod decode;
 pub mod echo;
 pub mod eq;
 pub mod limiter;
+pub mod live;
 pub mod mixer;
 mod output;
 pub mod stretch;

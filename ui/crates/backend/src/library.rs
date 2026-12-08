@@ -18,7 +18,7 @@ pub use actions::EditedTrack;
 use anyhow::{Context, Result, ensure};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -115,13 +115,26 @@ pub enum OpTarget {
     Filesystem,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LearnKind {
     Tutorial,
     Set,
 }
 
 impl LearnKind {
+    pub fn as_str(self) -> &'static str {
+        self.value()
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tutorial" => Some(Self::Tutorial),
+            "set" | "mix" => Some(Self::Set),
+            _ => None,
+        }
+    }
+
     fn value(self) -> &'static str {
         match self {
             Self::Tutorial => "tutorial",
@@ -130,7 +143,8 @@ impl LearnKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LearnStatus {
     Queued,
     Watching,
@@ -145,6 +159,20 @@ impl LearnStatus {
         matches!(self, Self::Queued | Self::Watching)
     }
 
+    pub fn as_str(self) -> &'static str {
+        self.value()
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "queued" => Some(Self::Queued),
+            "watching" => Some(Self::Watching),
+            "done" => Some(Self::Done),
+            "skipped" => Some(Self::Skipped),
+            _ => None,
+        }
+    }
+
     fn value(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -155,12 +183,13 @@ impl LearnStatus {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearnChapter {
     pub start: u64,
     pub title: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearnVideo {
     pub video_id: String,
     pub title: String,

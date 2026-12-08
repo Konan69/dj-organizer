@@ -1,0 +1,12 @@
+[package]
+name = "midi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+midir = "0.11"

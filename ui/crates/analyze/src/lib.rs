@@ -15,8 +15,17 @@ mod loudness;
 mod phrases;
 mod waveform;
 
+pub mod decompose;
+pub mod diagnostics;
+pub mod fingerprint;
 pub mod queue;
 
+pub use decompose::{DecomposeOptions, decompose_mix};
+pub use diagnostics::analyze_attempt_events;
+pub use fingerprint::{
+    AudioMatch, FINGERPRINT_VERSION, compute_fingerprint, compute_fingerprint_pcm,
+    index_library_fingerprints, match_audio_to_library, match_pcm_to_library,
+};
 pub use queue::{AnalysisQueue, Priority, QueueEvent};
 
 pub const MODEL_VERSION: &str = "1";

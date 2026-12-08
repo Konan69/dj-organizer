@@ -200,6 +200,12 @@ fn apply_ui_command(s: &mut State, command: UiCommand) {
             s.library.select_track(track, s.data.as_ref(), &s.facts);
         }
         UiCommand::OpenSet { id } => views::set::open_set(s, &id),
+        UiCommand::DeckLoad { .. }
+        | UiCommand::DeckTransport { .. }
+        | UiCommand::DeckControls { .. }
+        | UiCommand::Crossfader { .. }
+        | UiCommand::HeadphoneCue { .. }
+        | UiCommand::StartDrill { .. } => {}
     }
 }
 
@@ -214,6 +220,8 @@ fn apply_invalidations(s: &mut State, scopes: Vec<Invalidation>) {
                 }
             }
             Invalidation::Analysis { tracks } => s.refresh_analysis(&tracks),
+            Invalidation::Attempts => {}
+            Invalidation::Learn => views::learn::on_open(s),
         }
     }
 }

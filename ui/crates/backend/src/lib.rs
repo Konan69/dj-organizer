@@ -9,6 +9,7 @@ mod library;
 pub mod loudness_gain;
 mod model;
 mod paths;
+pub mod practice;
 pub mod prep;
 pub mod rekordbox;
 mod store;
