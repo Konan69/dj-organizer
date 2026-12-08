@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rune::{
-    Color, El, Image, ImageCache, Pixels, SurfaceFit, TextStyle, Waker, el, oklch, row, text,
+    Color, El, Image, ImageCache, LineCap, Pixels, Shape, SurfaceFit, TextStyle, Waker,
+    canvas_with, el, oklch, row, text,
 };
 
 use crate::{ACCENT, CONTROL, MUTED, SECONDARY, SURFACE, State, WARN, keys};
@@ -96,6 +97,114 @@ pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
 
 thread_local! {
     static ICONS: RefCell<HashMap<&'static str, Pixels>> = RefCell::default();
+    static GRAIN: Pixels = build_grain();
+}
+
+fn build_grain() -> Pixels {
+    let size = 128usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let mut state: u32 = 0x9E37_79B9;
+    for px in rgba.chunks_exact_mut(4) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let v = (state >> 24) as u8;
+        let bright = if v > 127 { 255 } else { 0 };
+        let alpha = ((v & 7) + 2) as u8;
+        px[0] = bright;
+        px[1] = bright;
+        px[2] = bright;
+        px[3] = alpha;
+    }
+    Pixels::from_rgba(size as u32, size as u32, rgba)
+}
+
+pub(crate) fn grain() -> Pixels {
+    GRAIN.with(Pixels::clone)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn rgb_wave_color(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
+    let sum = (lo + md + hi).max(1e-4);
+    let r = ((lo / sum) * 1.9).min(1.0);
+    let g = ((md / sum) * 1.9).min(1.0);
+    let b = ((hi / sum) * 1.9).min(1.0);
+    Color {
+        r: srgb_to_linear(r),
+        g: srgb_to_linear(g),
+        b: srgb_to_linear(b),
+        a: alpha,
+    }
+}
+
+pub(crate) fn rgb_wave_core(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
+    let sum = (lo + md + hi).max(1e-4);
+    let r = (((lo / sum) * 1.9).min(1.0) + 0.28).min(1.0);
+    let g = (((md / sum) * 1.9).min(1.0) + 0.28).min(1.0);
+    let b = (((hi / sum) * 1.9).min(1.0) + 0.28).min(1.0);
+    Color {
+        r: srgb_to_linear(r),
+        g: srgb_to_linear(g),
+        b: srgb_to_linear(b),
+        a: alpha,
+    }
+}
+
+pub(crate) fn waveform_canvas(
+    rgb: Arc<Vec<[u8; 3]>>,
+    played: Option<f32>,
+    big: bool,
+) -> El {
+    canvas_with(move |[w, h], _| {
+        let mut shape = Shape::new().view_box(w, h);
+        let n = rgb.len();
+        if n == 0 || w <= 1.0 || h <= 1.0 {
+            return shape;
+        }
+        let mid = h * 0.5;
+        let step: f32 = if big { 2.5 } else { 2.0 };
+        let bar_w = (step - 0.5).max(1.0);
+        let mut x = 0.0_f32;
+        while x < w {
+            let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
+            let [r, g, b] = rgb[idx];
+            let lo = f32::from(r) / 255.0;
+            let md = f32::from(g) / 255.0;
+            let hi = f32::from(b) / 255.0;
+            let amp = lo.max(md).max(hi);
+            let bar_h = (amp * mid * 0.94).max(if amp > 0.02 { 1.0 } else { 0.0 });
+            if bar_h > 0.4 {
+                let frac = x / w;
+                let dim = match played {
+                    Some(p) if frac > p => 0.36,
+                    _ => 0.95,
+                };
+                let color = rgb_wave_color(lo, md, hi, dim);
+                shape = shape.rect([x, mid - bar_h, bar_w, bar_h * 2.0], color);
+                if big && bar_h > 3.0 {
+                    let core_h = bar_h * 0.42;
+                    let core = rgb_wave_core(lo, md, hi, dim * 0.85);
+                    shape = shape.rect([x, mid - core_h, bar_w, core_h * 2.0], core);
+                }
+            }
+            x += step;
+        }
+        if let Some(p) = played {
+            let px = (w * p.clamp(0.0, 1.0)).clamp(1.0, w - 1.0);
+            shape = shape
+                .rect([px - 2.5, 0.0, 5.0, h], Color::WHITE.alpha(0.18))
+                .line([px, 0.0], [px, h], 2.0, LineCap::Butt, Color::WHITE);
+        }
+        shape
+    })
 }
 
 pub(crate) fn icon(name: &str, size: f32, color: Color) -> El {
@@ -278,6 +387,18 @@ fn icon_paths(name: &str) -> Option<(&'static str, &'static str)> {
             r#"<circle cx="12" cy="12" r="1.8" /><ellipse cx="12" cy="12" rx="9" ry="3.4" /><ellipse cx="12" cy="12" rx="9" ry="3.4" transform="rotate(60 12 12)" /><ellipse cx="12" cy="12" rx="9" ry="3.4" transform="rotate(120 12 12)" />"#,
         ),
         "menu" => ("menu", r#"<path d="M4 7h16M4 12h16M4 17h16" />"#),
+        "practise" => (
+            "practise",
+            r#"<circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.5" /><circle cx="12" cy="12" r="1.4" fill="white" stroke="none" />"#,
+        ),
+        "perform" => (
+            "perform",
+            r#"<circle cx="12" cy="12" r="8.5" /><path d="m10 8.5 6 3.5-6 3.5z" fill="white" stroke="none" />"#,
+        ),
+        "smart" => (
+            "smart",
+            r#"<path d="M4 6h16l-6 7v5l-4-2v-3z" />"#,
+        ),
         _ => return None,
     })
 }

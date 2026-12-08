@@ -16,7 +16,7 @@ Headroom lets a DJ follow a musical idea while they can still hear it. An agent 
 
 ## Positioning
 
-The DJ plays and an agent works alongside, with full control of the app: everything the UI can do, the in-app agent (OpenCode 2) and external agents (MCP) can do too. DJ.Studio, djay Pro and DaJent are tools a DJ operates; Headroom is a partner that prepares, pushes back and remembers. It is also built around rekordbox, where the DJ's years of cues, grids, phrases and playlists already live; whether the DJ ever performs inside Headroom is left open.
+The DJ plays and an agent works alongside, with full control of the app: everything the UI can do, the in-app agent (OpenCode 2) and external agents (MCP) can do too. DJ.Studio, djay Pro and DaJent are tools a DJ operates; Headroom is a standalone DJ app with integrations (including rekordbox import/sync where the DJ's existing cues, grids, phrases and playlists live) and a partner that prepares, pushes back and remembers; whether the DJ ever performs inside Headroom is left open.
 
 ## Operating Context
 
@@ -30,16 +30,16 @@ The DJ plays and an agent works alongside, with full control of the app: everyth
 
 - Built (prototype, branch `poc/rune-ui`):
   - YouTube Music discovery, downloads and sync
-  - in-process rekordbox reads through rbox: playlists, cues, beatgrids, phrases, waveforms
+  - in-process rekordbox import and Headroom-owned SQLite analysis store: playlists, folders, smart lists, history, My Tags, cues, beatgrids, phrases, waveforms, 3-band EQ curves
   - saved sets with order, pair notes and rehearsal state
   - Studio: two-deck audition with volume fades only; EQ is drawn but not applied
   - Learn: a queue of reference videos
   - current tabs: Library, Set, Studio, Learn
 - Not built yet:
   - the embedded agent and its Action enum and MCP server
-  - static audio analysis exposed to the agent (the AV genome engine produces sections, downbeats, stems, bands and chroma)
-  - full rekordbox import
+  - Headroom's own local GPU/ONNX audio analysis engine (beatgrid, downbeats, phrases, key, loudness, energy)
   - dB leveling
+  - Studio real-time 3-band EQ and echo audio DSP
 - rekordbox and the files on disk change only through staged plans the DJ applies. Destructive actions are staged and reversible.
 - Terms: a *phrase* is a span of bars inside a track (intro, up, chorus, down, outro). A *phase* is a stretch of a set. They are different things.
 - Undecided: how phrase-aware prep should work (browsing passages, matching phrase shapes, or timing mixes to phrase changes); the home screen and how present the agent is. The owner left both to design research.

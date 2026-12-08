@@ -153,6 +153,11 @@ pub struct Curve {
     pub values: Vec<f32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewWave {
+    pub rgb: Vec<[u8; 3]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Analysis {
     pub status: AnalysisStatus,
@@ -381,6 +386,104 @@ impl Backend {
             .collect::<rusqlite::Result<_>>()?;
         Ok(info)
     }
+
+    pub fn overview_waveforms(&self, bins: usize) -> Result<HashMap<TrackId, OverviewWave>> {
+        let bins = bins.max(8);
+        let store = self.store.lock().unwrap();
+        let mut query = store.conn.prepare(&format!(
+            "SELECT track_id,source,kind,data FROM curves
+             WHERE kind IN ('low','mid','high','waveform')
+             ORDER BY track_id,{SOURCE_RANK},source DESC"
+        ))?;
+        let mut bands: HashMap<TrackId, (String, [Option<Vec<u8>>; 3])> = HashMap::new();
+        let mut mono: HashMap<TrackId, Vec<u8>> = HashMap::new();
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let track_id: TrackId = row.get(0)?;
+            let source: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let data: Vec<u8> = row.get(3)?;
+            if data.is_empty() {
+                continue;
+            }
+            match kind.as_str() {
+                "low" | "mid" | "high" => {
+                    let slot = match kind.as_str() {
+                        "low" => 0,
+                        "mid" => 1,
+                        _ => 2,
+                    };
+                    let entry = bands
+                        .entry(track_id)
+                        .or_insert_with(|| (source.clone(), [None, None, None]));
+                    if entry.0 == source && entry.1[slot].is_none() {
+                        entry.1[slot] = Some(data);
+                    }
+                }
+                "waveform" => {
+                    mono.entry(track_id).or_insert(data);
+                }
+                _ => {}
+            }
+        }
+        let mut out = HashMap::new();
+        for (id, (_, [low, mid, high])) in bands {
+            if let (Some(low), Some(mid), Some(high)) = (low, mid, high) {
+                let rgb = downsample_rgb(&low, &mid, &high, bins);
+                if !rgb.is_empty() {
+                    out.insert(id, OverviewWave { rgb });
+                }
+            }
+        }
+        for (id, samples) in mono {
+            if out.contains_key(&id) {
+                continue;
+            }
+            let rgb = downsample_mono(&samples, bins);
+            if !rgb.is_empty() {
+                out.insert(id, OverviewWave { rgb });
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn downsample_rgb(low: &[u8], mid: &[u8], high: &[u8], bins: usize) -> Vec<[u8; 3]> {
+    let len = low.len().min(mid.len()).min(high.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    let scale = |v: u8| ((u16::from(v) * 255) / 100).min(255) as u8;
+    (0..bins)
+        .map(|i| {
+            let start = i * len / bins;
+            let end = ((i + 1) * len / bins).max(start + 1).min(len);
+            let mut peaks = [0u8; 3];
+            for idx in start..end {
+                peaks[0] = peaks[0].max(scale(low[idx]));
+                peaks[1] = peaks[1].max(scale(mid[idx]));
+                peaks[2] = peaks[2].max(scale(high[idx]));
+            }
+            peaks
+        })
+        .collect()
+}
+
+fn downsample_mono(samples: &[u8], bins: usize) -> Vec<[u8; 3]> {
+    let len = samples.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let peak = samples.iter().copied().max().unwrap_or(1).max(1);
+    (0..bins)
+        .map(|i| {
+            let start = i * len / bins;
+            let end = ((i + 1) * len / bins).max(start + 1).min(len);
+            let raw = samples[start..end].iter().copied().max().unwrap_or(0);
+            let v = ((u16::from(raw) * 255) / u16::from(peak)).min(255) as u8;
+            [v / 3, (u16::from(v) * 2 / 3) as u8, v]
+        })
+        .collect()
 }
 
 fn curves(db: &Connection, track: TrackId, kinds: &[&str]) -> Result<HashMap<String, Curve>> {
@@ -554,5 +657,8 @@ mod tests {
         assert_eq!(model.tracks[0].bpm, Some(128.0));
         assert_eq!(model.tracks[0].key.as_deref(), Some("9A"));
         assert_eq!(model.tracks[0].analysis_available, Some(true));
+
+        let waves = backend.overview_waveforms(16).unwrap();
+        assert_eq!(waves.get(&id).unwrap().rgb.len(), 16);
     }
 }

@@ -37,6 +37,15 @@ pub(crate) struct StudioState {
     audition: Audition,
 }
 
+pub(crate) fn open_transition(s: &mut State, key: String) {
+    s.tab = Tab::Studio;
+    s.menu = false;
+    s.set_picker = None;
+    s.modal = None;
+    s.studio.selected = Some(key);
+    on_open(s);
+}
+
 pub(crate) fn on_open(s: &mut State) {
     if s.studio.loading || s.studio.saving {
         return;
@@ -58,7 +67,7 @@ pub(crate) fn on_open(s: &mut State) {
             let same_set = d
                 .draft
                 .as_ref()
-                .is_some_and(|old| old.set_id == draft.set_id);
+                .is_none_or(|old| old.set_id == draft.set_id);
             if !same_set {
                 s.studio.selected = None;
                 s.studio.audition = Audition::default();

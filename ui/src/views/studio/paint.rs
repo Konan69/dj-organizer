@@ -325,12 +325,49 @@ fn waveform(
         .as_ref()
         .filter(|b| !b.low.is_empty() && b.rate > 0.0)
     {
-        for (samples, color) in [
-            (&b.low, oklch(0.56, 0.17, 262.0)),
-            (&b.mid, oklch(0.7, 0.15, 55.0)),
-            (&b.high, oklch(0.9, 0.04, 75.0)),
-        ] {
-            shape = draw(shape, samples, b.rate, 100.0, color);
+        let len = b.low.len().min(b.mid.len()).min(b.high.len());
+        if len > 0 {
+            let step = 2u32;
+            let mut px = x0.floor() as u32;
+            let end_px = x1.ceil() as u32;
+            while px < end_px {
+                let x = (px as f32).max(x0);
+                let next = ((px + step) as f32).min(x1);
+                let from = (clip.source_at(view.time(x)) * b.rate).floor() as usize;
+                let to = ((clip.source_at(view.time(next)) * b.rate).ceil() as usize)
+                    .max(from + 1)
+                    .min(len);
+                if from < to {
+                    let peak = |samples: &[f32]| {
+                        (samples[from..to]
+                            .iter()
+                            .copied()
+                            .fold(0.0_f32, f32::max)
+                            / 100.0)
+                            .min(1.0)
+                    };
+                    let lo = peak(&b.low);
+                    let md = peak(&b.mid);
+                    let hi = peak(&b.high);
+                    let amp = lo.max(md).max(hi);
+                    let y = amp * half * 0.94;
+                    if y > 0.3 {
+                        let w = (next - x - 0.35).max(0.8);
+                        shape = shape.rect(
+                            [x, mid - y, w, 2.0 * y],
+                            kit::rgb_wave_color(lo, md, hi, 0.92),
+                        );
+                        if y > 3.0 {
+                            let core = y * 0.42;
+                            shape = shape.rect(
+                                [x, mid - core, w, 2.0 * core],
+                                kit::rgb_wave_core(lo, md, hi, 0.8),
+                            );
+                        }
+                    }
+                }
+                px += step;
+            }
         }
     } else if let Some(w) = &a.waveform {
         let max = w.samples.iter().copied().fold(1.0, f32::max);

@@ -96,6 +96,23 @@ pub(crate) fn summary(s: &State) -> Option<SetSummary> {
     })
 }
 
+pub(crate) fn draft(s: &State) -> Option<&Draft> {
+    s.set.draft.as_ref()
+}
+
+pub(crate) fn set_rehearsal(s: &mut State, key: String, state: Rehearsal) {
+    edit(s, move |draft| {
+        let tr = draft.transitions.entry(key).or_default();
+        tr.practiced = matches!(state, Rehearsal::Works);
+        tr.rehearsal = Some(state);
+    });
+}
+
+pub(crate) fn export_run_sheet(s: &mut State) {
+    s.tab = crate::Tab::Set;
+    ui::start_export(s, Export::RunSheet);
+}
+
 fn track(s: &State, id: Id) -> Option<&Track> {
     s.data.as_ref()?.tracks.iter().find(|track| track.id == id)
 }

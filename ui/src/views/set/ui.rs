@@ -936,7 +936,7 @@ fn transition_editor(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El 
     editor
 }
 
-fn start_export(s: &mut State, kind: Export) {
+pub(super) fn start_export(s: &mut State, kind: Export) {
     let dir = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .unwrap_or_default()

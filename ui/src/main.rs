@@ -21,65 +21,83 @@ use rune_kit::{Button, ButtonVariant, Kit, Placement, TextInput, popover};
 use views::library::Library;
 
 const BG: Color = Color {
-    r: 0.02315,
-    g: 0.02315,
-    b: 0.02122,
+    r: 0.00478,
+    g: 0.00518,
+    b: 0.00659,
     a: 1.0,
 };
 const SURFACE: Color = Color {
-    r: 0.01681,
-    g: 0.01681,
-    b: 0.01521,
+    r: 0.00700,
+    g: 0.00700,
+    b: 0.00913,
     a: 1.0,
 };
 const RAISED: Color = Color {
-    r: 0.03310,
-    g: 0.03310,
-    b: 0.03071,
+    r: 0.01002,
+    g: 0.01033,
+    b: 0.01370,
     a: 1.0,
 };
 const CONTROL: Color = Color {
-    r: 0.04971,
-    g: 0.04817,
-    b: 0.04519,
+    r: 0.01681,
+    g: 0.01764,
+    b: 0.02315,
+    a: 1.0,
+};
+const PANEL_TOP: Color = Color {
+    r: 0.01229,
+    g: 0.01229,
+    b: 0.01599,
+    a: 1.0,
+};
+const PANEL_BOT: Color = Color {
+    r: 0.00659,
+    g: 0.00659,
+    b: 0.00857,
     a: 1.0,
 };
 const INK: Color = Color {
     r: 0.93011,
     g: 0.93011,
-    b: 0.91310,
+    b: 0.93869,
     a: 1.0,
 };
 const MUTED: Color = Color {
-    r: 0.46869,
-    g: 0.46640,
-    b: 0.45034,
+    r: 0.26636,
+    g: 0.26636,
+    b: 0.31399,
     a: 1.0,
 };
 const ACCENT: Color = Color {
-    r: 0.99110,
-    g: 0.24620,
-    b: 0.14413,
+    r: 1.0,
+    g: 0.10224,
+    b: 0.04519,
     a: 1.0,
 };
 
 const SECONDARY: Color = Color {
-    r: 0.60717,
-    g: 0.60444,
-    b: 0.58534,
+    r: 0.55201,
+    g: 0.55201,
+    b: 0.60383,
     a: 1.0,
 };
 const WARN: Color = Color {
     r: 1.0,
-    g: 0.44021,
-    b: 0.06336,
+    g: 0.63760,
+    b: 0.13287,
     a: 1.0,
 };
 const LINE: Color = Color {
     r: 1.0,
     g: 1.0,
     b: 1.0,
-    a: 0.08,
+    a: 0.09,
+};
+const HIGHLIGHT: Color = Color {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.14,
 };
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -88,6 +106,8 @@ enum Tab {
     Library,
     Set,
     Studio,
+    Practise,
+    Perform,
     Learn,
 }
 
@@ -98,6 +118,7 @@ struct State {
     backend: Option<Arc<Backend>>,
     data: Option<LibraryState>,
     facts: HashMap<Id, TrackFacts>,
+    overviews: HashMap<Id, Arc<Vec<[u8; 3]>>>,
     library: Library,
     player: Preview,
     tab: Tab,
@@ -110,10 +131,13 @@ struct State {
     loading: bool,
     reload_id: u64,
     facts_loading: bool,
+    overviews_loading: bool,
     results: Option<(Sender<Update>, Waker)>,
     updates: Option<Receiver<Update>>,
     set: views::set::SetState,
     studio: views::studio::StudioState,
+    practise: views::practise::PractiseState,
+    perform: views::perform::PerformState,
     learn: views::learn::LearnState,
     tools: views::modals::ToolsState,
     inflight: u32,
@@ -167,6 +191,21 @@ impl State {
                     s.refresh_rows();
                 }
             });
+        }
+        if self.overviews.is_empty() && !self.overviews_loading {
+            self.overviews_loading = true;
+            self.request(
+                |backend| backend.overview_waveforms(64),
+                |s, result| {
+                    s.overviews_loading = false;
+                    if let Ok(waves) = result {
+                        s.overviews = waves
+                            .into_iter()
+                            .map(|(id, wave)| (id, Arc::new(wave.rgb)))
+                            .collect();
+                    }
+                },
+            );
         }
     }
 
@@ -271,17 +310,19 @@ fn top(s: &State) -> El {
         (Tab::Library, "Library", "library"),
         (Tab::Set, "Set", "playlist"),
         (Tab::Studio, "Studio", "studio"),
+        (Tab::Practise, "Practise", "practise"),
+        (Tab::Perform, "Perform", "perform"),
         (Tab::Learn, "Learn", "learn"),
     ] {
         let active = s.tab == tab;
-        let fg = if active { INK } else { MUTED };
+        let fg = if active { INK } else { SECONDARY };
         let mut label = row()
             .h(57.0)
-            .px(14.0)
+            .px(12.0)
             .center_y()
-            .gap(8.0)
-            .child(kit::icon(icon, 18.0, if active { ACCENT } else { MUTED }))
-            .child(text(title).font(TextStyle::new(14.0, 600.0)).color(fg));
+            .gap(7.0)
+            .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
+            .child(text(title).font(TextStyle::new(14.0, if active { 650.0 } else { 550.0 })).color(fg));
         let count = s.data.as_ref().map_or(0, |d| d.counts.learn_open);
         if tab == Tab::Learn && count > 0 {
             label = label.child(
@@ -290,14 +331,17 @@ fn top(s: &State) -> El {
                     .color(MUTED),
             );
         }
+        let bar = if active {
+            el().h(3.0)
+                .mx(10.0)
+                .radius(3.0)
+                .fill(ACCENT)
+                .shadow(0.0, 10.0, ACCENT.alpha(0.6))
+        } else {
+            el().h(3.0).mx(10.0).radius(3.0).fill(Color::TRANSPARENT)
+        };
         tabs = tabs.child(clickable(
-            col()
-                .child(label)
-                .child(el().h(3.0).mx(10.0).radius(3.0).fill(if active {
-                    ACCENT
-                } else {
-                    Color::TRANSPARENT
-                })),
+            col().child(label).child(bar),
             title,
             format!("tab-{title}"),
             move |s| {
@@ -308,6 +352,8 @@ fn top(s: &State) -> El {
                 match tab {
                     Tab::Set => views::set::on_open(s),
                     Tab::Studio => views::studio::on_open(s),
+                    Tab::Practise => views::practise::on_open(s),
+                    Tab::Perform => views::perform::on_open(s),
                     Tab::Learn => views::learn::on_open(s),
                     Tab::Library => {}
                 }
@@ -389,7 +435,8 @@ fn top(s: &State) -> El {
     );
     row()
         .h(60.0)
-        .fill(SURFACE)
+        .fill(PANEL_BOT)
+        .gradient(PANEL_TOP, PANEL_BOT)
         .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
         .pl(16.0)
         .pr(12.0)
@@ -410,12 +457,14 @@ fn top(s: &State) -> El {
                             el().size(30.0, 30.0)
                                 .radius(8.0)
                                 .fill(CONTROL)
+                                .border_gradient(1.0, HIGHLIGHT, LINE)
+                                .shadow(2.0, 8.0, Color::BLACK.alpha(0.45))
                                 .center()
-                                .child(kit::icon("logo", 18.0, INK)),
+                                .child(kit::icon("logo", 18.0, ACCENT)),
                         )
                         .child(
-                            text("dj-organizer")
-                                .font(TextStyle::new(15.0, 700.0).tracking(-0.15))
+                            text("Headroom")
+                                .font(TextStyle::new(15.0, 700.0).tracking(-0.2))
                                 .color(INK),
                         ),
                 )
@@ -727,15 +776,38 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             Tab::Library => views::library::view(s, &k, &mut layer),
             Tab::Set => views::set::view(s, &k),
             Tab::Studio => views::studio::view(s, &k),
+            Tab::Practise => views::practise::view(s, &k),
+            Tab::Perform => views::perform::view(s, &k),
             Tab::Learn => views::learn::view(s, &k),
         }
     };
-    let mut shell = col().w_full().h_full().fill(BG).child(top(s));
+    let grain = kit::grain();
+    let mut shell = col()
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .radial_gradient(
+            [0.86, 1.08],
+            [780.0, 520.0],
+            [(0.0, ACCENT.alpha(0.09)), (1.0, Color::TRANSPARENT)],
+        )
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_tile(&grain, [128.0, 128.0])
+                .hover_passes_below()
+                .a11y_hidden(),
+        )
+        .child(top(s));
     if s.menu {
         shell = shell.child(views::modals::menu(s, &k));
     }
     shell = shell.child(body.grow(1.0).min_h(0.0));
-    if matches!(s.tab, Tab::Library | Tab::Set) {
+    if matches!(
+        s.tab,
+        Tab::Library | Tab::Set | Tab::Practise | Tab::Perform
+    ) {
         shell = shell.child(player::view(s, &k));
     }
     if let Some(notice) = &s.notice {
@@ -826,7 +898,7 @@ fn main() -> ExitCode {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(views::library::on_key),
-        ..AppSpec::new("dj-organizer", (1280.0, 800.0), State::default, view)
+        ..AppSpec::new("Headroom", (1280.0, 800.0), State::default, view)
     };
     App::new(spec)
         .init(move || State {
@@ -835,7 +907,12 @@ fn main() -> ExitCode {
         })
         .on_key_capture(views::library::on_escape)
         .settle_ready(Duration::from_secs(10), |s| {
-            !s.loading && !s.facts_loading && !s.library.busy && s.inflight == 0 && s.covers.idle()
+            !s.loading
+                && !s.facts_loading
+                && !s.overviews_loading
+                && !s.library.busy
+                && s.inflight == 0
+                && s.covers.idle()
         })
         .run();
     ExitCode::SUCCESS

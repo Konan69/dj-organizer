@@ -1001,4 +1001,56 @@ mod tests {
             .unwrap();
         assert_eq!(ops_count, 0);
     }
+
+    #[test]
+    #[ignore]
+    fn real_rekordbox_import_idempotent_and_readable() {
+        let dir = std::env::temp_dir().join(format!(
+            "headroom-rb-verify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            std::env::set_var("DJ_DATA_DIR", &dir);
+        }
+        let backend = Backend::open().unwrap();
+        let first = backend.import_rekordbox().unwrap();
+        assert!(first.tracks_added > 100);
+        assert!(first.beats > 1000);
+        assert!(first.curves > 100);
+
+        let state = backend.state().unwrap();
+        assert!(!state.tracks.is_empty());
+        let model = backend.suggestion_model().unwrap();
+        assert!(model.tracks.iter().any(|t| t.bpm.is_some() && t.key.is_some()));
+        let waves = backend.overview_waveforms(64).unwrap();
+        assert!(!waves.is_empty());
+        let sample_id = *waves.keys().next().unwrap();
+        let analysis = backend.analysis(sample_id).unwrap();
+        assert!(!analysis.beats.is_empty());
+
+        let second = backend.import_rekordbox().unwrap();
+        assert_eq!(second.tracks_added, 0);
+        assert_eq!(second.tracks_matched, first.tracks_added);
+        assert_eq!(backend.ops_stats().unwrap().total, 0);
+
+        println!(
+            "REAL IMPORT OK: tracks={} playlists={} folders={} smart={} histories={} tags={} cues={} beats={} sections={} curves={} overview_waves={} issues={}",
+            first.tracks_added,
+            first.playlists,
+            first.folders,
+            first.smart_lists,
+            first.histories,
+            first.tags,
+            first.cues,
+            first.beats,
+            first.sections,
+            first.curves,
+            waves.len(),
+            first.issues.len(),
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

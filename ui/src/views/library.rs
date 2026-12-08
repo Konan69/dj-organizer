@@ -12,10 +12,10 @@ use rune_kit::{
 
 use crate::views::{modals, set};
 use crate::{
-    ACCENT, BG, CONTROL, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab, WARN, button,
-    clickable, keys, kit, player,
+    ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
+    WARN, button, clickable, keys, kit, player,
 };
-use dj_backend::{Id, LibraryState, Track, prep::TrackFacts};
+use dj_backend::{Id, LibraryState, PlaylistKind, Track, prep::TrackFacts};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Collection {
@@ -215,6 +215,17 @@ impl Library {
                 .unwrap_or(self.rows.len());
             self.rows[..known].reverse();
         }
+    }
+
+    pub fn step_track(&self, current: Option<Id>, delta: isize, data: &LibraryState) -> Option<Id> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let pos = current
+            .and_then(|id| self.rows.iter().position(|(idx, _)| data.tracks[*idx].id == id))
+            .unwrap_or(0);
+        let next = (pos as isize + delta).rem_euclid(self.rows.len() as isize) as usize;
+        Some(data.tracks[self.rows[next].0].id)
     }
 
     fn selected(&self) -> Vec<Id> {
@@ -516,11 +527,18 @@ fn table(s: &State, k: &Kit) -> El {
             .min(136.0)
             .resizable(false),
     );
+    if !compact {
+        table = table.column(
+            TableColumn::new("shape", "Shape")
+                .width(148.0)
+                .resizable(false),
+        );
+    }
     if !matches!(s.library.collection, Collection::Playlist(_)) {
         table = table.column(
             TableColumn::new("playlists", "Playlists")
-                .flex(0.40)
-                .min(112.0)
+                .flex(0.35)
+                .min(104.0)
                 .resizable(false),
         );
     }
@@ -595,6 +613,19 @@ fn table(s: &State, k: &Kit) -> El {
                         Cell::el(col().min_w(0.0).gap(2.0).child(title).children(artist))
                     }
                 }
+                "shape" => match s.overviews.get(&track.id).cloned() {
+                    Some(rgb) => Cell::el(
+                        el().w(136.0)
+                            .h(26.0)
+                            .child(kit::waveform_canvas(rgb, None, false).w_full().h_full()),
+                    ),
+                    None => Cell::el(
+                        el().w(136.0)
+                            .h(2.0)
+                            .radius(2.0)
+                            .fill(CONTROL),
+                    ),
+                },
                 "playlists" => {
                     let label = playlist_text(track, &s.library.playlist_names);
                     Cell::text(if label.is_empty() {
@@ -812,11 +843,16 @@ fn rail_item(
             .gap(10.0)
             .center_y()
             .radius(8.0)
-            .fill(if active { CONTROL } else { SURFACE })
-            .child(kit::icon(icon, 18.0, if active { INK } else { MUTED }))
+            .fill(if active { CONTROL } else { Color::TRANSPARENT })
+            .border_gradient(
+                if active { 1.0 } else { 0.0 },
+                HIGHLIGHT,
+                Color::TRANSPARENT,
+            )
+            .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
             .child(
                 text(label)
-                    .font(TextStyle::new(14.0, if active { 600.0 } else { 500.0 }))
+                    .font(TextStyle::new(14.0, if active { 650.0 } else { 500.0 }))
                     .color(if active { INK } else { SECONDARY })
                     .truncate()
                     .grow(1.0)
@@ -824,7 +860,7 @@ fn rail_item(
             )
             .children((count > 0 || dest == Collection::All).then(|| {
                 text(count.to_string())
-                    .font(TextStyle::new(12.0, 600.0))
+                    .font(TextStyle::new(12.0, 600.0).features("'tnum' 1"))
                     .color(color)
             })),
         label,
@@ -893,8 +929,12 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     ] {
         nav = nav.child(rail_item(s, k, dest, key, icon, title, count));
     }
-    nav = nav.child(group("Playlists").mt(16.0));
-    for p in &data.playlists {
+    nav = nav.child(group("Playlists").mt(18.0));
+    for p in data
+        .playlists
+        .iter()
+        .filter(|p| p.kind == PlaylistKind::Playlist)
+    {
         nav = nav.child(rail_item(
             s,
             k,
@@ -904,6 +944,44 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
             &p.name,
             p.count,
         ));
+    }
+    let smarts: Vec<_> = data
+        .playlists
+        .iter()
+        .filter(|p| p.kind == PlaylistKind::Smart)
+        .collect();
+    if !smarts.is_empty() {
+        nav = nav.child(group("Smart lists").mt(18.0));
+        for p in smarts {
+            nav = nav.child(rail_item(
+                s,
+                k,
+                Collection::Playlist(p.id),
+                format!("playlist-{}", p.id),
+                "smart",
+                &p.name,
+                p.count,
+            ));
+        }
+    }
+    let histories: Vec<_> = data
+        .playlists
+        .iter()
+        .filter(|p| p.kind == PlaylistKind::History && p.count > 0)
+        .collect();
+    if !histories.is_empty() {
+        nav = nav.child(group("History").mt(18.0));
+        for p in histories.into_iter().take(12) {
+            nav = nav.child(rail_item(
+                s,
+                k,
+                Collection::Playlist(p.id),
+                format!("playlist-{}", p.id),
+                "history",
+                &p.name,
+                p.count,
+            ));
+        }
     }
     col()
         .key("playlist-sidebar")
