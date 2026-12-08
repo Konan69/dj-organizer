@@ -2389,7 +2389,7 @@ fn coach_strip(s: &State) -> El {
                         } else {
                             "Help me set up a practice drill"
                         };
-                        agent::open_with_prompt(s, prompt, None);
+                        agent::open_with_prompt(s, prompt);
                     },
                 ))
                 .child(clickable(

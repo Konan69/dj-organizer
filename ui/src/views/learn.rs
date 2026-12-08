@@ -1027,7 +1027,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
             false,
             false,
             "learn-mix-ask-agent".into(),
-            move |s| agent::open_with_prompt(s, ask_prompt, None),
+            move |s| agent::open_with_prompt(s, ask_prompt),
         ))
         .child(compact_btn(
             if s.learn.decomposing {
@@ -1556,7 +1556,6 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
                     |s| agent::open_with_prompt(
                         s,
                         "Review this practice take and tell me what to adjust on the next run",
-                        None,
                     ),
                 ))
                 .child(compact_btn(

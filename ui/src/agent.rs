@@ -141,14 +141,11 @@ fn kill_child(slot: &Mutex<Option<(u64, Child)>>) {
     }
 }
 
-pub(crate) fn open_with_prompt(s: &mut State, prompt: &str, tx: Option<&mut Tx>) {
+pub(crate) fn open_with_prompt(s: &mut State, prompt: &str) {
     s.menu = false;
     s.set_picker = None;
     s.agent.open = true;
     s.agent.input = TextEdit::new(prompt);
-    if let Some(tx) = tx {
-        tx.focus("command-bar-input", true);
-    }
 }
 
 pub(crate) fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -551,7 +548,8 @@ fn build_prompt_with_context(
                 channel,
                 segments,
             } => {
-                let mut description = format!("{title} ({video_id})");
+                let mut description = format!("{} ({video_id})", one_line(title));
+                let channel = one_line(channel);
                 if !channel.is_empty() {
                     let _ = write!(description, " · {channel}");
                 }
