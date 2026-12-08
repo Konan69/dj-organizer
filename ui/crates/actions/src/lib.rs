@@ -1,17 +1,117 @@
 use std::sync::Arc;
 
-use anyhow::Result;
-use dj_backend::Backend;
+use anyhow::{Context, Result};
 use dj_backend::Id as TrackId;
+use dj_backend::analysis::AnalysisPhrase;
+use dj_backend::prep::{Draft, GapKind, OpenedSet, SetSummary, SuggestionRequest};
+use dj_backend::{Backend, Track};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 pub const SURFACE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
+    #[schemars(description = "Summarize the library and list its playlists.")]
+    LibrarySummary,
+    #[schemars(description = "Find tracks by title, artist, filename, playlist, key, or BPM.")]
+    SearchTracks {
+        query: Option<String>,
+        playlist_id: Option<TrackId>,
+        key: Option<String>,
+        bpm_min: Option<f64>,
+        bpm_max: Option<f64>,
+        limit: Option<usize>,
+    },
+    #[schemars(description = "Read a track's metadata and analysis summary.")]
+    TrackDetails { track: TrackId },
+    #[schemars(description = "Queue selected tracks or all tracks missing analysis.")]
+    AnalyzeTracks { tracks: Option<Vec<TrackId>> },
+    #[schemars(description = "Stage tracks to be added to or removed from a playlist.")]
+    PlaylistMembership {
+        playlist: TrackId,
+        tracks: Vec<TrackId>,
+        add: bool,
+    },
+    #[schemars(
+        description = "Stage a move into a playlist, optionally removing tracks from a source playlist."
+    )]
+    MoveTracks {
+        from: Option<TrackId>,
+        to: TrackId,
+        tracks: Vec<TrackId>,
+    },
+    #[schemars(description = "Replace the user-edited sections of a track.")]
+    EditSections {
+        track: TrackId,
+        sections: Vec<SectionInput>,
+    },
+    #[schemars(description = "List saved sets.")]
+    ListSets,
+    #[schemars(description = "Read a saved set or the active set when no ID is supplied.")]
+    GetSet { set_id: Option<String> },
+    #[schemars(description = "Create and activate a set, optionally starting from the active set.")]
+    CreateSet {
+        name: String,
+        from_current: Option<bool>,
+    },
+    #[schemars(description = "Open a saved set and show it when the GUI is available.")]
+    OpenSet { id: String },
+    #[schemars(description = "Rename a saved set.")]
+    RenameSet { id: String, name: String },
+    #[schemars(description = "Delete a saved set from Headroom.")]
+    DeleteSet { id: String },
+    #[schemars(description = "Replace the ordered track list of a saved or active set.")]
+    SetTracks {
+        set_id: Option<String>,
+        track_ids: Vec<TrackId>,
+    },
+    #[schemars(
+        description = "Update the supplied settings for a transition in a saved or active set."
+    )]
+    UpdateTransition {
+        set_id: Option<String>,
+        from_track: TrackId,
+        to_track: TrackId,
+        bars: Option<u8>,
+        #[schemars(
+            description = "bass-swap, crossfade, high-to-low, low-to-high, echo-out, cut, or custom"
+        )]
+        preset: Option<String>,
+        notes: Option<String>,
+        #[schemars(description = "not-tried, needs-work, or works")]
+        rehearsal: Option<String>,
+        offset_beats: Option<f64>,
+    },
+    #[schemars(
+        description = "Suggest tracks to follow the seed or the track at the supplied zero-based index."
+    )]
+    SuggestNext {
+        set_id: Option<String>,
+        after_index: Option<usize>,
+        limit: Option<usize>,
+    },
+    #[schemars(description = "Find missing files and analysis in a saved or active set.")]
+    SetGaps { set_id: Option<String> },
+    #[schemars(description = "Start preview playback in the GUI.")]
+    PreviewPlay { track: TrackId },
+    #[schemars(description = "Pause preview playback in the GUI.")]
     PreviewPause,
+    #[schemars(description = "Show a tab in the GUI.")]
+    ShowTab { tab: Tab },
+    #[schemars(description = "Select a track in the GUI.")]
+    SelectTrack { track: TrackId },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SectionInput {
+    pub start: f64,
+    pub end: f64,
+    pub label: String,
+    pub kind: u16,
+    pub mood: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -62,21 +162,418 @@ pub trait AnalysisEnqueuer: Send + Sync {
     fn enqueue(&self, tracks: &[TrackId]) -> usize;
 }
 
+#[derive(Default)]
+pub struct NoopUi;
+
+impl UiControl for NoopUi {
+    fn send(&self, _: UiCommand) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct NoopInvalidator;
+
+impl Invalidator for NoopInvalidator {
+    fn invalidate(&self, _: &[Invalidation]) {}
+}
+
+#[derive(Default)]
+pub struct NoopAnalysis;
+
+impl AnalysisEnqueuer for NoopAnalysis {
+    fn enqueue(&self, _: &[TrackId]) -> usize {
+        0
+    }
+}
+
 pub struct Dispatcher {
-    _backend: Arc<Backend>,
+    backend: Arc<Backend>,
+    ui: Arc<dyn UiControl>,
+    invalidator: Arc<dyn Invalidator>,
+    analysis: Arc<dyn AnalysisEnqueuer>,
 }
 
 impl Dispatcher {
     pub fn new(
-        _backend: Arc<Backend>,
-        _ui: Arc<dyn UiControl>,
-        _invalidator: Arc<dyn Invalidator>,
-        _analysis: Arc<dyn AnalysisEnqueuer>,
+        backend: Arc<Backend>,
+        ui: Arc<dyn UiControl>,
+        invalidator: Arc<dyn Invalidator>,
+        analysis: Arc<dyn AnalysisEnqueuer>,
     ) -> Self {
-        todo!()
+        Self {
+            backend,
+            ui,
+            invalidator,
+            analysis,
+        }
     }
 
-    pub fn dispatch(&self, _action: Action) -> Result<ActionOutcome> {
-        todo!()
+    pub fn backend(&self) -> &Arc<Backend> {
+        &self.backend
+    }
+
+    pub fn send_ui(&self, command: UiCommand) -> bool {
+        self.ui.send(command)
+    }
+
+    pub fn invalidate(&self, scopes: &[Invalidation]) {
+        if !scopes.is_empty() {
+            self.invalidator.invalidate(scopes);
+        }
+    }
+
+    pub fn dispatch(&self, action: Action) -> Result<ActionOutcome> {
+        let backend = &self.backend;
+        let mut invalidation = Vec::new();
+        let mut ui_dispatched = false;
+        let data = match action {
+            Action::LibrarySummary => {
+                let state = backend.state()?;
+                let counts = state.counts;
+                let playlists: Vec<_> = state
+                    .playlists
+                    .iter()
+                    .map(|playlist| {
+                        json!({
+                            "id": playlist.id,
+                            "name": playlist.name,
+                            "kind": playlist.kind.as_str(),
+                            "parent_id": playlist.parent_id,
+                            "count": playlist.count,
+                            "is_manual": playlist.is_manual,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "track_count": counts.tracks,
+                    "counts": {
+                        "tracks": counts.tracks,
+                        "favorites": counts.favorites,
+                        "unfiled": counts.unfiled,
+                        "pending_deletes": counts.pending_deletes,
+                        "duplicates": counts.duplicates,
+                        "learn_open": counts.learn_open,
+                    },
+                    "playlists": playlists,
+                })
+            }
+            Action::SearchTracks {
+                query,
+                playlist_id,
+                key,
+                bpm_min,
+                bpm_max,
+                limit,
+            } => {
+                let query = query
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .map(str::to_lowercase);
+                let mut found = Vec::new();
+                for track in backend.state()?.tracks {
+                    if found.len() == limit.unwrap_or(50) {
+                        break;
+                    }
+                    if playlist_id.is_some_and(|id| !track.playlists.contains(&id)) {
+                        continue;
+                    }
+                    if let Some(query) = &query
+                        && ![
+                            track.name(),
+                            track.artist.as_deref().unwrap_or_default(),
+                            &track.filename,
+                        ]
+                        .iter()
+                        .any(|value| value.to_lowercase().contains(query))
+                    {
+                        continue;
+                    }
+                    let info = backend.track_info(track.id)?;
+                    if key.as_ref().is_some_and(|key| {
+                        !info
+                            .key
+                            .as_ref()
+                            .is_some_and(|value| value.eq_ignore_ascii_case(key.trim()))
+                    }) || bpm_min.is_some_and(|min| !info.bpm.is_some_and(|bpm| bpm >= min))
+                        || bpm_max.is_some_and(|max| !info.bpm.is_some_and(|bpm| bpm <= max))
+                    {
+                        continue;
+                    }
+                    let mut result = track_json(&track);
+                    result["bpm"] = json!(info.bpm);
+                    result["key"] = json!(info.key);
+                    found.push(result);
+                }
+                json!(found)
+            }
+            Action::TrackDetails { track } => {
+                let metadata = backend
+                    .state()?
+                    .tracks
+                    .into_iter()
+                    .find(|item| item.id == track)
+                    .context("Track not found")?;
+                let track_info = backend.track_info(track)?;
+                let analysis = backend.analysis(track)?;
+                json!({
+                    "track": track_json(&metadata),
+                    "track_info": track_info,
+                    "analysis": {
+                        "status": analysis.status,
+                        "duration": analysis.duration,
+                        "bpm": track_info.bpm,
+                        "key": track_info.key,
+                        "loudness": analysis.loudness,
+                        "phrases": analysis.phrases,
+                        "cues": analysis.cues,
+                        "beat_count": analysis.beats.len(),
+                    },
+                })
+            }
+            Action::AnalyzeTracks { tracks } => {
+                let tracks = match tracks {
+                    Some(tracks) => tracks,
+                    None => backend.tracks_missing_analysis()?,
+                };
+                let enqueued = self.analysis.enqueue(&tracks);
+                invalidation.push(Invalidation::Analysis { tracks });
+                json!({ "enqueued": enqueued })
+            }
+            Action::PlaylistMembership {
+                playlist,
+                tracks,
+                add,
+            } => {
+                let changed = backend.membership(playlist, &tracks, add)?;
+                invalidation.push(Invalidation::Library);
+                json!({ "changed": changed })
+            }
+            Action::MoveTracks { from, to, tracks } => {
+                let moved = backend.move_tracks(from, to, &tracks)?;
+                invalidation.push(Invalidation::Library);
+                json!({ "added": moved.added, "removed": moved.removed })
+            }
+            Action::EditSections { track, sections } => {
+                let sections = sections
+                    .into_iter()
+                    .map(|section| AnalysisPhrase {
+                        start: section.start,
+                        end: section.end,
+                        label: section.label,
+                        kind: section.kind,
+                        mood: section.mood,
+                    })
+                    .collect();
+                backend.edit_sections(track, sections)?;
+                invalidation.push(Invalidation::Analysis {
+                    tracks: vec![track],
+                });
+                Value::Null
+            }
+            Action::ListSets => json!(backend.sets()?.iter().map(summary_json).collect::<Vec<_>>()),
+            Action::GetSet { set_id } => draft_json(&backend.draft(set_id.as_deref())?)?,
+            Action::CreateSet { name, from_current } => {
+                let active = backend.draft(None)?;
+                let opened = backend.create_set(
+                    &name,
+                    from_current.unwrap_or(false),
+                    (&active.set_id, active.revision),
+                )?;
+                invalidation.push(Invalidation::Sets);
+                opened_json(&opened)?
+            }
+            Action::OpenSet { id } => {
+                let active = backend.draft(None)?;
+                let opened = backend.open_set(&id, (&active.set_id, active.revision))?;
+                ui_dispatched = self.send_ui(UiCommand::OpenSet { id });
+                invalidation.push(Invalidation::Sets);
+                opened_json(&opened)?
+            }
+            Action::RenameSet { id, name } => {
+                let summary = backend.rename_set(&id, &name)?;
+                invalidation.push(Invalidation::Sets);
+                summary_json(&summary)
+            }
+            Action::DeleteSet { id } => {
+                let opened = backend.delete_set(&id)?;
+                invalidation.push(Invalidation::Sets);
+                opened_json(&opened)?
+            }
+            Action::SetTracks { set_id, track_ids } => {
+                let mut draft = backend.draft(set_id.as_deref())?;
+                draft.track_ids = track_ids;
+                invalidation.push(Invalidation::Sets);
+                draft_json(&backend.save_draft(draft)?)?
+            }
+            Action::UpdateTransition {
+                set_id,
+                from_track,
+                to_track,
+                bars,
+                preset,
+                notes,
+                rehearsal,
+                offset_beats,
+            } => {
+                let mut draft = backend.draft(set_id.as_deref())?;
+                let transition = draft
+                    .transitions
+                    .entry(format!("{from_track}:{to_track}"))
+                    .or_default();
+                if let Some(bars) = bars {
+                    transition.bars = Some(bars);
+                }
+                if let Some(preset) = preset {
+                    transition.preset = Some(
+                        serde_json::from_value(json!(preset))
+                            .context("Invalid transition preset")?,
+                    );
+                }
+                if let Some(notes) = notes {
+                    transition.notes = notes;
+                }
+                if let Some(rehearsal) = rehearsal {
+                    transition.rehearsal = Some(
+                        serde_json::from_value(json!(rehearsal))
+                            .context("Invalid rehearsal status")?,
+                    );
+                }
+                if let Some(offset_beats) = offset_beats {
+                    transition.offset_beats = Some(offset_beats);
+                }
+                invalidation.push(Invalidation::Sets);
+                draft_json(&backend.save_draft(draft)?)?
+            }
+            Action::SuggestNext {
+                set_id,
+                after_index,
+                limit,
+            } => {
+                let draft = backend.draft(set_id.as_deref())?;
+                let seed = match after_index {
+                    Some(index) => Some(
+                        *draft
+                            .track_ids
+                            .get(index)
+                            .context("Track index out of range")?,
+                    ),
+                    None => draft.seed(),
+                };
+                let suggestions = backend.suggestions(
+                    Some(&draft.set_id),
+                    SuggestionRequest {
+                        seed,
+                        limit,
+                        ..Default::default()
+                    },
+                )?;
+                let suggestions: Vec<_> = suggestions
+                    .into_iter()
+                    .map(|track| {
+                        json!({
+                            "track_id": track.track_id,
+                            "source_id": track.source_id,
+                            "title": track.title,
+                            "artist": track.artist,
+                            "bpm": track.bpm,
+                            "key": track.key,
+                            "loudness": track.loudness,
+                            "analysis_available": track.analysis_available,
+                            "cue_count": track.cue_count,
+                        })
+                    })
+                    .collect();
+                json!({ "suggestions": suggestions, "gaps": self.gaps(Some(&draft.set_id))? })
+            }
+            Action::SetGaps { set_id } => self.gaps(set_id.as_deref())?,
+            Action::PreviewPlay { track } => {
+                ui_dispatched = self.send_ui(UiCommand::PreviewPlay { track });
+                Value::Null
+            }
+            Action::PreviewPause => {
+                ui_dispatched = self.send_ui(UiCommand::PreviewPause);
+                Value::Null
+            }
+            Action::ShowTab { tab } => {
+                ui_dispatched = self.send_ui(UiCommand::ShowTab { tab });
+                Value::Null
+            }
+            Action::SelectTrack { track } => {
+                ui_dispatched = self.send_ui(UiCommand::SelectTrack { track });
+                Value::Null
+            }
+        };
+        self.invalidate(&invalidation);
+        Ok(ActionOutcome {
+            data,
+            invalidation,
+            ui_dispatched,
+        })
+    }
+
+    fn gaps(&self, set_id: Option<&str>) -> Result<Value> {
+        let gaps: Vec<_> = self
+            .backend
+            .gaps(set_id)?
+            .into_iter()
+            .map(|gap| {
+                json!({
+                    "kind": match gap.kind {
+                        GapKind::File => "file",
+                        GapKind::Analysis => "analysis",
+                    },
+                    "track_id": gap.track_id,
+                    "title": gap.title,
+                    "missing": gap.missing,
+                })
+            })
+            .collect();
+        Ok(json!(gaps))
     }
 }
+
+fn track_json(track: &Track) -> Value {
+    json!({
+        "id": track.id,
+        "filename": track.filename,
+        "folder": track.folder,
+        "ext": track.ext,
+        "size": track.size,
+        "added_at": track.added_at,
+        "title": track.title,
+        "artist": track.artist,
+        "duration": track.duration,
+        "bitrate": track.bitrate,
+        "favorite": track.favorite,
+        "playlists": track.playlists,
+        "pending_delete": track.pending_delete,
+    })
+}
+
+fn draft_json(draft: &Draft) -> Result<Value> {
+    let mut value = serde_json::to_value(draft)?;
+    value["set_id"] = json!(draft.set_id);
+    value["name"] = json!(draft.name);
+    Ok(value)
+}
+
+fn summary_json(set: &SetSummary) -> Value {
+    json!({
+        "id": set.id,
+        "name": set.name,
+        "track_count": set.track_count,
+        "updated_at": set.updated_at,
+    })
+}
+
+fn opened_json(opened: &OpenedSet) -> Result<Value> {
+    Ok(json!({
+        "draft": draft_json(&opened.draft)?,
+        "sets": opened.sets.as_ref().map(|sets| sets.iter().map(summary_json).collect::<Vec<_>>()),
+    }))
+}
+
+#[cfg(test)]
+mod tests;
