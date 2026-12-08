@@ -1,11 +1,19 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dj_backend::Backend;
 use dj_backend::Id as TrackId;
 use dj_backend::analysis::Source;
 use dj_backend::analysis_write::AnalysisPayload;
 use serde::Serialize;
+
+mod beats;
+mod decode;
+mod iron_grid;
+mod key;
+mod loudness;
+mod phrases;
+mod waveform;
 
 pub mod queue;
 
@@ -47,14 +55,107 @@ pub struct TrackReport {
     pub error: Option<String>,
 }
 
-pub fn analyze_file(_path: &Path, _models_dir: &Path) -> Result<Analyzed> {
-    todo!()
+pub fn analyze_file(path: &Path, models_dir: &Path) -> Result<Analyzed> {
+    let pcm = decode::decode(path).with_context(|| format!("decode {}", path.display()))?;
+    let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
+    let loudness = loudness::measure(&pcm.stereo, pcm.rate)?;
+    drop(pcm.stereo);
+    let mono_22k = decode::resample(&pcm.mono, pcm.rate, 22_050);
+    let mono_44k = decode::resample(&pcm.mono, pcm.rate, 44_100);
+    let curves = waveform::curves(&mono_44k, 44_100);
+    let (beats, bpm, engine) = beats::analyze(&mono_22k, &mono_44k, models_dir, duration);
+    let phrases = phrases::segment(&beats, &curves, duration);
+    let keys = key::estimate(&mono_22k, duration);
+    Ok(Analyzed {
+        payload: AnalysisPayload {
+            duration: Some(duration),
+            bpm,
+            key: keys.first().map(|segment| segment.key.clone()),
+            beats,
+            phrases,
+            keys,
+            loudness: Some(loudness),
+            curves,
+        },
+        engine,
+    })
 }
 
-pub fn analyze_track(_backend: &Backend, _track: TrackId) -> Result<TrackReport> {
-    todo!()
+pub fn analyze_track(backend: &Backend, track: TrackId) -> Result<TrackReport> {
+    analyze_track_with(backend, track, |payload| {
+        backend.write_analysis(track, &source(), payload)?;
+        Ok(true)
+    })?
+    .context("analysis cancelled")
 }
 
-pub fn analyze_missing(_backend: &Backend) -> Result<Vec<TrackReport>> {
-    todo!()
+fn analyze_track_with(
+    backend: &Backend,
+    track: TrackId,
+    commit: impl FnOnce(&AnalysisPayload) -> Result<bool>,
+) -> Result<Option<TrackReport>> {
+    let path = backend
+        .audio_path(track)
+        .with_context(|| format!("audio file unavailable for track {track}"))?;
+    let Analyzed { payload, engine } = analyze_file(&path, &backend.models_dir())?;
+    if !commit(&payload)? {
+        return Ok(None);
+    }
+    let loudness = payload.loudness;
+    Ok(Some(TrackReport {
+        track_id: track,
+        path,
+        source: source().as_str().into_owned(),
+        engine: Some(engine),
+        duration: payload.duration,
+        bpm: payload.bpm,
+        key: payload.key,
+        beats: payload.beats.len(),
+        downbeats: payload.beats.iter().filter(|beat| beat.beat == 1).count(),
+        phrases: payload
+            .phrases
+            .into_iter()
+            .map(|phrase| phrase.label)
+            .collect(),
+        integrated_lufs: loudness.and_then(|level| level.integrated_lufs),
+        peak_db: loudness.and_then(|level| level.peak_db),
+        curves: payload
+            .curves
+            .into_iter()
+            .map(|curve| curve.kind.to_owned())
+            .collect(),
+        error: None,
+    }))
 }
+
+pub fn analyze_file_into(backend: &Backend, path: &Path) -> Result<TrackReport> {
+    analyze_track(backend, backend.register_audio_file(path)?)
+}
+
+pub fn analyze_missing(backend: &Backend) -> Result<Vec<TrackReport>> {
+    Ok(backend
+        .tracks_missing_analysis()?
+        .into_iter()
+        .map(|track| {
+            analyze_track(backend, track).unwrap_or_else(|error| TrackReport {
+                track_id: track,
+                path: backend.audio_path(track).unwrap_or_default(),
+                source: source().as_str().into_owned(),
+                engine: None,
+                duration: None,
+                bpm: None,
+                key: None,
+                beats: 0,
+                downbeats: 0,
+                phrases: Vec::new(),
+                integrated_lufs: None,
+                peak_db: None,
+                curves: Vec::new(),
+                error: Some(format!("{error:#}")),
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;
