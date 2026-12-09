@@ -1186,8 +1186,8 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             .min_w(0.0);
         tools = tools.child(
             row()
-                .w(300.0)
-                .min_w(140.0)
+                .w(200.0)
+                .min_w(120.0)
                 .shrink()
                 .h(36.0)
                 .center_y()
@@ -1236,7 +1236,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             })
             .count();
         let f = &s.library.filters;
-        let mut pills = row().gap(8.0).center_y().mx(8.0);
+        let mut pills = row().gap(6.0).center_y().mx(4.0);
         let mut pill_specs: Vec<(&str, &str, usize, bool, fn(&mut Filters))> = vec![
             (
                 "Duplicates",
@@ -1245,7 +1245,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 f.duplicates,
                 |f| f.duplicates = !f.duplicates,
             ),
-            ("In 2+ playlists", "filter-shared", 0, f.shared, |f| {
+            ("2+ playlists", "filter-shared", 0, f.shared, |f| {
                 f.shared = !f.shared
             }),
             ("Deleting", "filter-deleting", 0, f.staged, |f| {
@@ -1289,8 +1289,8 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             pills = pills.child(clickable(
                 row()
                     .h(30.0)
-                    .px(12.0)
-                    .gap(6.0)
+                    .px(10.0)
+                    .gap(5.0)
                     .center_y()
                     .radius(100.0)
                     .fill(fill)
@@ -1355,7 +1355,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .current(Some(quality))
                     .label("Quality")
                     .appearance(SelectAppearance::Field)
-                    .width(150.0)
+                    .width(126.0)
                     .open(s.library.quality_open)
                     .step_closed(true)
                     .on_toggle(|s: &mut State| s.library.quality_open = !s.library.quality_open)
@@ -1405,7 +1405,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .current(Some(sort))
                     .label("Sort by")
                     .appearance(SelectAppearance::Field)
-                    .width(130.0)
+                    .width(114.0)
                     .open(s.library.sort_open)
                     .step_closed(true)
                     .on_toggle(|s: &mut State| s.library.sort_open = !s.library.sort_open)
