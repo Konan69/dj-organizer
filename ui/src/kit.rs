@@ -134,9 +134,30 @@ fn srgb_to_linear(c: f32) -> f32 {
 
 pub(crate) fn rgb_wave_color(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
     let sum = (lo + md + hi).max(1e-4);
-    let r = ((lo / sum) * 1.9).min(1.0);
-    let g = ((md / sum) * 1.9).min(1.0);
-    let b = ((hi / sum) * 1.9).min(1.0);
+    let nl = lo / sum;
+    let nm = md / sum;
+    let nh = hi / sum;
+    let (r, g, b) = if nl >= nm && nl >= nh {
+        let warm = (nm * 1.4).clamp(0.0, 1.0);
+        let mag = (nh * 1.6).clamp(0.0, 1.0);
+        (
+            1.0,
+            (52.0 + warm * 92.0) / 255.0,
+            (56.0 + mag * 140.0) / 255.0,
+        )
+    } else if nh >= nm {
+        (
+            ((48.0 + nl * 140.0).min(255.0)) / 255.0,
+            (158.0 + nm * 72.0) / 255.0,
+            1.0,
+        )
+    } else {
+        (
+            (62.0 + nl * 175.0) / 255.0,
+            (196.0 + nm * 55.0) / 255.0,
+            (142.0 + nh * 105.0) / 255.0,
+        )
+    };
     Color {
         r: srgb_to_linear(r),
         g: srgb_to_linear(g),
@@ -146,14 +167,11 @@ pub(crate) fn rgb_wave_color(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
 }
 
 pub(crate) fn rgb_wave_core(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
-    let sum = (lo + md + hi).max(1e-4);
-    let r = (((lo / sum) * 1.9).min(1.0) + 0.28).min(1.0);
-    let g = (((md / sum) * 1.9).min(1.0) + 0.28).min(1.0);
-    let b = (((hi / sum) * 1.9).min(1.0) + 0.28).min(1.0);
+    let base = rgb_wave_color(lo, md, hi, alpha);
     Color {
-        r: srgb_to_linear(r),
-        g: srgb_to_linear(g),
-        b: srgb_to_linear(b),
+        r: (base.r + 0.22).min(1.0),
+        g: (base.g + 0.22).min(1.0),
+        b: (base.b + 0.22).min(1.0),
         a: alpha,
     }
 }
@@ -169,9 +187,10 @@ pub(crate) fn waveform_canvas(
         if n == 0 || w <= 1.0 || h <= 1.0 {
             return shape;
         }
+        shape = shape.rect([0.0, 0.0, w, h], Color::BLACK);
         let mid = h * 0.5;
-        let step: f32 = if big { 2.5 } else { 2.0 };
-        let bar_w = (step - 0.5).max(1.0);
+        let step: f32 = if big { 1.5 } else { 1.25 };
+        let bar_w = if big { 1.35 } else { 1.15 };
         let mut x = 0.0_f32;
         while x < w {
             let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
@@ -185,12 +204,12 @@ pub(crate) fn waveform_canvas(
                 let frac = x / w;
                 let dim = match played {
                     Some(p) if frac > p => 0.36,
-                    _ => 0.95,
+                    _ => 0.98,
                 };
                 let color = rgb_wave_color(lo, md, hi, dim);
                 shape = shape.rect([x, mid - bar_h, bar_w, bar_h * 2.0], color);
-                if big && bar_h > 3.0 {
-                    let core_h = bar_h * 0.42;
+                if bar_h > 3.5 {
+                    let core_h = bar_h * if big { 0.42 } else { 0.34 };
                     let core = rgb_wave_core(lo, md, hi, dim * 0.85);
                     shape = shape.rect([x, mid - core_h, bar_w, core_h * 2.0], core);
                 }

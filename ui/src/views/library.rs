@@ -67,6 +67,7 @@ struct Filters {
     duplicates: bool,
     shared: bool,
     staged: bool,
+    headroom: bool,
     unanalyzed: bool,
     no_loudness: bool,
     quality: Option<bool>,
@@ -140,6 +141,9 @@ impl Library {
             .filter(|(_, t)| {
                 let fact = facts.get(&t.id);
                 let analyzed = fact.is_some_and(|f| f.beat_source.is_some());
+                let by_headroom = fact
+                    .and_then(|f| f.beat_source.as_ref())
+                    .is_some_and(|s| matches!(s, Source::Model(_) | Source::UserEdit));
                 let has_loudness = fact
                     .and_then(|f| f.loudness)
                     .and_then(|l| l.integrated_lufs)
@@ -148,6 +152,7 @@ impl Library {
                     && (!self.filters.duplicates || duplicates.contains(&t.id))
                     && (!self.filters.shared || t.playlists.len() > 1)
                     && (!self.filters.staged || t.pending_delete)
+                    && (!self.filters.headroom || by_headroom)
                     && (!self.filters.unanalyzed || !analyzed)
                     && (!self.filters.no_loudness || (analyzed && !has_loudness))
                     && self
@@ -537,10 +542,27 @@ fn track_add(s: &State, track: &Track) -> El {
 }
 
 fn analysis_cell(s: &State, id: Id, facts: Option<&TrackFacts>) -> El {
+    let badge = |label: String, fg: Color, bg: Color, border: Color| {
+        row()
+            .h(22.0)
+            .px(8.0)
+            .center_y()
+            .radius(6.0)
+            .fill(bg)
+            .border(1.0, border)
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.5, 600.0).features("'tnum' 1"))
+                    .color(fg),
+            )
+    };
     if s.analysis_status.active == Some(id) {
-        return text("Analyzing...")
-            .font(TextStyle::new(12.0, 550.0))
-            .color(ACCENT);
+        return badge(
+            "Analyzing...".into(),
+            ACCENT,
+            ACCENT.alpha(0.14),
+            ACCENT.alpha(0.45),
+        );
     }
     let lufs = facts
         .and_then(|f| f.loudness)
@@ -549,24 +571,36 @@ fn analysis_cell(s: &State, id: Id, facts: Option<&TrackFacts>) -> El {
         Some(db) => format!("{name} · {db:.1}"),
         None => name.to_owned(),
     };
+    let headroom_fg = rune::oklch(0.79, 0.14, 232.0);
+    let headroom_bg = headroom_fg.alpha(0.14);
+    let headroom_border = headroom_fg.alpha(0.45);
     match facts.and_then(|f| f.beat_source.as_ref()) {
         None => clickable(
-            text("Unanalyzed")
-                .font(TextStyle::new(12.0, 600.0))
-                .color(WARN),
-            "Analyze track",
+            badge(
+                "Unanalyzed".into(),
+                WARN,
+                WARN.alpha(0.14),
+                WARN.alpha(0.45),
+            ),
+            "Analyze track with Headroom",
             format!("analyze-track-{id}"),
             move |s| s.enqueue_analysis(&[id]),
         ),
         Some(Source::Rekordbox) => text(fmt_with_lufs("Rekordbox"))
             .font(TextStyle::new(12.0, 500.0).features("'tnum' 1"))
             .color(if lufs.is_some() { SECONDARY } else { MUTED }),
-        Some(Source::Model(_)) => text(fmt_with_lufs("Headroom"))
-            .font(TextStyle::new(12.0, 550.0).features("'tnum' 1"))
-            .color(SECONDARY),
-        Some(Source::UserEdit) => text(fmt_with_lufs("Edited"))
-            .font(TextStyle::new(12.0, 550.0).features("'tnum' 1"))
-            .color(ACCENT),
+        Some(Source::Model(_)) => badge(
+            fmt_with_lufs("Headroom"),
+            headroom_fg,
+            headroom_bg,
+            headroom_border,
+        ),
+        Some(Source::UserEdit) => badge(
+            fmt_with_lufs("Edited"),
+            ACCENT,
+            ACCENT.alpha(0.14),
+            ACCENT.alpha(0.45),
+        ),
     }
 }
 
@@ -700,6 +734,8 @@ fn table(s: &State, k: &Kit) -> El {
                     Some(rgb) => Cell::el(
                         el().w(136.0)
                             .h(26.0)
+                            .radius(3.0)
+                            .clip_rounded(3.0)
                             .child(kit::waveform_canvas(rgb, None, false).w_full().h_full()),
                     ),
                     None => Cell::el(
@@ -1170,6 +1206,16 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         .child(text("/").font(TextStyle::new(11.0, 500.0)).color(MUTED)),
                 ),
         );
+        let headroom_count = data
+            .tracks
+            .iter()
+            .filter(|t| {
+                s.facts
+                    .get(&t.id)
+                    .and_then(|f| f.beat_source.as_ref())
+                    .is_some_and(|src| matches!(src, Source::Model(_) | Source::UserEdit))
+            })
+            .count();
         let unanalyzed_count = data
             .tracks
             .iter()
@@ -1206,6 +1252,15 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 f.staged = !f.staged
             }),
         ];
+        if headroom_count > 0 || f.headroom {
+            pill_specs.push((
+                "Headroom",
+                "filter-headroom",
+                headroom_count,
+                f.headroom,
+                |f| f.headroom = !f.headroom,
+            ));
+        }
         if unanalyzed_count > 0 || f.unanalyzed {
             pill_specs.push((
                 "Unanalyzed",
@@ -1217,7 +1272,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
         }
         if no_loudness_count > 0 || f.no_loudness {
             pill_specs.push((
-                "No loudness",
+                "No auto-gain",
                 "filter-no-loudness",
                 no_loudness_count,
                 f.no_loudness,
@@ -1323,6 +1378,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 (f.duplicates
                     || f.shared
                     || f.staged
+                    || f.headroom
                     || f.unanalyzed
                     || f.no_loudness
                     || f.quality.is_some())
@@ -1438,7 +1494,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
         if missing_selected_loudness {
             let ids = selected.clone();
             tools = tools.child(button(
-                "Measure loudness",
+                "Measure auto-gain",
                 "measure-selected-loudness",
                 k,
                 move |s| s.enqueue_loudness(&ids),
@@ -1543,7 +1599,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .count();
     let loudness_action = if s.analysis_status.pending > 0 {
         let label = if s.analysis_status.loudness_only {
-            format!("Measuring loudness · {} left", s.analysis_status.pending)
+            format!("Measuring auto-gain · {} left", s.analysis_status.pending)
         } else {
             format!("Analyzing · {} left", s.analysis_status.pending)
         };
@@ -1566,11 +1622,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .border(1.0, LINE)
                 .hover_fill(CONTROL)
                 .child(
-                    text(format!("Measure loudness ({missing_loudness})"))
+                    text(format!("Measure auto-gain ({missing_loudness})"))
                         .font(TextStyle::new(13.0, 550.0))
                         .color(SECONDARY),
                 ),
-            "Optional: measure LUFS auto-gain without changing rekordbox beatgrids, phrases, key, or cues",
+            "Optional: measure LUFS so Auto-gain keeps tracks at the same volume (keeps rekordbox beatgrids, phrases, key, and cues)",
             "upgrade-library-loudness",
             |s| s.enqueue_missing_loudness(),
         )))

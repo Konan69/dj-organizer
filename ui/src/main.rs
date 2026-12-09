@@ -340,7 +340,7 @@ impl State {
         self.overviews_loading = true;
         self.overviews_dirty = false;
         self.request(
-            |backend| backend.overview_waveforms(64),
+            |backend| backend.overview_waveforms(128),
             |s, result| {
                 s.overviews_loading = false;
                 if let Ok(waves) = result {
