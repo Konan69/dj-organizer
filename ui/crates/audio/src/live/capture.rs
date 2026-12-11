@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,6 +150,26 @@ impl CaptureWriter {
         self.shared.state.fetch_and(!WRITING, Ordering::Release);
         self.wake.unpark();
     }
+}
+
+pub fn take_peaks(path: &Path) -> Result<(f64, Vec<f32>)> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 44];
+    file.read_exact(&mut header)?;
+    ensure!(&header[..4] == b"RIFF" && &header[36..40] == b"data", "Unknown take format");
+    let frames = u32::from_le_bytes(header[40..44].try_into()?) as usize / 4;
+    let stride = frames.div_ceil(1600).max(1);
+    let mut peaks = Vec::new();
+    let mut block = vec![0u8; stride * 4];
+    for start in (0..frames).step_by(stride) {
+        let samples = &mut block[..(frames - start).min(stride) * 4];
+        file.read_exact(samples)?;
+        let peak = samples.chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .max().unwrap_or_default();
+        peaks.push(f32::from(peak) / 32768.0);
+    }
+    Ok((frames as f64 / f64::from(DEFAULT_SAMPLE_RATE), peaks))
 }
 
 fn write_wav(path: &Path, samples: &[[f32; 2]]) -> Result<()> {

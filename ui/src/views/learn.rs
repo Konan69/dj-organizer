@@ -1,8 +1,9 @@
+pub(crate) mod challenge;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use audio::{ClipPlan, MixPlan, StudioEngine};
 
 use analyze::DecomposeOptions;
-use backend::analysis::Analysis;
 use backend::practice::{Attempt, AttemptEvent, AttemptRating, MixSegment};
 use backend::prep::Rehearsal;
 use backend::{
@@ -11,7 +12,7 @@ use backend::{
 };
 use midi::Deck;
 use rune::{
-    Color, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    Color, El, Shape, canvas_with, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextArea, TextInput};
 
@@ -19,7 +20,7 @@ use crate::agent::{self, LearnContext, TakeContext};
 use crate::kit::{Tone, chip};
 use crate::views::practise::{
     self, rb_amber, rb_bg, rb_black, rb_blue, rb_ctrl, rb_dim, rb_gap, rb_green, rb_hi, rb_ink,
-    rb_line, rb_red, rb_sec, rb_sel, rb_strip, rb_well, srgb_color, zoomed_wave_lane,
+    rb_line, rb_red, rb_sec, rb_sel, rb_strip, rb_well, srgb_color, control,
 };
 use crate::views::set;
 use crate::{State, Tab, clickable, switch_tab};
@@ -30,37 +31,29 @@ enum SelectedItem {
     Take(i64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum AbMode {
-    #[default]
-    A,
-    B,
-}
-
 #[derive(Default)]
 pub(crate) struct LearnState {
+    game: challenge::Challenge,
     queue: Option<Queue>,
     loading: bool,
     busy: bool,
     decomposing: bool,
     url: TextEdit,
     selected: Option<SelectedItem>,
-    selected_segment: usize,
-    ab_mode: AbMode,
+    pub(crate) playback: Option<StudioEngine>,
+    takes: bool,
+    waveform: Option<(f64, std::sync::Arc<Vec<f32>>)>,
     mix_decompositions: HashMap<String, Vec<MixSegment>>,
     attempts: Vec<Attempt>,
     attempts_loading: bool,
     attempt_events: HashMap<i64, Vec<AttemptEvent>>,
     loading_events: HashSet<i64>,
-    analyses: HashMap<Id, Arc<Analysis>>,
-    loading_analyses: HashSet<Id>,
     video_notes: TextEdit,
     video_notes_id: Option<String>,
     video_position: TextEdit,
     confirm_remove: Option<String>,
     take_notes: TextEdit,
     take_notes_id: Option<i64>,
-    wave_width: f32,
 }
 
 impl LearnState {
@@ -94,6 +87,7 @@ pub(crate) fn latest_attempt(s: &State) -> Option<&Attempt> {
 }
 
 pub(crate) fn selected_context(s: &State) -> Option<LearnContext> {
+    if !s.learn.game.study { return None; }
     match s.learn.selected.as_ref()? {
         SelectedItem::Video(id) => {
             let video = s.learn.videos().iter().find(|v| v.video_id == *id)?;
@@ -144,7 +138,6 @@ fn refresh_decompositions(s: &mut State) {
                 .into_iter()
                 .map(|m| (m.video_id, m.segments))
                 .collect();
-            ensure_selected_analyses(s);
         }
     });
 }
@@ -162,7 +155,6 @@ pub(crate) fn refresh_attempts(s: &mut State) {
                 s.learn.attempts = attempts;
                 ensure_selection(s);
                 sync_selected_take_notes(s);
-                ensure_selected_analyses(s);
             }
         },
     );
@@ -170,6 +162,7 @@ pub(crate) fn refresh_attempts(s: &mut State) {
 
 pub(crate) fn open_take(s: &mut State, attempt_id: i64) {
     switch_tab(s, Tab::Learn);
+    s.learn.game.study = true;
     select_take(s, attempt_id);
 }
 
@@ -198,10 +191,13 @@ fn ensure_selection(s: &mut State) {
     if valid {
         return;
     }
-    if let Some(video) = s.learn.videos().first() {
+    if s.learn.takes {
+        let id = s.learn.attempts.first().map(|a| a.id);
+        if let Some(id) = id { select_take(s, id); } else { s.learn.selected = None; }
+    } else if let Some(video) = s.learn.videos().first() {
         let id = video.video_id.clone();
         select_video(s, &id);
-    } else if let Some(attempt) = s.learn.attempts.first() {
+    } else if !s.learn.loading && s.learn.queue.is_some() && let Some(attempt) = s.learn.attempts.first() {
         let id = attempt.id;
         select_take(s, id);
     } else {
@@ -211,8 +207,8 @@ fn ensure_selection(s: &mut State) {
 
 fn select_video(s: &mut State, video_id: &str) {
     s.learn.selected = Some(SelectedItem::Video(video_id.to_owned()));
-    s.learn.selected_segment = 0;
-    s.learn.ab_mode = AbMode::A;
+    if s.learn.game.study { s.learn.playback = None; }
+    s.learn.takes = false;
     s.learn.confirm_remove = None;
     let found = s
         .learn
@@ -225,82 +221,44 @@ fn select_video(s: &mut State, video_id: &str) {
         s.learn.video_notes_id = Some(id);
         s.learn.video_position = TextEdit::new(clock(position));
     }
-    ensure_selected_analyses(s);
 }
 
 fn select_take(s: &mut State, attempt_id: i64) {
     s.learn.selected = Some(SelectedItem::Take(attempt_id));
-    s.learn.ab_mode = AbMode::A;
+    if s.learn.game.study { s.learn.playback = None; }
+    s.learn.waveform = None;
+    s.learn.takes = true;
     s.learn.confirm_remove = None;
     if let Some(attempt) = s.learn.attempts.iter().find(|a| a.id == attempt_id) {
         s.learn.take_notes = TextEdit::new(&attempt.notes);
         s.learn.take_notes_id = Some(attempt.id);
     }
     ensure_attempt_events(s, attempt_id);
-    ensure_selected_analyses(s);
 }
 
 fn ensure_attempt_events(s: &mut State, attempt_id: i64) {
-    if s.learn.attempt_events.contains_key(&attempt_id)
-        || !s.learn.loading_events.insert(attempt_id)
-    {
+    if !s.learn.loading_events.insert(attempt_id) {
         return;
     }
     s.request(
-        move |backend| backend.get_attempt(attempt_id),
+        move |backend| {
+            let take = backend.get_attempt(attempt_id)?;
+            let waveform = take.as_ref().and_then(|(a,_)| a.wav_path.as_deref())
+                .and_then(|path| audio::live::take_peaks(std::path::Path::new(path)).ok());
+            Ok((take, waveform))
+        },
         move |s, result| {
             s.learn.loading_events.remove(&attempt_id);
-            if let Ok(Some((attempt, events))) = result {
+            if let Ok((Some((attempt, events)), waveform)) = result {
+                if s.learn.selected == Some(SelectedItem::Take(attempt_id)) {
+                    s.learn.waveform = waveform.map(|(secs, points)| (secs, std::sync::Arc::new(points)));
+                }
                 s.learn.replace_attempt(attempt);
                 s.learn.attempt_events.insert(attempt_id, events);
                 sync_selected_take_notes(s);
-                ensure_selected_analyses(s);
             }
         },
     );
-}
-
-fn ensure_analysis(s: &mut State, track_id: Id) {
-    if s.learn.analyses.contains_key(&track_id) || !s.learn.loading_analyses.insert(track_id) {
-        return;
-    }
-    s.request(
-        move |backend| backend.analysis(track_id),
-        move |s, result| {
-            s.learn.loading_analyses.remove(&track_id);
-            if let Ok(analysis) = result {
-                s.learn.analyses.insert(track_id, Arc::new(analysis));
-            }
-        },
-    );
-}
-
-fn ensure_selected_analyses(s: &mut State) {
-    let ids: Vec<Id> = match &s.learn.selected {
-        Some(SelectedItem::Video(vid)) => s
-            .learn
-            .mix_decompositions
-            .get(vid)
-            .map(|segs| {
-                let first = segs.get(s.learn.selected_segment).and_then(|g| g.matched_track_id);
-                let second = segs
-                    .get(s.learn.selected_segment + 1)
-                    .and_then(|g| g.matched_track_id);
-                [first, second].into_iter().flatten().collect()
-            })
-            .unwrap_or_default(),
-        Some(SelectedItem::Take(id)) => s
-            .learn
-            .attempts
-            .iter()
-            .find(|a| a.id == *id)
-            .map(|a| [a.from_track_id, a.to_track_id].into_iter().flatten().collect())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    for id in ids {
-        ensure_analysis(s, id);
-    }
 }
 
 fn update_badge(s: &mut State) {
@@ -422,8 +380,6 @@ fn break_down_mix(s: &mut State, video_id: String) {
                 Ok(segments) => {
                     let count = segments.len();
                     s.learn.mix_decompositions.insert(video_id, segments);
-                    s.learn.selected_segment = 0;
-                    ensure_selected_analyses(s);
                     s.notice = Some(if count == 0 {
                         "No timestamped tracks found in chapters or notes.".into()
                     } else {
@@ -594,11 +550,11 @@ fn compact_btn(
     key: String,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
-    let fill = if primary { rb_blue() } else { rb_ctrl() };
-    let border = if primary { rb_blue() } else { rb_hi() };
-    let fg = if primary { Color::WHITE } else { rb_ink() };
+    let fill = if primary { crate::ACCENT } else { rb_ctrl() };
+    let border = if primary { crate::ACCENT } else { rb_hi() };
+    let fg = if primary { rb_black() } else { rb_ink() };
     let body = el()
-        .h(24.0)
+        .h(29.0)
         .px(10.0)
         .center()
         .radius(4.0)
@@ -607,7 +563,7 @@ fn compact_btn(
         .opacity(if disabled { 0.45 } else { 1.0 })
         .child(
             text(label)
-                .font(TextStyle::new(11.0, if primary { 700.0 } else { 600.0 }))
+                .font(TextStyle::new(12.0, if primary { 700.0 } else { 600.0 }))
                 .color(fg),
         );
     if disabled {
@@ -619,25 +575,12 @@ fn compact_btn(
 
 fn left_sidebar(s: &State, k: &Kit) -> El {
     let busy = s.learn.busy || s.learn.loading;
-    let url_box = col()
-        .padding(10.0)
-        .gap(6.0)
-        .fill(srgb_color(0x14, 0x14, 0x18))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .child(
-            text("Save a mix or video")
-                .font(TextStyle::new(11.0, 600.0))
-                .color(rb_dim()),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
+    let url_box = col().px(12.0).pb(12.0)
+        .child(row().gap(6.0).center_y().child(
                     TextInput::new(&s.learn.url)
-                        .placeholder("youtu.be/...")
+                        .placeholder("Paste a YouTube link")
                         .label("Save a mix or video")
-                        .height(26.0)
+                        .height(29.0)
                         .width(None)
                         .text_style(TextStyle::new(11.0, 500.0))
                         .on_edit(|s: &mut State| &mut s.learn.url)
@@ -657,14 +600,7 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
         );
 
     let mut feed = col().min_w(0.0).pb(16.0);
-    feed = feed.child(
-        text("Saved mixes")
-            .font(TextStyle::new(11.0, 600.0))
-            .color(rb_dim())
-            .px(12.0)
-            .pt(10.0)
-            .pb(4.0),
-    );
+    if !s.learn.takes {
     if s.learn.videos().is_empty() {
         feed = feed.child(
             text(if s.learn.loading {
@@ -688,14 +624,14 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
             feed = feed.child(clickable(
                 col()
                     .px(12.0)
-                    .py(8.0)
-                    .gap(3.0)
-                    .fill(if active { rb_ctrl() } else { Color::TRANSPARENT })
+                    .py(12.0)
+                    .gap(4.0)
+                    .fill(if active { crate::ACCENT.alpha(0.12) } else { Color::TRANSPARENT })
+                    .border_sides([0.0, 0.0, 0.0, 3.0], if active { crate::ACCENT } else { Color::TRANSPARENT })
                     .hover_fill(rb_ctrl())
-                    .border_sides([0.0, 0.0, 1.0, 0.0], Color::WHITE.alpha(0.04))
                     .child(
                         text(&v.title)
-                            .font(TextStyle::new(12.0, 600.0))
+                            .font(TextStyle::new(13.0, 650.0))
                             .color(rb_ink())
                             .truncate(),
                     )
@@ -712,14 +648,7 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
         }
     }
 
-    feed = feed.child(
-        text("Your takes")
-            .font(TextStyle::new(11.0, 600.0))
-            .color(rb_dim())
-            .px(12.0)
-            .pt(12.0)
-            .pb(4.0),
-    );
+    } else {
     if s.learn.attempts.is_empty() {
         feed = feed.child(
             text("No recorded takes yet")
@@ -758,11 +687,11 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
             feed = feed.child(clickable(
                 col()
                     .px(12.0)
-                    .py(8.0)
-                    .gap(3.0)
-                    .fill(if active { rb_ctrl() } else { Color::TRANSPARENT })
+                    .py(12.0)
+                    .gap(4.0)
+                    .fill(if active { crate::ACCENT.alpha(0.12) } else { Color::TRANSPARENT })
+                    .border_sides([0.0, 0.0, 0.0, 3.0], if active { crate::ACCENT } else { Color::TRANSPARENT })
                     .hover_fill(rb_ctrl())
-                    .border_sides([0.0, 0.0, 1.0, 0.0], Color::WHITE.alpha(0.04))
                     .child(
                         text(title.clone())
                             .font(TextStyle::new(12.0, 600.0))
@@ -782,169 +711,10 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
         }
     }
 
-    col()
-        .w(244.0)
-        .min_h(0.0)
-        .fill(rb_bg())
-        .child(url_box)
-        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(feed))
-}
-
-fn ab_toggle(label_a: &str, label_b: &str, current: AbMode) -> El {
-    row()
-        .h(24.0)
-        .padding(2.0)
-        .gap(2.0)
-        .radius(6.0)
-        .fill(rb_bg())
-        .border(1.0, rb_line())
-        .child(clickable(
-            el().h(20.0)
-                .px(9.0)
-                .center()
-                .radius(4.0)
-                .fill(if current == AbMode::A {
-                    rb_ctrl()
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(
-                    text(label_a)
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(if current == AbMode::A { rb_ink() } else { rb_dim() }),
-                ),
-            label_a,
-            "learn-ab-a",
-            |s| s.learn.ab_mode = AbMode::A,
-        ))
-        .child(clickable(
-            el().h(20.0)
-                .px(9.0)
-                .center()
-                .radius(4.0)
-                .fill(if current == AbMode::B {
-                    rb_ctrl()
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(
-                    text(label_b)
-                        .font(TextStyle::new(11.0, 600.0))
-                        .color(if current == AbMode::B { rb_ink() } else { rb_dim() }),
-                ),
-            label_b,
-            "learn-ab-b",
-            |s| s.learn.ab_mode = AbMode::B,
-        ))
-}
-
-fn dual_study_waves(
-    s: &State,
-    lane1_label: String,
-    lane2_label: String,
-    track1: Option<Id>,
-    track2: Option<Id>,
-    ab: AbMode,
-) -> El {
-    let a1 = track1.and_then(|id| s.learn.analyses.get(&id).cloned());
-    let a2 = track2.and_then(|id| s.learn.analyses.get(&id).cloned());
-    let ov1 = track1.and_then(|id| s.overviews.get(&id).cloned());
-    let ov2 = track2.and_then(|id| s.overviews.get(&id).cloned());
-    let bpm1 = track1
-        .and_then(|id| s.facts.get(&id))
-        .and_then(|f| f.bpm)
-        .unwrap_or(128.0);
-    let bpm2 = track2
-        .and_then(|id| s.facts.get(&id))
-        .and_then(|f| f.bpm)
-        .unwrap_or(bpm1);
-    let dur1 = track1
-        .and_then(|id| s.data.as_ref()?.tracks.iter().find(|t| t.id == id))
-        .and_then(|t| t.duration)
-        .unwrap_or(180.0);
-    let dur2 = track2
-        .and_then(|id| s.data.as_ref()?.tracks.iter().find(|t| t.id == id))
-        .and_then(|t| t.duration)
-        .unwrap_or(180.0);
-    let pos1 = (dur1 * 0.44).clamp(16.0, dur1.max(16.0));
-    let pos2 = (dur2 * 0.16).clamp(8.0, dur2.max(8.0));
-
-    let curve1 = match ab {
-        AbMode::A => (
-            vec![[0.0, 0.88], [0.54, 0.88], [0.59, 0.10], [1.0, 0.10]],
-            rb_red(),
-        ),
-        AbMode::B => (
-            vec![[0.0, 0.88], [0.30, 0.88], [0.34, 0.08], [1.0, 0.08]],
-            rb_green(),
-        ),
-    };
-    let target1 = vec![[0.0, 0.88], [0.30, 0.88], [0.34, 0.08], [1.0, 0.08]];
-    let curve2 = (
-        vec![[0.0, 0.12], [0.26, 0.86], [0.56, 0.90], [1.0, 0.90]],
-        rb_blue(),
-    );
-
-    let lane_badge = |label: String| {
-        el().px(6.0)
-            .py(2.0)
-            .radius(3.0)
-            .fill(Color::BLACK.alpha(0.75))
-            .pin(Some(10.0), Some(5.0), None, None)
-            .child(
-                text(label)
-                    .font(TextStyle::new(11.0, 700.0))
-                    .color(rb_ink()),
-            )
-    };
-
-    let lane_w = if s.learn.wave_width > 100.0 {
-        s.learn.wave_width
-    } else {
-        960.0
-    };
-    col()
-        .w_full()
-        .fill(rb_black())
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .on_layout(|s: &mut State, rect| {
-            if rect[2] > 100.0 {
-                s.learn.wave_width = rect[2];
-            }
-        })
-        .child(
-            el().w_full()
-                .h(78.0)
-                .child(zoomed_wave_lane(
-                    a1,
-                    ov1,
-                    pos1,
-                    dur1,
-                    bpm1,
-                    78.0,
-                    lane_w,
-                    Some(curve1),
-                    Some(target1),
-                ))
-                .child(lane_badge(lane1_label)),
-        )
-        .child(
-            el().w_full()
-                .h(78.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], Color::WHITE.alpha(0.08))
-                .child(zoomed_wave_lane(
-                    a2,
-                    ov2,
-                    pos2,
-                    dur2,
-                    bpm2,
-                    78.0,
-                    lane_w,
-                    Some(curve2),
-                    None,
-                ))
-                .child(lane_badge(lane2_label)),
-        )
+    }
+    let mut sidebar = col().w(312.0).pt(12.0).min_h(0.0).fill(crate::SURFACE);
+    if !s.learn.takes { sidebar = sidebar.child(url_box); }
+    sidebar.child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(feed))
 }
 
 fn note_strip(note: String, meta: String) -> El {
@@ -980,105 +750,46 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
         .get(&vid)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let seg_idx = s.learn.selected_segment.min(segments.len().saturating_sub(1));
-    let cur_seg = segments.get(seg_idx);
+    let yt_pos = parse_position(&s.learn.video_position.text).unwrap_or(v.position);
+    let seg_idx = segments.partition_point(|seg| seg.start_sec <= yt_pos as f64).saturating_sub(1);
+    let cur_seg = segments.get(seg_idx).filter(|seg| seg.start_sec <= yt_pos as f64);
     let next_seg = segments.get(seg_idx + 1);
 
-    let first_pair = cur_seg
-        .and_then(|a| a.matched_track_id)
-        .map(|d1| (d1, next_seg.and_then(|b| b.matched_track_id)))
-        .or_else(|| {
-            let mut matched = segments.iter().filter_map(|seg| seg.matched_track_id);
-            let d1 = matched.next()?;
-            Some((d1, matched.next()))
-        });
-    let pair_bars = cur_seg
-        .and_then(|seg| seg.transition_bars)
-        .or_else(|| next_seg.and_then(|seg| seg.transition_bars))
-        .unwrap_or(16);
-    let pair_preset = cur_seg
-        .map(|seg| seg.transition_kind.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| {
-            next_seg
-                .map(|seg| seg.transition_kind.clone())
-                .filter(|t| !t.is_empty())
-        });
-
+    let pair = cur_seg.zip(next_seg).and_then(|(a,b)| {
+        Some((a.matched_track_id?, b.matched_track_id?, [a.match_offset_sec, b.match_offset_sec]))
+    });
+    let pair_bars = next_seg.and_then(|seg| seg.transition_bars).unwrap_or(16);
+    let pair_preset = next_seg.map(|seg| seg.transition_kind.clone());
     let vid_break = vid.clone();
     let vid_send = vid.clone();
     let title_send = v.title.clone();
     let vid_yt = vid.clone();
-    let yt_pos = v.position.saturating_sub(3);
     let vid_rem = vid.clone();
     let confirming = s.learn.confirm_remove.as_deref() == Some(vid.as_str());
-    let ask_prompt = if segments.is_empty() {
-        "Decompose selected mix and match tracks to my library"
-    } else {
-        "Analyze the transitions in this mix and suggest which pair to drill first"
-    };
-
-    let mut hdr_actions = row()
-        .center_y()
-        .gap(6.0)
-        .child(ab_toggle("Original", "Your library", s.learn.ab_mode))
-        .child(compact_btn(
-            "Ask Agent",
-            false,
-            false,
-            "learn-mix-ask-agent".into(),
-            move |s| agent::open_with_prompt(s, ask_prompt),
-        ))
-        .child(compact_btn(
-            if s.learn.decomposing {
-                "Breaking down..."
-            } else {
-                "Break Down"
-            },
-            false,
-            busy,
-            "learn-breakdown".into(),
-            move |s| break_down_mix(s, vid_break.clone()),
-        ))
-        .child(compact_btn(
-            "Send to Set",
-            false,
-            busy || segments.is_empty(),
-            "learn-send-set".into(),
-            move |s| send_mix_to_set(s, vid_send.clone(), title_send.clone()),
-        ))
-        .child(compact_btn(
-            "Open on FLX4",
-            true,
-            first_pair.is_none(),
-            "learn-open-flx4".into(),
-            move |s| {
-                if let Some((d1, d2)) = first_pair {
-                    practise::open_pair_on_flx4(s, d1, d2, pair_preset.clone(), pair_bars);
-                }
-            },
-        ))
-        .child(
-            el().h(24.0)
-                .px(8.0)
-                .center()
-                .radius(4.0)
-                .fill(rb_well())
-                .border(1.0, rb_line())
-                .hover_fill(rb_ctrl())
-                .label("Open on YouTube")
-                .key("learn-open-yt")
-                .on_press_tx(move |s, tx| open_youtube(s, tx, &vid_yt, yt_pos))
-                .child(
-                    text("YouTube")
-                        .font(TextStyle::new(10.5, 600.0))
-                        .color(rb_sec()),
-                ),
-        );
-
+    let mut hdr_actions = row().center_y().gap(8.0).flex_wrap()
+        .child(row().h(32.0).px(12.0).center_y().gap(8.0).radius(5.0)
+            .fill(crate::ACCENT).label("Watch on YouTube").role("button").focusable(true)
+            .key("learn-open-yt").on_press_tx(move |s, tx| open_youtube(s, tx, &vid_yt, yt_pos))
+            .child(crate::kit::icon("play", 15.0, rb_black()))
+            .child(text(if yt_pos > 0 { format!("Watch at {}", clock(yt_pos)) } else { "Watch on YouTube".into() })
+                .font(TextStyle::new(13.0, 700.0)).color(rb_black())))
+        .child(compact_btn(if s.learn.decomposing { "Matching…" } else { "Match tracks" },
+            false, busy, "learn-breakdown".into(), move |s| break_down_mix(s, vid_break.clone())))
+        .child(control("Ask agent", "sparkle", false, "learn-mix-ask-agent", move |s| {
+            agent::open_with_prompt(s, &format!("What's happening around {} and how can I practice it?", clock(yt_pos)));
+        }));
+    if !segments.is_empty() {
+        hdr_actions = hdr_actions.child(compact_btn("Send to set", false, busy, "learn-send-set".into(),
+            move |s| send_mix_to_set(s, vid_send.clone(), title_send.clone())));
+        if let Some((a,b,cues)) = pair {
+            hdr_actions = hdr_actions.child(control("Practice pair", "practise", false, "learn-open-flx4",
+                move |s| practise::open_pair_on_flx4(s, a, Some(b), pair_preset.clone(), pair_bars, cues)));
+        }
+    }
+    let mut manage = row().center_y().gap(8.0).flex_wrap();
     if confirming {
         let vid_confirm = vid.clone();
-        hdr_actions = hdr_actions
+        manage = manage
             .child(compact_btn(
                 "Confirm remove",
                 false,
@@ -1094,7 +805,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                 |s| s.learn.confirm_remove = None,
             ));
     } else {
-        hdr_actions = hdr_actions.child(compact_btn(
+        manage = manage.child(compact_btn(
             "Remove",
             false,
             busy,
@@ -1103,51 +814,37 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
         ));
     }
 
-    let study_hdr = row()
-        .min_h(40.0)
-        .px(14.0)
-        .py(6.0)
-        .fill(srgb_color(0x16, 0x16, 0x1b))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            text(&v.title)
-                .font(TextStyle::new(13.0, 700.0))
-                .color(rb_ink())
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(hdr_actions);
-
-    let lane1_label = cur_seg
-        .map(|seg| seg.title.clone())
-        .unwrap_or_else(|| v.title.clone());
-    let lane2_label = next_seg
-        .map(|seg| seg.title.clone())
-        .unwrap_or_else(|| "Next track".into());
-    let lane1_id = cur_seg.and_then(|seg| seg.matched_track_id);
-    let lane2_id = next_seg.and_then(|seg| seg.matched_track_id);
-
-    let note_text = cur_seg
-        .filter(|seg| !seg.coaching_note.is_empty())
-        .map(|seg| seg.coaching_note.clone())
-        .or_else(|| {
-            next_seg
-                .filter(|seg| !seg.coaching_note.is_empty())
-                .map(|seg| seg.coaching_note.clone())
-        })
-        .unwrap_or_else(|| {
-            if segments.is_empty() {
-                "Click Break Down to pull timestamped tracks and match them to your library.".into()
-            } else {
-                "Pick any track below to load it onto Deck 1 or Deck 2.".into()
-            }
-        });
-    let pair_meta = track_pair_bpm_key(s, lane1_id, lane2_id);
-
+    let mut study_hdr = col().px(24.0).py(20.0).gap(12.0).fill(crate::SURFACE)
+        .child(text(&v.title).font(TextStyle::new(22.0, 700.0).tracking(-0.4)).color(rb_ink()))
+        .child(text(v.channel()).font(TextStyle::new(13.0, 550.0)).color(rb_sec()));
+    if let Some(duration) = v.duration.filter(|&d| d > 0) {
+        let marks: Vec<_> = if segments.is_empty() {
+            v.chapters.iter().map(|c| c.start).collect()
+        } else {
+            segments.iter().map(|seg| seg.start_sec as u64).collect()
+        };
+        let progress = yt_pos.min(duration) as f32 / duration as f32;
+        study_hdr = study_hdr.child(row().gap(12.0).center_y()
+            .child(text(clock(yt_pos)).font(TextStyle::new(13.0, 650.0).features("'tnum' 1")).color(crate::ACCENT))
+            .child(canvas_with(move |[w,h], _| {
+                let mut shape = Shape::new().view_box(w,h)
+                    .rect([0.0,h*0.5-2.0,w,4.0], crate::HIGHLIGHT)
+                    .rect([0.0,h*0.5-2.0,w*progress,4.0], crate::ACCENT);
+                for &mark in &marks {
+                    let x = w * mark as f32 / duration as f32;
+                    shape = shape.rect([x, 4.0, 1.5, h-8.0], rb_sec());
+                }
+                shape.rect([w*progress,2.0,3.0,h-4.0], rb_ink())
+            }).h(22.0).grow(1.0).key("learn-position")
+                .on_drag(move |s: &mut State, drag, _| {
+                    if !drag.cancelled() && drag.w > 0.0 {
+                        let sec = (drag.x / drag.w).clamp(0.0,1.0) * duration as f32;
+                        s.learn.video_position = TextEdit::new(clock(sec as u64));
+                    }
+                }))
+            .child(text(clock(duration)).font(TextStyle::new(13.0, 550.0).features("'tnum' 1")).color(rb_sec())));
+    }
+    study_hdr = study_hdr.child(hdr_actions);
     let mut lower = col().min_w(0.0).pb(24.0);
     if !segments.is_empty() {
         let th = row()
@@ -1165,7 +862,9 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
         lower = lower.child(th);
 
         for (i, seg) in segments.iter().enumerate() {
-            let selected = i == seg_idx;
+            let selected = cur_seg.is_some() && i == seg_idx;
+            let start = seg.start_sec as u64;
+            let offset = seg.match_offset_sec;
             let matched_id = seg.matched_track_id;
             let transition = if seg.transition_kind.is_empty() {
                 "—".into()
@@ -1195,14 +894,14 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                         false,
                         false,
                         format!("seg-l1-{i}"),
-                        move |s| practise::load_and_open(s, Deck::One, track_id, None),
+                        move |s| practise::load_and_open(s, Deck::One, track_id, offset),
                     ))
                     .child(compact_btn(
                         "Load 2",
                         false,
                         false,
                         format!("seg-l2-{i}"),
-                        move |s| practise::load_and_open(s, Deck::Two, track_id, None),
+                        move |s| practise::load_and_open(s, Deck::Two, track_id, offset),
                     ))
                     .child(compact_btn(
                         if in_set { "In Set" } else { "Add to Set" },
@@ -1243,9 +942,9 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                     .fill(if selected { rb_sel() } else { Color::TRANSPARENT })
                     .hover_fill(if selected { rb_sel() } else { rb_ctrl().alpha(0.5) })
                     .border_sides([0.0, 0.0, 1.0, 0.0], Color::WHITE.alpha(0.04))
+                    .key(format!("learn-segment-{i}")).role("button").label(&seg.title).focusable(true)
                     .on_press(move |s: &mut State| {
-                        s.learn.selected_segment = i;
-                        ensure_selected_analyses(s);
+                        s.learn.video_position = TextEdit::new(clock(start));
                     })
                     .child(
                         text(clock(seg.start_sec.max(0.0) as u64))
@@ -1288,37 +987,14 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
             );
         }
     } else {
-        let vid_bd = vid.clone();
         let vid_ref = vid.clone();
-        lower = lower.child(
-            row()
-                .px(14.0)
-                .py(12.0)
-                .gap(10.0)
-                .center_y()
-                .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-                .child(
-                    text("No tracklist breakdown yet.")
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(rb_sec())
-                        .grow(1.0),
-                )
-                .child(compact_btn(
-                    "Refresh chapters",
-                    false,
-                    busy,
-                    "learn-refresh-ch".into(),
-                    move |s| refresh_video(s, &vid_ref),
-                ))
-                .child(compact_btn(
-                    "Break Down",
-                    true,
-                    busy,
-                    "learn-empty-bd".into(),
-                    move |s| break_down_mix(s, vid_bd.clone()),
-                )),
-        );
-
+        lower = lower.child(row().px(24.0).py(16.0).gap(12.0).center_y()
+            .child(text(if v.chapters.is_empty() {
+                "Add a timestamped tracklist in Notes to match tracks from your library."
+            } else { "Choose a chapter to watch it on YouTube." })
+                .font(TextStyle::new(13.0, 500.0)).color(rb_sec()).grow(1.0).min_w(0.0))
+            .child(compact_btn("Refresh chapters", false, busy, "learn-refresh-ch".into(),
+                move |s| refresh_video(s, &vid_ref))));
         if !v.chapters.is_empty() {
             let mut ch_col = col().px(14.0).pt(12.0).gap(4.0).child(
                 text("Chapters")
@@ -1378,6 +1054,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
     .build(k)
     .key("learn-video-status");
 
+    manage = manage.child(el().grow(1.0)).child(status_ctrl);
     let parsed_pos = parse_position(&s.learn.video_position.text);
     let vid_pos = vid.clone();
     let vid_notes = vid.clone();
@@ -1385,8 +1062,8 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
 
     lower = lower.child(
         col()
-            .px(14.0)
-            .pt(14.0)
+            .px(24.0)
+            .pt(16.0)
             .gap(10.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], rb_line())
             .child(
@@ -1394,7 +1071,6 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                     .gap(12.0)
                     .center_y()
                     .flex_wrap()
-                    .child(status_ctrl)
                     .child(
                         row()
                             .gap(6.0)
@@ -1403,7 +1079,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                                 TextInput::new(&s.learn.video_position)
                                     .label("Position")
                                     .placeholder("0:00")
-                                    .height(26.0)
+                                    .height(29.0)
                                     .width(Some(88.0))
                                     .invalid(parsed_pos.is_none())
                                     .on_edit(|s: &mut State| &mut s.learn.video_position)
@@ -1440,10 +1116,10 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
                     )
                     .child(
                         TextArea::new(&s.learn.video_notes)
-                            .rows(4)
+                            .rows(5)
                             .width(None)
                             .label("Notes")
-                            .placeholder("Paste timestamps or transition notes...")
+                            .placeholder("0:00 Artist - Track")
                             .on_edit(|s: &mut State| &mut s.learn.video_notes)
                             .build(k)
                             .key(format!("learn-vnotes-{vid}")),
@@ -1477,27 +1153,42 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit) -> El {
         .min_h(0.0)
         .fill(rb_bg())
         .child(study_hdr)
-        .child(dual_study_waves(
-            s,
-            lane1_label,
-            lane2_label,
-            lane1_id,
-            lane2_id,
-            s.learn.ab_mode,
-        ))
-        .child(note_strip(note_text, pair_meta))
-        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(lower))
+        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(lower.child(manage.px(24.0).pt(24.0))))
 }
 
-fn format_event_kind(kind: &str) -> &'static str {
-    match kind {
-        "play" => "Play",
-        "pause" | "stop" => "Pause",
-        "eq_low" => "Low EQ",
-        "fader" | "channel_fader" => "Fader",
-        "crossfader" | "xfade" => "Crossfader",
-        "mark" => "Flagged bar",
-        _ => "Control",
+fn listen(s: &mut State, path: &str, start: Option<f64>) {
+    if practise::decks_context(s).iter().flatten().any(|d| d.playing) {
+        s.notice = Some("Pause the decks before listening to a take.".into());
+        return;
+    }
+    let Some((duration, _)) = &s.learn.waveform else { return };
+    let duration = *duration;
+    let Some(SelectedItem::Take(id)) = s.learn.selected else { return };
+    s.player.pause();
+    let clip = s.learn.playback.get_or_insert_with(|| {
+        let mut engine = StudioEngine::new();
+        engine.load(MixPlan {
+            clips: vec![ClipPlan {
+                track: id,
+                path: path.into(),
+                start: 0.0,
+                end: duration,
+                source_start: 0.0,
+                rate: 1.0,
+                bpm: None,
+                gain: backend::loudness_gain::AutoGain::UNITY,
+            }],
+            ..MixPlan::default()
+        });
+        engine
+    });
+    if let Some(sec) = start {
+        clip.play(sec);
+    } else if clip.playing() {
+        clip.pause();
+    } else {
+        let pos = clip.position();
+        clip.play(if pos >= duration - 0.001 { 0.0 } else { pos });
     }
 }
 
@@ -1519,71 +1210,50 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
         AttemptRating::Clash => ("Clash", Tone::Danger),
         AttemptRating::Unrated => ("Recorded", Tone::Neutral),
     };
-    let study_hdr = row()
-        .min_h(40.0)
-        .px(14.0)
-        .py(6.0)
-        .fill(srgb_color(0x16, 0x16, 0x1b))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(title)
-                        .font(TextStyle::new(13.0, 700.0))
-                        .color(rb_ink())
-                        .truncate()
-                        .shrink(),
-                )
-                .child(chip(badge_label, badge_tone)),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(ab_toggle("Your take", "Bar-5 cut", s.learn.ab_mode))
-                .child(compact_btn(
-                    "Ask Agent",
-                    false,
-                    false,
-                    "learn-take-ask-agent".into(),
-                    |s| agent::open_with_prompt(
-                        s,
-                        "Review this practice take and tell me what to adjust on the next run",
-                    ),
-                ))
-                .child(compact_btn(
-                    "Open on FLX4",
-                    true,
-                    d1.is_none(),
-                    "take-open-flx4".into(),
-                    move |s| {
-                        if let Some(d1) = d1 {
-                            practise::open_pair_on_flx4(s, d1, d2, None, 16);
-                        }
-                    },
-                )),
-        );
-
+    let events = s.learn.attempt_events.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+    let cues = [1, 2].map(|deck| events.iter()
+        .find(|e| e.deck == deck && e.kind == "position").map(|e| e.value));
+    let mut actions = row().center_y().gap(10.0).flex_wrap();
+    let clip = s.learn.playback.as_ref();
+    let playing = clip.is_some_and(StudioEngine::playing);
+    let elapsed = clip.map_or(0.0, StudioEngine::position);
+    let duration = s.learn.waveform.as_ref().map(|(d,_)| *d).filter(|d| *d > 0.0)
+        .unwrap_or_else(|| events.last().map_or(0.0, |e| e.time_sec)
+            .max((attempt.ended_at.unwrap_or(attempt.started_at) - attempt.started_at) as f64)).max(0.1);
+    if let Some(path) = attempt.wav_path.clone().filter(|_| s.learn.waveform.is_some()) {
+        actions = actions.child(control(if playing { "Pause" } else { "Play take" },
+            if playing { "pause" } else { "play" }, true, "take-play", move |s| listen(s, &path, None)))
+            .child(text(format!("{}  /  {}", clock(elapsed as u64), clock(duration as u64)))
+                .font(TextStyle::new(13.0, 600.0).features("'tnum' 1")).color(rb_sec()));
+    } else {
+        let label = if s.learn.loading_events.contains(&id) { "Opening take…" }
+            else if attempt.wav_path.is_some() { "Recording unavailable. Check the take file." }
+            else { "No audio saved" };
+        actions = actions.child(text(label).color(rb_sec()));
+    }
+    actions = actions.child(el().grow(1.0))
+        .child(control("Ask agent", "sparkle", false, "learn-take-ask-agent",
+            |s| agent::open_with_prompt(s, "What should I adjust on my next try?")))
+        .child(compact_btn("Practice again", false, d1.is_none() || !s.learn.attempt_events.contains_key(&id),
+            "take-open-flx4".into(), move |s| {
+                if let Some(d1) = d1 { practise::open_pair_on_flx4(s, d1, d2, None, 16, cues); }
+            }));
+    let mut study_hdr = col().px(24.0).py(18.0).gap(16.0).fill(crate::SURFACE)
+        .child(row().gap(12.0).center_y()
+            .children(d1.map(|track| crate::kit::cover(s, track, 42.0)))
+            .children(d2.map(|track| crate::kit::cover(s, track, 42.0)))
+            .child(text(title).font(TextStyle::new(21.0, 700.0)).color(rb_ink()).truncate().shrink())
+            .child(chip(badge_label, badge_tone)))
+        .child(actions);
+    if let Some(error) = clip.and_then(StudioEngine::issue) {
+        study_hdr = study_hdr.child(text(format!("Check the take file and audio output. {error}")).color(rb_amber()));
+    }
     let note_text = if attempt.summary.is_empty() {
         "Run this pair again on your decks to refine the swap.".into()
     } else {
         attempt.summary.clone()
     };
     let meta = track_pair_bpm_key(s, d1, d2);
-
-    let events = s
-        .learn
-        .attempt_events
-        .get(&id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
 
     let ratings = [
         (AttemptRating::Landed, "Landed", rb_green()),
@@ -1615,77 +1285,72 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
         ));
     }
 
-    let mut timeline = col().min_w(0.0);
-    timeline = timeline.child(
-        row()
-            .h(28.0)
-            .px(14.0)
-            .gap(12.0)
-            .center_y()
-            .fill(srgb_color(0x15, 0x15, 0x19))
-            .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-            .child(text("Bar").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(56.0))
-            .child(text("Deck").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(64.0))
-            .child(text("Move").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).grow(1.0))
-            .child(text("Level").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(72.0)),
-    );
-    if events.is_empty() {
-        timeline = timeline.child(
-            text("No deck moves saved on this take.")
-                .font(TextStyle::new(12.0, 500.0))
-                .color(rb_dim())
-                .px(14.0)
-                .py(12.0),
-        );
+    let mut timeline = col().px(24.0).py(16.0).gap(10.0).fill(rb_well());
+    if events.is_empty() && s.learn.waveform.is_none() {
+        timeline = timeline.child(text("No deck moves saved.").color(rb_sec()));
     } else {
-        for ev in events.iter().take(48) {
-            let bar_lbl = ev
-                .bar
-                .map_or_else(|| format!("{:.1}s", ev.time_sec), |b| format!("Bar {:.1}", b));
-            let deck_lbl = match ev.deck {
-                1 => "Deck 1",
-                2 => "Deck 2",
-                _ => "Mixer",
-            };
-            let val_lbl = format!("{}%", (ev.value * 100.0).round() as i32);
-            timeline = timeline.child(
-                row()
-                    .px(14.0)
-                    .py(6.0)
-                    .gap(12.0)
-                    .center_y()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], Color::WHITE.alpha(0.04))
-                    .child(
-                        text(bar_lbl)
-                            .font(TextStyle::new(11.5, 500.0).features("'tnum' 1"))
-                            .color(rb_sec())
-                            .w(56.0),
-                    )
-                    .child(
-                        text(deck_lbl)
-                            .font(TextStyle::new(11.5, 600.0))
-                            .color(rb_ink())
-                            .w(64.0),
-                    )
-                    .child(
-                        text(format_event_kind(&ev.kind))
-                            .font(TextStyle::new(11.5, 500.0))
-                            .color(rb_sec())
-                            .grow(1.0),
-                    )
-                    .child(
-                        text(val_lbl)
-                            .font(TextStyle::new(11.5, 500.0).features("'tnum' 1"))
-                            .color(rb_dim())
-                            .w(72.0),
-                    ),
-            );
+        let flags: Vec<_> = events.iter().filter(|e| e.kind == "mark").map(|e| e.time_sec).collect();
+        let mut legend = row().center_y().gap(18.0);
+        let mut traces = Vec::new();
+        for (deck, tint) in [(1, srgb_color(93,190,255)), (2, srgb_color(255,133,98))] {
+            let points: Vec<_> = events.iter().filter(|e| e.kind == "eq_low" && e.deck == deck)
+                .map(|e| ((e.time_sec / duration) as f32, e.value.clamp(0.0,1.0) as f32)).collect();
+            if !points.is_empty() {
+                legend = legend.child(text(format!("Deck {deck}   Low EQ")).font(TextStyle::new(12.0,650.0)).color(tint));
+                traces.push((deck, points, tint));
+            }
         }
+        let peaks = s.learn.waveform.as_ref().map(|(_, peaks)| peaks.clone());
+        let marks = flags.clone();
+        let mut chart = canvas_with(move |[w,h], _| {
+            let mut shape = Shape::new().view_box(w,h);
+            if let Some(peaks) = &peaks {
+                let step = w / peaks.len().max(1) as f32;
+                for (i, &amp) in peaks.iter().enumerate() {
+                    let half = amp.sqrt() * 34.0;
+                    let x = i as f32 * step;
+                    let color = if x <= w*(elapsed/duration) as f32 { crate::ACCENT } else { rb_sec() };
+                    shape = shape.rect([x, 36.0-half, step.max(1.0), half*2.0], color);
+                }
+            }
+            for (deck, points, color) in &traces {
+                let y0 = 76.0 + f32::from(*deck-1)*44.0;
+                shape = shape.rect([0.0,y0,w,40.0], color.alpha(0.055));
+                let mut path: Vec<[f32; 2]> = Vec::new();
+                for &(x,y) in points {
+                    let x = x.clamp(0.0,1.0)*w;
+                    if let Some(&[_,prev]) = path.last() { path.push([x,prev]); }
+                    path.push([x, y0+3.0+(1.0-y)*34.0]);
+                }
+                if let Some(&[_,last]) = path.last() { path.push([w,last]); }
+                shape = shape.stroke(path, 2.0, *color);
+            }
+            for &sec in &marks {
+                shape = shape.rect([w*(sec/duration) as f32,0.0,2.0,h],rb_amber());
+            }
+            shape.rect([w*(elapsed/duration) as f32,0.0,2.0,h],rb_ink())
+        }).h(162.0).w_full().key("take-timeline");
+        if let Some(path) = attempt.wav_path.clone().filter(|_| s.learn.waveform.is_some()) {
+            chart = chart.on_drag(move |s: &mut State, drag, _| {
+                if !drag.cancelled() && drag.w > 0.0 {
+                    listen(s, &path, Some(duration * f64::from((drag.x/drag.w).clamp(0.0,1.0))));
+                }
+            });
+        }
+        timeline = timeline.child(legend).child(chart);
+        let mut markers = row().flex_wrap().gap(8.0);
+        for (i, sec) in flags.into_iter().enumerate() {
+            if let Some(path) = attempt.wav_path.clone().filter(|_| s.learn.waveform.is_some()) {
+                markers = markers.child(compact_btn(&format!("Flag  {}", clock(sec as u64)), false, false,
+                    format!("flag-{i}"), move |s| listen(s, &path, Some((sec-3.0).max(0.0)))));
+            }
+        }
+        timeline = timeline.child(markers);
     }
 
     let notes_dirty = s.learn.take_notes.text != attempt.notes;
     let notes_box = col()
-        .px(14.0)
+        .px(24.0)
         .py(14.0)
         .gap(10.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], rb_line())
@@ -1720,14 +1385,6 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
         .min_h(0.0)
         .fill(rb_bg())
         .child(study_hdr)
-        .child(dual_study_waves(
-            s,
-            format!("Deck 1: {t1}"),
-            format!("Deck 2: {t2}"),
-            d1,
-            d2,
-            s.learn.ab_mode,
-        ))
         .child(note_strip(note_text, meta))
         .child(
             col()
@@ -1740,6 +1397,38 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
 }
 
 pub(crate) fn view(s: &State, k: &Kit) -> El {
+    let study = s.learn.game.study;
+    let tabs = row().px(24.0).h(54.0).gap(8.0).center_y().fill(crate::SURFACE)
+        .child(control("Challenge", "visualize", !study, "learn-game", |s| {
+            if s.learn.game.study {
+                s.learn.playback = None;
+                s.learn.game.study = false;
+            }
+        }))
+        .child(control("References", "learn", study && !s.learn.takes, "learn-references", |s| {
+            if s.learn.game.study && !s.learn.takes { return; }
+            s.learn.playback = None;
+            s.learn.game.study = true;
+            if s.learn.takes {
+                s.learn.takes = false;
+                s.learn.selected = None;
+                if let Some(v) = s.learn.videos().first() {
+                    let id = v.video_id.clone();
+                    select_video(s, &id);
+                }
+            }
+        }))
+        .child(control("Your takes", "history", study && s.learn.takes, "learn-takes", |s| {
+            if s.learn.game.study && s.learn.takes { return; }
+            s.learn.playback = None;
+            s.learn.game.study = true;
+            s.learn.takes = true;
+            s.learn.selected = None;
+            ensure_selection(s);
+        }));
+    let page = col().grow(1.0).min_h(0.0).child(tabs);
+    if !study { return page.child(challenge::view(s)); }
+
     let right = match &s.learn.selected {
         Some(SelectedItem::Video(id)) => {
             if let Some(video) = s.learn.videos().iter().find(|v| v.video_id == *id) {
@@ -1758,14 +1447,14 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         None => empty_study_pane(),
     };
 
-    row()
+    page.child(row()
         .key("learn-view")
         .grow(1.0)
         .min_h(0.0)
         .gap(1.0)
         .fill(rb_gap())
         .child(left_sidebar(s, k))
-        .child(right)
+        .child(right))
 }
 
 fn empty_study_pane() -> El {
@@ -1782,7 +1471,7 @@ fn empty_study_pane() -> El {
                 .color(rb_ink()),
         )
         .child(
-            text("Paste a YouTube link on the left, or hit Rec Take in Practice.")
+            text("Paste a YouTube link on the left, or record in Practice.")
                 .font(TextStyle::new(12.5, 500.0))
                 .color(rb_dim()),
         )

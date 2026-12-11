@@ -180,7 +180,7 @@ fn parse_tab(name: &str) -> Option<ActionTab> {
         "library" => Some(ActionTab::Library),
         "set" => Some(ActionTab::Set),
         "studio" => Some(ActionTab::Studio),
-        "practise" | "practice" => {
+        "decks" | "practise" | "practice" => {
             Some(ActionTab::Practise)
         }
         "perform" => Some(ActionTab::Perform),

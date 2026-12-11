@@ -131,6 +131,9 @@ impl Tab {
 }
 
 fn switch_tab(s: &mut State, tab: Tab) {
+    if s.tab == Tab::Learn && tab != Tab::Learn {
+        s.learn.playback = None;
+    }
     s.tab = tab;
     s.menu = false;
     s.set_picker = None;
@@ -138,8 +141,7 @@ fn switch_tab(s: &mut State, tab: Tab) {
     match tab {
         Tab::Set => views::set::on_open(s),
         Tab::Studio => views::studio::on_open(s),
-        Tab::Practise => views::practise::on_open(s),
-        Tab::Perform => views::perform::on_open(s),
+        Tab::Practise | Tab::Perform => views::practise::on_open(s),
         Tab::Learn => views::learn::on_open(s),
         Tab::Library => {}
     }
@@ -260,7 +262,6 @@ struct State {
     set: views::set::SetState,
     studio: views::studio::StudioState,
     practise: views::practise::PractiseState,
-    perform: views::perform::PerformState,
     learn: views::learn::LearnState,
     tools: views::modals::ToolsState,
     inflight: u32,
@@ -473,6 +474,7 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = player::poll_state(s, tx);
     changed |= views::studio::poll(s, tx);
     changed |= views::practise::poll(s, tx);
+    changed |= views::learn::challenge::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
@@ -545,27 +547,18 @@ fn top(s: &State) -> El {
         (Tab::Library, "Library", "library"),
         (Tab::Set, "Set", "playlist"),
         (Tab::Studio, "Studio", "studio"),
-        (Tab::Practise, "Practice", "practise"),
-        (Tab::Perform, "Perform", "perform"),
+        (views::practise::deck_tab(s), "Decks", "practise"),
         (Tab::Learn, "Learn", "learn"),
     ] {
         let active = s.tab == tab;
         let fg = if active { INK } else { SECONDARY };
-        let mut label = row()
+        let label = row()
             .h(57.0)
             .px(12.0)
             .center_y()
             .gap(7.0)
             .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
             .child(text(title).font(TextStyle::new(14.0, if active { 650.0 } else { 550.0 })).color(fg));
-        let count = s.data.as_ref().map_or(0, |d| d.counts.learn_open);
-        if tab == Tab::Learn && count > 0 {
-            label = label.child(
-                text(count.to_string())
-                    .font(TextStyle::new(12.0, 600.0))
-                    .color(MUTED),
-            );
-        }
         let bar = if active {
             el().h(3.0)
                 .mx(10.0)
@@ -1015,8 +1008,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             Tab::Library => views::library::view(s, &k, &mut layer),
             Tab::Set => views::set::view(s, &k),
             Tab::Studio => views::studio::view(s, &k),
-            Tab::Practise => views::practise::view(s, &k),
-            Tab::Perform => views::perform::view(s, &k),
+            Tab::Practise | Tab::Perform => views::practise::view(s, &k),
             Tab::Learn => views::learn::view(s, &k),
         }
     };
@@ -1044,7 +1036,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         shell = shell.child(views::modals::menu(s, &k));
     }
     shell = shell.child(body.grow(1.0).min_h(0.0));
-    if matches!(s.tab, Tab::Library | Tab::Set | Tab::Perform) {
+    if matches!(s.tab, Tab::Library | Tab::Set) {
         shell = shell.child(player::view(s, &k));
     }
     if let Some(notice) = &s.notice {
@@ -1086,6 +1078,12 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if agent::on_key_capture(s, event, tx) {
+        return true;
+    }
+    if !s.agent.open && !tx.text_focused() && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt
+        && matches!(&event.key, rune::Key::Text(key) if key == " ")
+        && views::learn::challenge::tap(s)
+    {
         return true;
     }
     if s.player.expanded && !s.agent.open && !tx.text_focused() {

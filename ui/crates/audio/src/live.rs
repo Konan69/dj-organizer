@@ -18,6 +18,7 @@ mod render;
 mod tests;
 
 use capture::Capture;
+pub use capture::take_peaks;
 pub use render::LiveMixer;
 
 const SAMPLE_RATE: f64 = DEFAULT_SAMPLE_RATE as f64;

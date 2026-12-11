@@ -22,13 +22,12 @@ use rune_kit::Kit;
 use serde_json::{Value, json};
 
 use crate::agent::{self, DeckContext};
-use crate::kit::cover;
-use crate::views::{learn, set};
+use crate::kit::{cover, icon, key_badge};
+use crate::views::{learn, perform, set};
 use crate::{State, Tab, clickable, keys, switch_tab};
 
 const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 const LIVE_PUBLISH_INTERVAL: Duration = Duration::from_millis(120);
-const ZOOM_BARS: f64 = 16.0;
 
 pub(crate) fn srgb_color(r: u8, g: u8, b: u8) -> Color {
     srgb_alpha(r, g, b, 1.0)
@@ -56,15 +55,15 @@ pub(crate) fn rb_black() -> Color {
 }
 
 pub(crate) fn rb_bg() -> Color {
-    srgb_color(0x11, 0x11, 0x14)
+    crate::BG
 }
 
 pub(crate) fn rb_panel() -> Color {
-    srgb_color(0x17, 0x17, 0x1b)
+    crate::SURFACE
 }
 
 pub(crate) fn rb_hdr() -> Color {
-    srgb_color(0x1a, 0x1a, 0x1f)
+    crate::RAISED
 }
 
 pub(crate) fn rb_well() -> Color {
@@ -72,7 +71,7 @@ pub(crate) fn rb_well() -> Color {
 }
 
 pub(crate) fn rb_ctrl() -> Color {
-    srgb_color(0x22, 0x22, 0x28)
+    crate::CONTROL
 }
 
 pub(crate) fn rb_strip() -> Color {
@@ -100,7 +99,7 @@ pub(crate) fn rb_sec() -> Color {
 }
 
 pub(crate) fn rb_dim() -> Color {
-    srgb_color(0x7b, 0x7b, 0x86)
+    crate::MUTED
 }
 
 pub(crate) fn rb_blue() -> Color {
@@ -178,13 +177,6 @@ pub(crate) fn pioneer_rgb_color(lo: f32, md: f32, hi: f32, alpha: f32) -> (Color
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ViewMode {
-    #[default]
-    Performance,
-    Transition,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SessionMode {
     #[default]
     Drill,
@@ -217,7 +209,6 @@ struct ActiveTake {
     set_id: Option<String>,
     mode: AttemptMode,
     bpm: f64,
-    planned_bars: u8,
     events: Vec<NewAttemptEvent>,
     last_sample: Instant,
 }
@@ -235,7 +226,8 @@ pub(crate) struct PractiseState {
     flx4: Flx4Bridge,
     flx4_status: Flx4Status,
     flx4_tried: bool,
-    view_mode: ViewMode,
+    show_controls: bool,
+    restart: Option<[(f64, bool); 2]>,
     session_mode: SessionMode,
     crate_tab: CrateTab,
     selected_row: usize,
@@ -250,7 +242,6 @@ pub(crate) struct PractiseState {
     active_preset: String,
     active_bars: u8,
     deck_loop_auto: [bool; 2],
-    deck_key_shift: [i8; 2],
     live_coach: Option<(String, AttemptRating)>,
     last_live_publish: Option<Instant>,
     auto_loaded: bool,
@@ -266,7 +257,6 @@ impl Default for PractiseState {
             &snapshot,
             &flx4_status,
             [None, None],
-            ViewMode::Performance,
             SessionMode::Drill,
             false,
             0.0,
@@ -276,7 +266,8 @@ impl Default for PractiseState {
             flx4,
             flx4_status,
             flx4_tried: false,
-            view_mode: ViewMode::Performance,
+            show_controls: false,
+            restart: None,
             session_mode: SessionMode::Drill,
             crate_tab: CrateTab::Collection,
             selected_row: 0,
@@ -288,10 +279,9 @@ impl Default for PractiseState {
             deck_analyses: HashMap::new(),
             loading_analyses: HashSet::new(),
             live_state_shared: Arc::new(Mutex::new(initial_json)),
-            active_preset: "Bass swap".into(),
+            active_preset: String::new(),
             active_bars: 16,
             deck_loop_auto: [true, true],
-            deck_key_shift: [0, 0],
             live_coach: None,
             last_live_publish: None,
             auto_loaded: false,
@@ -304,7 +294,6 @@ fn build_live_json(
     snapshot: &LiveEngineSnapshot,
     flx4: &Flx4Status,
     deck_tracks: [Option<Id>; 2],
-    view_mode: ViewMode,
     session_mode: SessionMode,
     recording: bool,
     recorded_secs: f64,
@@ -312,10 +301,7 @@ fn build_live_json(
     json!({
         "available": true,
         "flx4": flx4,
-        "view_mode": match view_mode {
-            ViewMode::Performance => "performance",
-            ViewMode::Transition => "transition",
-        },
+        "view_mode": "performance",
         "session_mode": match session_mode {
             SessionMode::Drill => "drill",
             SessionMode::RunThrough => "run_through",
@@ -425,7 +411,6 @@ fn publish_live_state(s: &mut State) {
         &snap,
         &s.practise.flx4_status,
         s.practise.deck_tracks,
-        s.practise.view_mode,
         s.practise.session_mode,
         rec_secs.is_some(),
         rec_secs.unwrap_or(0.0),
@@ -434,18 +419,34 @@ fn publish_live_state(s: &mut State) {
     s.practise.last_live_publish = Some(Instant::now());
 }
 
+pub(crate) fn deck_tab(s: &State) -> Tab {
+    match s.practise.session_mode {
+        SessionMode::Drill => Tab::Practise,
+        SessionMode::RunThrough => Tab::Perform,
+    }
+}
+
 pub(crate) fn on_open(s: &mut State) {
+    s.practise.session_mode = if s.tab == Tab::Perform {
+        SessionMode::RunThrough
+    } else {
+        SessionMode::Drill
+    };
     set::ensure_loaded(s);
+    connect_controller(s);
+    ensure_engine(s);
+    refresh_attempts(s);
+    auto_load_initial_pair(s);
+    publish_live_state(s);
+}
+
+pub(crate) fn connect_controller(s: &mut State) {
     if !s.practise.flx4_tried {
         s.practise.flx4_tried = true;
         if let Ok(status) = s.practise.flx4.connect_auto() {
             s.practise.flx4_status = status;
         }
     }
-    ensure_engine(s);
-    refresh_attempts(s);
-    auto_load_initial_pair(s);
-    publish_live_state(s);
 }
 
 fn auto_load_initial_pair(s: &mut State) {
@@ -534,14 +535,9 @@ fn ensure_analysis(s: &mut State, track_id: Id) {
 
 fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
     s.player.pause();
+    s.practise.restart = None;
     s.practise.deck_tracks[deck.index()] = Some(track_id);
-    if s.practise
-        .live_coach
-        .as_ref()
-        .is_some_and(|(msg, _)| msg == "Both lows are up. Cut Deck 1 Low on the phrase.")
-    {
-        s.practise.live_coach = None;
-    }
+    s.practise.live_coach = None;
     ensure_analysis(s, track_id);
     let bpm = s.facts.get(&track_id).and_then(|f| f.bpm);
     let duration = s
@@ -583,16 +579,15 @@ pub(crate) fn open_pair_on_flx4(
     deck2: Option<Id>,
     preset: Option<String>,
     bars: u8,
+    cues: [Option<f64>; 2],
 ) {
     s.practise.auto_loaded = true;
     switch_tab(s, Tab::Practise);
-    if let Some(preset) = preset.filter(|p| !p.trim().is_empty()) {
-        s.practise.active_preset = preset;
-    }
+    s.practise.active_preset = preset.unwrap_or_default();
     s.practise.active_bars = bars.clamp(1, 64);
-    load_deck(s, Deck::One, deck1, None);
+    load_deck(s, Deck::One, deck1, cues[0]);
     if let Some(deck2) = deck2 {
-        load_deck(s, Deck::Two, deck2, None);
+        load_deck(s, Deck::Two, deck2, cues[1]);
     }
     publish_live_state(s);
 }
@@ -705,11 +700,10 @@ pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
             preset,
             mode,
         } => {
-            s.practise.session_mode = match mode.as_str() {
-                "run_through" | "run-through" => SessionMode::RunThrough,
-                _ => SessionMode::Drill,
-            };
-            open_pair_on_flx4(s, from_track, Some(to_track), preset, bars);
+            open_pair_on_flx4(s, from_track, Some(to_track), preset, bars, [None; 2]);
+            if matches!(mode.as_str(), "run_through" | "run-through") {
+                switch_tab(s, Tab::Perform);
+            }
         }
         _ => {}
     }
@@ -719,6 +713,12 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
     let Some(data) = &s.data else {
         return Vec::new();
     };
+    if s.tab == Tab::Perform {
+        if let Some(draft) = set::draft(s).filter(|d| !d.track_ids.is_empty()) {
+            return draft.track_ids.clone();
+        }
+        return data.tracks.iter().map(|t| t.id).collect();
+    }
     match &s.practise.crate_tab {
         CrateTab::Collection => data.tracks.iter().map(|t| t.id).collect(),
         CrateTab::HeadphoneCues => s.practise.headphone_cues.clone(),
@@ -838,10 +838,17 @@ fn start_take(s: &mut State) {
     let to_track = s.practise.deck_tracks[1];
     let set_id = set::draft(s).map(|d| d.set_id.clone());
     let mode = s.practise.session_mode.attempt_mode();
-    let planned_bars = s.practise.active_bars;
     let mut initial_events = Vec::new();
     for (idx, deck) in [Deck::One, Deck::Two].into_iter().enumerate() {
         let d = snap.decks[idx];
+        initial_events.push(NewAttemptEvent {
+            time_sec: 0.0,
+            bar: Some(1.0),
+            deck: deck.number(),
+            kind: "position".into(),
+            value: d.position_sec,
+            extra: None,
+        });
         initial_events.push(NewAttemptEvent {
             time_sec: 0.0,
             bar: Some(1.0),
@@ -885,7 +892,6 @@ fn start_take(s: &mut State) {
         set_id: set_id.clone(),
         mode,
         bpm,
-        planned_bars,
         events: initial_events,
         last_sample: now,
     });
@@ -911,9 +917,19 @@ fn start_take(s: &mut State) {
 }
 
 fn stop_take(s: &mut State) {
-    let Some(active) = s.practise.active_attempt.take() else {
+    let Some(mut active) = s.practise.active_attempt.take() else {
         return;
     };
+    let elapsed = active.started_at.elapsed().as_secs_f64();
+    let bars = elapsed * active.bpm / 240.0;
+    active.events.push(NewAttemptEvent {
+        time_sec: elapsed,
+        bar: Some(1.0 + bars),
+        deck: 0,
+        kind: "end".into(),
+        value: 0.0,
+        extra: None,
+    });
     let data_dir = s.backend.as_ref().map(|backend| backend.data_dir().to_path_buf());
     let mut stopped_capture = false;
     let wav_path = data_dir.and_then(|dir| {
@@ -948,8 +964,11 @@ fn stop_take(s: &mut State) {
             extra: e.extra.clone(),
         })
         .collect();
-    let diagnostics =
-        analyze::analyze_attempt_events(&eval_events, active.bpm, active.planned_bars);
+    let mut diagnostics = analyze::analyze_attempt_events(&eval_events, active.bpm, bars.floor() as u8);
+    if diagnostics.rating == AttemptRating::Landed {
+        diagnostics.summary = "No clashes flagged.".into();
+        diagnostics.rating = AttemptRating::Unrated;
+    }
     s.practise.live_coach = Some((diagnostics.summary.clone(), diagnostics.rating));
     if let (Some(a), Some(b)) = (active.from_track, active.to_track) {
         let rehearsal = match diagnostics.rating {
@@ -1000,6 +1019,8 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         let ids = crate_track_ids(s);
         for event in events {
             match event {
+                Flx4Event::Pad { mode: midi::PadMode::HotCue, index: 0, pressed: true, .. }
+                    if learn::challenge::tap(s) => {}
                 Flx4Event::BrowseEncoder { delta } if !ids.is_empty() => {
                     let next = (s.practise.selected_row as isize + isize::from(delta))
                         .clamp(0, ids.len().saturating_sub(1) as isize)
@@ -1050,7 +1071,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
 
-    let live_clash = if any_playing {
+    let live_clash = if any_playing && s.practise.session_mode == SessionMode::Drill {
         let xf_l = ((1.0 - snap.crossfader) * 2.0).clamp(0.0, 1.0);
         let xf_r = (snap.crossfader * 2.0).clamp(0.0, 1.0);
         let audible_both = snap.decks[0].playing
@@ -1077,6 +1098,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
 
     let midi_changed = changed;
     if any_playing {
+        if let Some(clip) = &mut s.learn.playback && clip.playing() { clip.pause(); }
         s.player.pause();
     }
     if any_playing || recording {
@@ -1092,7 +1114,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         publish_live_state(s);
     }
 
-    if s.tab == Tab::Practise && !s.practise.auto_loaded && s.data.is_some() {
+    if matches!(s.tab, Tab::Practise | Tab::Perform) && !s.practise.auto_loaded && s.data.is_some() {
         auto_load_initial_pair(s);
     }
 
@@ -1151,17 +1173,16 @@ pub(crate) fn zoomed_wave_lane(
     bpm: f64,
     height: f32,
     lane_width: f32,
-    curve_primary: Option<(Vec<[f32; 2]>, Color)>,
-    curve_target: Option<Vec<[f32; 2]>>,
+    bars: f64,
 ) -> El {
     let bpm = if bpm > 20.0 { bpm } else { 128.0 };
     let bar_sec = 240.0 / bpm;
-    let half_window = (ZOOM_BARS * 0.5) * bar_sec;
+    let half_window = (bars * 0.5) * bar_sec;
     let view_start = position_sec - half_window;
     let view_end = position_sec + half_window;
     let span = (view_end - view_start).max(1.0);
     let phrases: Vec<AnalysisPhrase> = analysis
-        .as_ref()
+        .as_ref().filter(|_| lane_width > 0.0)
         .map(|a| a.phrases.clone())
         .unwrap_or_default();
     let phrases_for_canvas = phrases.clone();
@@ -1172,60 +1193,12 @@ pub(crate) fn zoomed_wave_lane(
         if w <= 2.0 || h <= 2.0 {
             return shape;
         }
-        let phrase_h = 13.0_f32;
+        let phrase_h = if lane_width > 0.0 { 17.0_f32 } else { 0.0 };
         let plot_h = (h - phrase_h).max(8.0);
         let mid = plot_h * 0.5;
 
         let to_x = |t: f64| ((t - view_start) / span) as f32 * w;
         let to_t = |x: f32| view_start + f64::from(x / w) * span;
-
-        if let Some(a) = analysis.as_ref()
-            && !a.beats.is_empty()
-        {
-            let first = a.beats.partition_point(|b| b.time < view_start);
-            for beat in a.beats[first..].iter().take_while(|b| b.time <= view_end) {
-                let bx = to_x(beat.time);
-                let is_bar = beat.beat == 1;
-                shape = shape.line(
-                    [bx, 0.0],
-                    [bx, plot_h],
-                    if is_bar { 1.0 } else { 0.7 },
-                    LineCap::Butt,
-                    Color::WHITE.alpha(if is_bar { 0.28 } else { 0.09 }),
-                );
-                if is_bar {
-                    shape = shape.fill(
-                        [[bx - 3.0, 0.0], [bx + 3.0, 0.0], [bx, 4.0]],
-                        srgb_color(0xe8, 0x38, 0x38),
-                    );
-                }
-            }
-        } else {
-            let beat_sec = 60.0 / bpm;
-            let first_beat = (view_start / beat_sec).floor() as i64;
-            let last_beat = (view_end / beat_sec).ceil() as i64;
-            for b in first_beat..=last_beat {
-                let t = b as f64 * beat_sec;
-                if t < 0.0 {
-                    continue;
-                }
-                let bx = to_x(t);
-                let is_bar = b.rem_euclid(4) == 0;
-                shape = shape.line(
-                    [bx, 0.0],
-                    [bx, plot_h],
-                    if is_bar { 1.0 } else { 0.7 },
-                    LineCap::Butt,
-                    Color::WHITE.alpha(if is_bar { 0.28 } else { 0.09 }),
-                );
-                if is_bar {
-                    shape = shape.fill(
-                        [[bx - 3.0, 0.0], [bx + 3.0, 0.0], [bx, 4.0]],
-                        srgb_color(0xe8, 0x38, 0x38),
-                    );
-                }
-            }
-        }
 
         let step = 2.0_f32;
         if let Some(bands) = analysis
@@ -1301,46 +1274,43 @@ pub(crate) fn zoomed_wave_lane(
             shape = shape.line([0.0, mid], [w, mid], 1.0, LineCap::Butt, Color::WHITE.alpha(0.12));
         }
 
+        let draw_beat = |mut layer: Shape, x: f32, downbeat: bool| {
+            let x = x.round();
+            let width = if downbeat { 2.0 } else { 1.0 };
+            let color = if downbeat { srgb_color(255, 153, 112) } else { Color::WHITE.alpha(0.54) };
+            layer = layer
+                .rect([x-1.0,0.0,width+2.0,plot_h], Color::BLACK.alpha(0.45))
+                .rect([x,0.0,width,plot_h], color);
+            if downbeat {
+                layer = layer.fill([[x-4.0,0.0],[x+6.0,0.0],[x+1.0,7.0]], color);
+            }
+            layer
+        };
+        if let Some(a) = analysis.as_ref().filter(|a| !a.beats.is_empty()) {
+            let first = a.beats.partition_point(|b| b.time < view_start);
+            for beat in a.beats[first..].iter().take_while(|b| b.time <= view_end) {
+                shape = draw_beat(shape, to_x(beat.time), beat.beat == 1);
+            }
+        } else {
+            let beat_sec = 60.0 / bpm;
+            for beat in (view_start.max(0.0) / beat_sec).ceil() as i64..=(view_end / beat_sec) as i64 {
+                shape = draw_beat(shape, to_x(beat as f64 * beat_sec), beat % 4 == 0);
+            }
+        }
+
         for p in &phrases_for_canvas {
             let x0 = to_x(p.start).clamp(0.0, w);
             let x1 = to_x(p.end).clamp(0.0, w);
             if x1 > x0 + 1.0 {
                 let (bg, _) = phrase_palette(&p.label);
-                shape = shape.rect([x0, plot_h + 1.0, (x1 - x0 - 1.0).max(1.0), phrase_h - 1.0], bg);
-            }
-        }
-
-        if let Some((pts, color)) = &curve_primary {
-            let mapped: Vec<[f32; 2]> = pts
-                .iter()
-                .map(|&[cx, cy]| [cx * w, (1.0 - cy) * (plot_h - 10.0) + 5.0])
-                .collect();
-            if mapped.len() >= 2 {
-                shape = shape.stroke(mapped, 2.0, *color);
-            }
-        }
-        if let Some(pts) = &curve_target {
-            let mapped: Vec<[f32; 2]> = pts
-                .iter()
-                .map(|&[cx, cy]| [cx * w, (1.0 - cy) * (plot_h - 10.0) + 5.0])
-                .collect();
-            for seg in mapped.windows(2) {
-                let dx = seg[1][0] - seg[0][0];
-                let dy = seg[1][1] - seg[0][1];
-                let dist = (dx * dx + dy * dy).sqrt();
-                let steps = (dist / 8.0).ceil().max(1.0) as usize;
-                for i in (0..steps).step_by(2) {
-                    let f0 = i as f32 / steps as f32;
-                    let f1 = ((i + 1) as f32 / steps as f32).min(1.0);
-                    let p0 = [seg[0][0] + dx * f0, seg[0][1] + dy * f0];
-                    let p1 = [seg[0][0] + dx * f1, seg[0][1] + dy * f1];
-                    shape = shape.line(p0, p1, 1.6, LineCap::Butt, rb_green());
-                }
+                shape = shape.rect([x0, plot_h + 1.0, (x1 - x0 - 1.0).max(1.0), phrase_h - 1.0], bg.alpha(0.16));
+                shape = shape.rect([x0, plot_h + 1.0, 2.0, phrase_h - 1.0], bg);
             }
         }
 
         let px = w * 0.5;
-        shape = shape.rect([px - 0.8, 0.0, 1.6, h], Color::WHITE);
+        shape = shape.rect([px - 2.5, 0.0, 5.0, h], Color::BLACK.alpha(0.75))
+            .rect([px - 1.0, 0.0, 2.0, h], Color::WHITE);
         shape
     })
     .w_full()
@@ -1359,16 +1329,16 @@ pub(crate) fn zoomed_wave_lane(
         let s0 = f0.clamp(0.0, 1.0);
         let s1 = f1.clamp(0.0, 1.0);
         if s1 - s0 > 0.05 {
-            let (_, fg) = phrase_palette(&p.label);
+            let fg = rb_sec();
             let label = p.label.to_uppercase();
             let width = ((s1 - s0) * lane_width.max(320.0) - 8.0).max(20.0);
             container = container.child(
                 text(label)
-                    .font(TextStyle::new(8.5, 700.0))
+                    .font(TextStyle::new(10.0, 650.0))
                     .color(fg)
                     .w(width)
                     .truncate()
-                    .pin(Some(s0 * lane_width.max(320.0) + 4.0), None, None, Some(1.0)),
+                    .pin(Some(s0 * lane_width.max(320.0) + 7.0), None, None, Some(2.0)),
             );
         }
     }
@@ -1495,25 +1465,12 @@ fn phrase_ribbon(
 ) -> El {
     let mut strip = row().w_full().h(15.0).gap(1.0).fill(rb_black()).pt(1.0);
     if let Some(a) = analysis.filter(|a| !a.phrases.is_empty()) {
+        strip = strip.h(4.0);
         let total = duration.max(a.duration).max(1.0);
         for p in &a.phrases {
             let weight = ((p.end - p.start) / total).max(0.03) as f32;
-            let (bg, fg) = phrase_palette(&p.label);
-            strip = strip.child(
-                row()
-                    .grow(weight)
-                    .min_w(0.0)
-                    .h(14.0)
-                    .pl(4.0)
-                    .center_y()
-                    .fill(bg)
-                    .child(
-                        text(p.label.to_uppercase())
-                            .font(TextStyle::new(8.5, 700.0))
-                            .color(fg)
-                            .truncate(),
-                    ),
-            );
+            let (bg, _) = phrase_palette(&p.label);
+            strip = strip.child(el().grow(weight).min_w(0.0).h(3.0).fill(bg.alpha(0.68)));
         }
     } else {
         let analyzing = track_id.is_some() && s.analysis_status.active == track_id;
@@ -1655,197 +1612,44 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
     let elapsed = snap.position_sec.clamp(0.0, duration.max(0.0));
     let remaining = (duration - elapsed).max(0.0);
     let key_str = fact_key.as_deref().unwrap_or("--");
-    let shifted_key = if s.practise.deck_key_shift[idx] == 0 {
-        key_str.to_owned()
-    } else {
-        format!("{key_str}{:+}", s.practise.deck_key_shift[idx])
-    };
-    let art = match track_id {
-        Some(id) => cover(s, id, 32.0),
-        None => el()
-            .size(32.0, 32.0)
-            .radius(3.0)
-            .fill(if deck == Deck::One {
-                srgb_color(0x36, 0x22, 0x28)
-            } else {
-                srgb_color(0x1e, 0x2a, 0x38)
-            }),
-    };
-
-    let sync_btn_label = if snap.is_master { "MASTER" } else { "SYNC" };
-    let sync_bg = if snap.sync_enabled {
-        rb_blue()
-    } else {
-        rb_well()
-    };
-    let sync_border = if snap.sync_enabled {
-        rb_blue()
-    } else if snap.is_master {
-        rb_amber()
-    } else {
-        rb_line()
-    };
-    let sync_fg = if snap.sync_enabled {
-        Color::WHITE
-    } else if snap.is_master {
-        rb_amber()
-    } else {
-        rb_sec()
-    };
-
-    let header = row()
-        .px(12.0)
-        .py(8.0)
-        .fill(rb_hdr())
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .center_y()
-        .gap(10.0)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(deck.number().to_string())
-                        .font(TextStyle::new(12.0, 700.0))
-                        .color(rb_dim())
-                        .w(12.0),
-                )
-                .child(art)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(title)
-                                .font(TextStyle::new(13.0, 700.0))
-                                .color(rb_ink())
-                                .truncate(),
-                        )
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .child(
-                                    text(artist)
-                                        .font(TextStyle::new(11.0, 500.0))
-                                        .color(rb_sec())
-                                        .truncate()
-                                        .shrink(),
-                                )
-                                .child(
-                                    text(format!("{bpm:.2}"))
-                                        .font(TextStyle::new(11.0, 500.0).features("'tnum' 1"))
-                                        .color(rb_sec()),
-                                )
-                                .child(
-                                    text(key_str)
-                                        .font(TextStyle::new(11.0, 600.0))
-                                        .color(rb_sec()),
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    text(format_deck_time(remaining, true))
-                        .font(TextStyle::new(14.5, 700.0).features("'tnum' 1"))
-                        .color(rb_ink()),
-                )
-                .child(
-                    text(format_deck_time(elapsed, false))
-                        .font(TextStyle::new(11.5, 500.0).features("'tnum' 1"))
-                        .color(rb_dim()),
-                )
-                .child(
-                    col()
-                        .align(Align::Center)
-                        .gap(2.0)
-                        .child(
-                            text("KEY SYNC")
-                                .font(TextStyle::new(8.5, 700.0))
-                                .color(rb_sec()),
-                        )
-                        .child(
-                            row()
-                                .h(18.0)
-                                .px(5.0)
-                                .gap(4.0)
-                                .center_y()
-                                .radius(3.0)
-                                .fill(rb_well())
-                                .border(1.0, rb_line())
-                                .child(clickable(
-                                    text("<").font(TextStyle::new(9.5, 700.0)).color(rb_sec()),
-                                    "Key down",
-                                    format!("deck-{}-key-down", deck.number()),
-                                    move |s| {
-                                        let slot = &mut s.practise.deck_key_shift[idx];
-                                        *slot = (*slot - 1).clamp(-6, 6);
-                                    },
-                                ))
-                                .child(
-                                    text(shifted_key)
-                                        .font(TextStyle::new(9.5, 700.0).features("'tnum' 1"))
-                                        .color(rb_sec()),
-                                )
-                                .child(clickable(
-                                    text(">").font(TextStyle::new(9.5, 700.0)).color(rb_sec()),
-                                    "Key up",
-                                    format!("deck-{}-key-up", deck.number()),
-                                    move |s| {
-                                        let slot = &mut s.practise.deck_key_shift[idx];
-                                        *slot = (*slot + 1).clamp(-6, 6);
-                                    },
-                                )),
-                        ),
-                )
-                .child(
-                    col()
-                        .align(Align::Center)
-                        .gap(2.0)
-                        .child(
-                            text("BEAT SYNC")
-                                .font(TextStyle::new(8.5, 700.0))
-                                .color(rb_sec()),
-                        )
-                        .child(clickable(
-                            el().h(18.0)
-                                .px(6.0)
-                                .center()
-                                .radius(3.0)
-                                .fill(sync_bg)
-                                .border(1.0, sync_border)
-                                .child(
-                                    text(sync_btn_label)
-                                        .font(TextStyle::new(9.5, 700.0))
-                                        .color(sync_fg),
-                                ),
-                            sync_btn_label,
-                            format!("deck-{}-sync", deck.number()),
-                            move |s| {
-                                let next = !current_snapshot(s).decks[idx].sync_enabled;
-                                ensure_engine(s).set_sync(deck, next);
-                                publish_live_state(s);
-                            },
-                        )),
-                ),
-        );
-
-    let played_frac = if duration > 0.0 {
-        (elapsed / duration) as f32
-    } else {
-        0.0
-    };
-    let overview_section = col()
-        .fill(rb_black())
-        .pt(3.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .child(overview_wave(analysis.clone(), overview, played_frac, 28.0))
+    let tint = if idx == 0 { srgb_color(93, 190, 255) } else { srgb_color(255, 133, 98) };
+    let header = row().h(70.0).px(14.0).gap(12.0).center_y().fill(rb_hdr())
+        .child(text(deck.number().to_string()).font(TextStyle::new(24.0, 700.0)).color(tint))
+        .child(match track_id {
+            Some(id) => cover(s, id, 44.0),
+            None => el().size(44.0, 44.0).fill(rb_well()),
+        })
+        .child(col().grow(1.0).min_w(0.0).gap(3.0)
+            .child(text(title).font(TextStyle::new(16.0, 700.0)).color(rb_ink()).truncate())
+            .child(row().center_y().gap(8.0)
+                .child(key_badge(Some(key_str), true))
+                .child(text(artist).font(TextStyle::new(12.0, 500.0)).color(rb_sec()).truncate().shrink())))
+        .child(col().gap(2.0)
+            .child(text(format_deck_time(remaining, true)).font(TextStyle::new(17.0, 650.0).features("'tnum' 1")).color(rb_ink()))
+            .child(text(format_deck_time(elapsed, false)).font(TextStyle::new(12.0, 550.0).features("'tnum' 1")).color(rb_sec())))
+        .child(col().gap(1.0)
+            .child(text(if track_id.is_some() { format!("{effective_bpm:.2}") } else { "—".into() })
+                .font(TextStyle::new(22.0, 700.0).features("'tnum' 1")).color(tint))
+            .child(text(format!("BPM  {:+.1}%", snap.pitch_percent)).font(TextStyle::new(10.0, 600.0)).color(rb_sec())))
+        .child(clickable(el().h(28.0).px(8.0).center().radius(4.0).fill(rb_ctrl())
+            .child(text(if snap.is_master { "Master" } else { "Sync" }).font(TextStyle::new(11.0, 650.0))
+                .color(if snap.sync_enabled { tint } else if snap.is_master { rb_amber() } else { rb_sec() })),
+            format!("Sync deck {}", deck.number()), format!("deck-{}-sync", deck.number()), move |s| {
+                let enabled = !current_snapshot(s).decks[idx].sync_enabled;
+                ensure_engine(s).set_sync(deck, enabled);
+                publish_live_state(s);
+            }));
+    let played_frac = if duration > 0.0 { (elapsed / duration) as f32 } else { 0.0 };
+    let mut panel = col().grow(1.0).min_w(0.0).fill(rb_panel())
+        .child(header)
+        .child(overview_wave(analysis.clone(), overview, played_frac, 36.0)
+            .key(format!("deck-{}-seek", deck.number()))
+            .on_drag(move |s: &mut State, drag, _| {
+                if !drag.cancelled() && drag.w > 0.0 && duration > 0.0 {
+                    ensure_engine(s).seek(deck, duration * f64::from(drag.x / drag.w));
+                    publish_live_state(s);
+                }
+            }))
         .child(phrase_ribbon(s, track_id, analysis.as_deref(), duration));
 
     let stems_spec: [(&str, Color, Color); 4] = [
@@ -1855,33 +1659,30 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         ("DRUMS", srgb_color(0x2b, 0x6c, 0xc4), srgb_color(0x6b, 0xb4, 0xff)),
     ];
     let mut stems = row()
-        .h(22.0)
-        .px(12.0)
-        .fill(srgb_color(0x12, 0x12, 0x16))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
+        .h(28.0)
         .center_y()
         .gap(6.0);
     if deck == Deck::One {
         stems = stems.justify_end();
     }
     stems = stems.child(
-        text("MUTE")
+        text("EQ CUT")
             .font(TextStyle::new(9.5, 700.0))
             .color(rb_dim()),
     );
     for (stem_idx, (label, border_col, fg_col)) in stems_spec.into_iter().enumerate() {
         let muted = snap.stem_mutes[stem_idx];
         stems = stems.child(clickable(
-            el().h(16.0)
-                .px(6.0)
+            el().h(24.0)
+                .px(9.0)
                 .center()
                 .radius(3.0)
-                .fill(if muted { border_col } else { rb_well() })
-                .border(1.0, border_col)
+                .fill(if muted { border_col } else { rb_ctrl() })
+                .border(1.0, if muted { border_col } else { rb_line() })
                 .child(
                     text(label)
-                        .font(TextStyle::new(9.0, 700.0))
-                        .color(if muted { Color::BLACK } else { fg_col }),
+                        .font(TextStyle::new(10.0, 650.0))
+                        .color(if muted { rb_ink() } else { fg_col }),
                 ),
             format!("Mute {label}"),
             format!("deck-{}-stem-{stem_idx}", deck.number()),
@@ -1893,8 +1694,35 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         ));
     }
 
-    let pads = build_pads(s, deck, snap, analysis.as_deref());
 
+
+    let tp_col = row().gap(6.0).center_y()
+        .child(clickable(el().h(28.0).px(10.0).radius(4.0).center().fill(rb_ctrl())
+            .child(text("Cue").font(TextStyle::new(12.0, 650.0)).color(rb_amber())),
+            format!("Cue deck {}", deck.number()), format!("deck-{}-cue", deck.number()), move |s| {
+                ensure_engine(s).cue(deck);
+                record_manual_event(s, deck, "pause", 0.0);
+                publish_live_state(s);
+            }))
+        .child(clickable(el().size(38.0, 28.0).radius(4.0).center()
+            .fill(if snap.playing { tint } else { rb_ctrl() })
+            .child(icon(if snap.playing { "pause" } else { "play" }, 16.0, if snap.playing { rb_black() } else { tint })),
+            format!("{} deck {}", if snap.playing { "Pause" } else { "Play" }, deck.number()), format!("deck-{}-play", deck.number()), move |s| {
+                ensure_engine(s).toggle_play(deck);
+                let playing = current_snapshot(s).decks[idx].playing;
+                record_manual_event(s, deck, if playing { "play" } else { "pause" }, if playing { 1.0 } else { 0.0 });
+                publish_live_state(s);
+            }));
+    let peak = snap.peak_level.clamp(0.0, 1.0);
+    panel = panel.child(row().center_y().px(12.0).h(42.0).gap(12.0)
+        .child(tp_col)
+        .child(el().grow(1.0).min_w(0.0).h(4.0).fill(rb_well())
+            .child(canvas_with(move |[w,h],_| Shape::new().view_box(w,h)
+                .rect([0.0,0.0,w*peak,h], if peak >= 0.98 { rb_red() } else { tint })).w_full().h_full()))
+        .child(stems));
+    if !s.practise.show_controls {
+        return panel;
+    }
     let loop_auto = s.practise.deck_loop_auto[idx];
     let loop_box = col()
         .w(64.0)
@@ -2000,112 +1828,18 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 )),
         );
 
-    let tp_col = col()
-        .align(Align::Center)
-        .gap(8.0)
-        .child(clickable(
-            el().size(30.0, 30.0)
-                .radius(15.0)
-                .center()
-                .fill(rb_well())
-                .hover_fill(rb_amber().alpha(0.18))
-                .border(1.5, rb_amber())
-                .child(
-                    text("CUE")
-                        .font(TextStyle::new(8.5, 700.0))
-                        .color(rb_amber()),
-                ),
-            format!("Cue deck {}", deck.number()),
-            format!("deck-{}-cue", deck.number()),
-            move |s| {
-                ensure_engine(s).cue(deck);
-                record_manual_event(s, deck, "pause", 0.0);
-                publish_live_state(s);
-            },
-        ))
-        .child(clickable(
-            el().size(30.0, 30.0)
-                .radius(15.0)
-                .center()
-                .fill(if snap.playing {
-                    rb_green().alpha(0.22)
-                } else {
-                    rb_well()
-                })
-                .hover_fill(rb_green().alpha(0.28))
-                .border(1.5, rb_green())
-                .child(
-                    text(if snap.playing { "||" } else { "▶" })
-                        .font(TextStyle::new(10.5, 700.0))
-                        .color(rb_green()),
-                ),
-            format!("Play deck {}", deck.number()),
-            format!("deck-{}-play", deck.number()),
-            move |s| {
-                ensure_engine(s).toggle_play(deck);
-                let playing = current_snapshot(s).decks[idx].playing;
-                record_manual_event(
-                    s,
-                    deck,
-                    if playing { "play" } else { "pause" },
-                    if playing { 1.0 } else { 0.0 },
-                );
-                publish_live_state(s);
-            },
-        ));
-
+    let pads = build_pads(s, deck, snap, analysis.as_deref());
     let rot = (elapsed * snap.rate * (33.33 / 60.0)) as f32 * TAU
         + if deck == Deck::One { -0.5 } else { 0.35 };
     let jog = jog_wheel(effective_bpm, snap.pitch_percent, rot);
 
-    let jog_unit = if deck == Deck::One {
-        row()
-            .w(136.0)
-            .center_y()
-            .justify_between()
-            .gap(6.0)
-            .child(tp_col)
-            .child(jog)
+    let mut controls = row().px(12.0).py(8.0).center_y().gap(12.0).fill(rb_strip());
+    controls = if deck == Deck::One {
+        controls.child(pads).child(loop_box).child(jog)
     } else {
-        row()
-            .w(136.0)
-            .center_y()
-            .justify_between()
-            .gap(6.0)
-            .child(jog)
-            .child(tp_col)
+        controls.child(jog).child(loop_box).child(pads)
     };
-
-    let ctrl_row = if deck == Deck::One {
-        row()
-            .px(12.0)
-            .py(8.0)
-            .fill(srgb_color(0x14, 0x14, 0x18))
-            .center_y()
-            .gap(8.0)
-            .child(pads)
-            .child(loop_box)
-            .child(jog_unit)
-    } else {
-        row()
-            .px(12.0)
-            .py(8.0)
-            .fill(srgb_color(0x14, 0x14, 0x18))
-            .center_y()
-            .gap(8.0)
-            .child(jog_unit)
-            .child(loop_box)
-            .child(pads)
-    };
-
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .fill(rb_panel())
-        .child(header)
-        .child(overview_section)
-        .child(stems)
-        .child(ctrl_row)
+    panel.child(controls)
 }
 
 fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&Analysis>) -> El {
@@ -2135,15 +1869,14 @@ fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&
         let top_row = row()
             .gap(4.0)
             .child(pad_button(
-                "-8 Bars",
-                "Rewind",
+                if s.practise.restart.is_some() { "Retry" } else { "-8 Bars" },
+                "Both decks",
                 rb_amber(),
                 rb_ink(),
                 rb_amber(),
                 "d1-pad-rew8".into(),
                 |s| {
-                    ensure_engine(s).jump_bars(Deck::One, -8);
-                    publish_live_state(s);
+                    retry(s);
                 },
             ))
             .child(pad_button(
@@ -2329,203 +2062,102 @@ fn next_crate_track(s: &State, current: Option<Id>) -> Option<Id> {
     ids.get(pos).copied()
 }
 
-fn coach_strip(s: &State) -> El {
-    let summary = format!("{}, {} bars", s.practise.active_preset, s.practise.active_bars);
-    let (note_text, note_color) = match &s.practise.live_coach {
-        Some((msg, AttemptRating::Clash)) => (msg.clone(), rb_red()),
-        Some((msg, AttemptRating::NeedsWork)) => (msg.clone(), rb_amber()),
-        Some((msg, AttemptRating::Landed)) => (msg.clone(), rb_green()),
-        Some((msg, AttemptRating::Unrated)) => (msg.clone(), rb_sec()),
-        None => {
-            if let Some(latest) = s.practise.attempts.first().filter(|a| !a.summary.is_empty()) {
-                let col = match latest.rating {
-                    AttemptRating::Clash => rb_red(),
-                    AttemptRating::NeedsWork => rb_amber(),
-                    AttemptRating::Landed => rb_green(),
-                    AttemptRating::Unrated => rb_sec(),
-                };
-                (latest.summary.clone(), col)
-            } else {
-                ("Ready on Deck 1 and Deck 2.".into(), rb_sec())
-            }
-        }
-    };
-    let recording = recording_secs(s).is_some();
-
-    row()
-        .h(32.0)
-        .px(12.0)
-        .fill(rb_strip())
-        .border_sides([1.0, 0.0, 1.0, 0.0], rb_line())
-        .center_y()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .center_y()
-                .gap(14.0)
-                .child(
-                    text(summary)
-                        .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
-                        .color(rb_ink()),
-                )
-                .child(
-                    text(note_text)
-                        .font(TextStyle::new(11.5, 600.0).features("'tnum' 1"))
-                        .color(note_color)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(clickable(
-                    el().h(22.0)
-                        .px(9.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(rb_ctrl())
-                        .hover_fill(rb_hi())
-                        .border(1.0, rb_line())
-                        .child(
-                            text("Ask Agent")
-                                .font(TextStyle::new(11.0, 600.0))
-                                .color(rb_sec()),
-                        ),
-                    "Ask Agent",
-                    "coach-ask-agent",
-                    |s| {
-                        let latest = latest_attempt(s).or_else(|| learn::latest_attempt(s));
-                        let prompt = if latest.is_some_and(|a| {
-                            matches!(a.rating, AttemptRating::Clash | AttemptRating::NeedsWork)
-                        }) {
-                            "Review my last take and tell me what to fix on the next run"
-                        } else if decks_context(s)[0].is_some() {
-                            "Cue next for Deck 1"
-                        } else {
-                            "Help me set up a practice drill"
-                        };
-                        agent::open_with_prompt(s, prompt);
-                    },
-                ))
-                .child(clickable(
-                    el().h(22.0)
-                        .px(9.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(rb_blue())
-                        .child(
-                            text("-8 Bars")
-                                .font(TextStyle::new(11.0, 700.0).features("'tnum' 1"))
-                                .color(Color::WHITE),
-                        ),
-                    "Rewind 8 bars",
-                    "coach-rew8",
-                    |s| {
-                        ensure_engine(s).jump_bars(Deck::One, -8);
-                        publish_live_state(s);
-                    },
-                ))
-                .child(clickable(
-                    el().h(22.0)
-                        .px(9.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(if recording { rb_red() } else { rb_ctrl() })
-                        .border(1.0, if recording { rb_red() } else { rb_hi() })
-                        .child(
-                            text(if recording { "Stop Take" } else { "Rec Take" })
-                                .font(TextStyle::new(11.0, 650.0))
-                                .color(Color::WHITE),
-                        ),
-                    if recording { "Stop Take" } else { "Rec Take" },
-                    "coach-rec-take",
-                    |s| {
-                        if s.practise.active_attempt.is_some() {
-                            stop_take(s);
-                        } else {
-                            start_take(s);
-                        }
-                    },
-                ))
-                .child(
-                    row()
-                        .h(22.0)
-                        .padding(2.0)
-                        .gap(2.0)
-                        .radius(5.0)
-                        .fill(rb_bg())
-                        .border(1.0, rb_line())
-                        .child(seg_pill(
-                            "Performance",
-                            s.practise.view_mode == ViewMode::Performance,
-                            "view-perf",
-                            |s| {
-                                s.practise.view_mode = ViewMode::Performance;
-                                publish_live_state(s);
-                            },
-                        ))
-                        .child(seg_pill(
-                            "Transition",
-                            s.practise.view_mode == ViewMode::Transition,
-                            "view-trans",
-                            |s| {
-                                s.practise.view_mode = ViewMode::Transition;
-                                publish_live_state(s);
-                            },
-                        )),
-                )
-                .child(
-                    row()
-                        .h(22.0)
-                        .padding(2.0)
-                        .gap(2.0)
-                        .radius(5.0)
-                        .fill(rb_bg())
-                        .border(1.0, rb_line())
-                        .child(seg_pill(
-                            "Drill",
-                            s.practise.session_mode == SessionMode::Drill,
-                            "mode-drill",
-                            |s| {
-                                s.practise.session_mode = SessionMode::Drill;
-                                publish_live_state(s);
-                            },
-                        ))
-                        .child(seg_pill(
-                            "Run-Through",
-                            s.practise.session_mode == SessionMode::RunThrough,
-                            "mode-run",
-                            |s| {
-                                s.practise.session_mode = SessionMode::RunThrough;
-                                publish_live_state(s);
-                            },
-                        )),
-                ),
-        )
+#[test]
+fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
+    let mut s = State::default();
+    let (mut engine, _mixer) = LiveDeckEngine::offline();
+    for deck in [Deck::One, Deck::Two] {
+        engine.load_pcm(deck, deck.number().into(), vec![[0.0; 2]; 48_000], 120.0);
+    }
+    engine.set_playing(Deck::Two, true);
+    s.practise.engine = Some(engine);
+    s.practise.restart = Some([(0.25, true), (0.75, false)]);
+    retry(&mut s);
+    let [a, b] = current_snapshot(&s).decks;
+    assert_eq!((a.position_sec, a.playing), (0.25, true));
+    assert_eq!((b.position_sec, b.playing), (0.75, false));
 }
 
-fn seg_pill(label: &str, active: bool, key: &str, action: impl Fn(&mut State) + 'static) -> El {
-    clickable(
-        el().h(18.0)
-            .px(8.0)
-            .center()
-            .radius(3.0)
-            .fill(if active { rb_ctrl() } else { Color::TRANSPARENT })
-            .child(
-                text(label)
-                    .font(TextStyle::new(10.5, 650.0))
-                    .color(if active { rb_ink() } else { rb_dim() }),
-            ),
-        label,
-        key,
-        action,
-    )
+fn retry(s: &mut State) {
+    let targets = s.practise.restart.unwrap_or_else(|| {
+        current_snapshot(s).decks.map(|d| ((d.position_sec - 8.0 * 240.0 / d.bpm).max(0.0), d.playing))
+    });
+    for deck in [Deck::One, Deck::Two] {
+        let (position, playing) = targets[deck.index()];
+        let engine = ensure_engine(s);
+        engine.seek(deck, position);
+        engine.set_playing(deck, playing);
+    }
+    publish_live_state(s);
+}
+
+pub(crate) fn control(label: &str, glyph: &str, active: bool, key: &str, action: impl Fn(&mut State) + 'static) -> El {
+    let ink = if active { rb_black() } else { rb_ink() };
+    clickable(row().h(30.0).px(11.0).center_y().gap(7.0).radius(5.0)
+        .fill(if active { crate::ACCENT } else { rb_ctrl() })
+        .hover_fill(if active { srgb_color(255, 135, 98) } else { crate::CONTROL })
+        .child(icon(glyph, 15.0, ink))
+        .child(text(label).font(TextStyle::new(12.0, 650.0)).color(ink)), label, key, action)
+}
+
+fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
+    let perform = s.tab == Tab::Perform;
+    let rec = recording_secs(s);
+    let mut bar = row().h(50.0).px(14.0).gap(8.0).center_y().fill(rb_panel())
+        .border_sides([1.0, 0.0, 1.0, 0.0], rb_line())
+        .child(row().gap(2.0).padding(3.0).radius(7.0).fill(rb_black())
+            .child(control("Practice", "practise", !perform, "mode-drill", |s| switch_tab(s, Tab::Practise)))
+            .child(control("Perform", "perform", perform, "mode-run", |s| switch_tab(s, Tab::Perform))));
+    if perform {
+        bar = bar.child(perform::running_order(s, snap))
+            .child(control("Run sheet", "export", false, "perform-export", set::export_run_sheet));
+    } else {
+        let (message, tint) = match &s.practise.live_coach {
+            Some((note, rating)) => (note.clone(), match rating {
+                AttemptRating::Clash | AttemptRating::NeedsWork => rb_amber(),
+                AttemptRating::Landed => rb_green(),
+                _ => rb_sec(),
+            }),
+            None => (if s.practise.active_preset.is_empty() { "Open practice".into() } else {
+                format!("{}   /   {} bars", s.practise.active_preset, s.practise.active_bars)
+            }, rb_sec()),
+        };
+        bar = bar.child(text(message).font(TextStyle::new(12.5, 600.0)).color(tint)
+                .pl(8.0).grow(1.0).min_w(0.0).truncate())
+            .child(control("Ask agent", "sparkle", false, "coach-ask-agent", |s| {
+                let prompt = if latest_attempt(s).is_some() {
+                    "What should I change on my next take?"
+                } else {
+                    "Help me practice this transition"
+                };
+                agent::open_with_prompt(s, prompt);
+            }))
+            .child(control(if s.practise.restart.is_some() { "Reset start" } else { "Set start" },
+                "history", false, "coach-mark", |s| {
+                    let decks = current_snapshot(s).decks;
+                    s.practise.restart = Some(decks.map(|d| (d.position_sec, d.playing)));
+                    s.practise.live_coach = Some((format!("Start saved    1   {}     2   {}",
+                        format_mmss(decks[0].position_sec), format_mmss(decks[1].position_sec)), AttemptRating::Unrated));
+                }))
+            .child(control(if s.practise.restart.is_some() { "Retry" } else { "Back 8 bars" },
+                "undo", false, "coach-rew8", retry));
+    }
+    if rec.is_some() {
+        bar = bar.child(control("Flag", "star", false, "coach-flag", |s| {
+            record_manual_event(s, Deck::One, "mark", 1.0);
+            s.practise.live_coach = Some(("Flag saved for review".into(), AttemptRating::Unrated));
+        }));
+    }
+    bar.child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
+        |s| s.practise.show_controls = !s.practise.show_controls))
+        .child(clickable(row().h(30.0).px(12.0).gap(8.0).center_y().radius(5.0)
+            .fill(if rec.is_some() { rb_red().alpha(0.2) } else { rb_ctrl() })
+            .child(el().size(9.0, 9.0).radius(if rec.is_some() { 1.0 } else { 5.0 }).fill(rb_red()))
+            .child(text(rec.map_or_else(|| "Record".to_owned(), |t| format!("Stop  {}", format_mmss(t))))
+                .font(TextStyle::new(12.0, 650.0).features("'tnum' 1")).color(rb_ink())),
+            if rec.is_some() { "Stop recording" } else { "Record take" }, "coach-rec-take", |s| {
+                if s.practise.active_attempt.is_some() { stop_take(s); } else { start_take(s); }
+            }))
 }
 
 fn tree_item(
@@ -2744,7 +2376,7 @@ fn takes_table(s: &State) -> El {
                 .px(12.0)
                 .py(20.0)
                 .child(
-                    text("No takes yet. Hit Rec Take to record a transition.")
+                    text("Choose Record to save a take.")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(rb_dim()),
                 ),
@@ -2839,15 +2471,15 @@ fn takes_table(s: &State) -> El {
                                     .radius(3.0)
                                     .fill(rb_blue())
                                     .child(
-                                        text("Retry")
+                                        text("Load tracks")
                                             .font(TextStyle::new(10.5, 700.0))
                                             .color(Color::WHITE),
                                     ),
-                                "Retry take",
+                                "Load tracks",
                                 format!("take-retry-{attempt_id}"),
                                 move |s| {
                                     if let Some(d1) = from_id {
-                                        open_pair_on_flx4(s, d1, to_id, None, s.practise.active_bars);
+                                        open_pair_on_flx4(s, d1, to_id, None, s.practise.active_bars, [None; 2]);
                                     }
                                 },
                             )),
@@ -2864,15 +2496,18 @@ fn takes_table(s: &State) -> El {
 }
 
 fn track_table(s: &State) -> El {
+    let perform = s.tab == Tab::Perform;
+    let height = if perform { 58.0 } else { 35.0 };
     let header = row()
-        .h(26.0)
+        .h(28.0)
         .px(12.0)
         .gap(12.0)
         .center_y()
-        .fill(srgb_color(0x15, 0x15, 0x19))
+        .fill(rb_panel())
         .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
         .child(text("Deck").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(36.0))
         .child(text("Preview").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(132.0))
+        .child(el().w(if perform { 38.0 } else { 24.0 }))
         .child(text("Artist").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).grow(1.0).min_w(0.0))
         .child(text("Track Title").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).grow(1.4).min_w(0.0))
         .child(text("BPM").font(TextStyle::new(11.0, 600.0)).color(rb_dim()).w(54.0))
@@ -2907,14 +2542,13 @@ fn track_table(s: &State) -> El {
                     .virtual_overscan(0.5, 0.25)
                     .virtual_rows(
                         count,
-                        31.0,
+                        height,
                         move |_: &State, i| format!("crate-row-{i}").into(),
                         move |s: &State, i| {
                             let id = ids_for_row[i];
                             let (title, artist, bpm, key, _) = track_meta(s, Some(id));
                             let on_d1 = s.practise.deck_tracks[0] == Some(id);
                             let on_d2 = s.practise.deck_tracks[1] == Some(id);
-                            let loaded = on_d1 || on_d2;
                             let selected = s.practise.selected_row == i;
                             let is_cued = s.practise.headphone_cues.contains(&id);
                             let deck_label = if on_d1 {
@@ -2924,9 +2558,11 @@ fn track_table(s: &State) -> El {
                             } else {
                                 "CUE"
                             };
-                            let text_col = if loaded { rb_green() } else { rb_ink() };
-                            let deck_col = if loaded {
-                                rb_green()
+                            let text_col = rb_ink();
+                            let deck_col = if on_d1 {
+                                srgb_color(93, 190, 255)
+                            } else if on_d2 {
+                                srgb_color(255, 133, 98)
                             } else if is_cued {
                                 rb_blue()
                             } else {
@@ -2938,7 +2574,7 @@ fn track_table(s: &State) -> El {
                             let wave = s.overviews.get(&id).cloned();
 
                             row()
-                                .h(31.0)
+                                .h(height)
                                 .px(12.0)
                                 .gap(12.0)
                                 .center_y()
@@ -2965,9 +2601,10 @@ fn track_table(s: &State) -> El {
                                     },
                                 ))
                                 .child(mini_wave(wave))
+                                .child(cover(s, id, if perform { 38.0 } else { 24.0 }))
                                 .child(
                                     text(artist)
-                                        .font(TextStyle::new(12.0, 500.0))
+                                        .font(TextStyle::new(if perform { 15.0 } else { 12.0 }, 500.0))
                                         .color(text_col)
                                         .truncate()
                                         .grow(1.0)
@@ -2975,7 +2612,7 @@ fn track_table(s: &State) -> El {
                                 )
                                 .child(
                                     text(title)
-                                        .font(TextStyle::new(12.0, 600.0))
+                                        .font(TextStyle::new(if perform { 16.0 } else { 13.0 }, 650.0))
                                         .color(text_col)
                                         .truncate()
                                         .grow(1.4)
@@ -3050,17 +2687,14 @@ fn track_table(s: &State) -> El {
     col()
         .grow(1.0)
         .min_h(0.0)
+        .fill(rb_bg())
         .child(header)
         .child(body)
 }
 
 pub(crate) fn view(s: &State, _: &Kit) -> El {
     let snap = current_snapshot(s);
-    let wave_h = if s.practise.view_mode == ViewMode::Transition {
-        88.0
-    } else {
-        64.0
-    };
+    let wave_h = 90.0;
     let d1_id = snap.decks[0].track_id.or(s.practise.deck_tracks[0]);
     let d2_id = snap.decks[1].track_id.or(s.practise.deck_tracks[1]);
     let d1_analysis = d1_id.and_then(|id| s.practise.deck_analyses.get(&id).cloned());
@@ -3074,101 +2708,25 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
     let d1_dur = snap.decks[0].duration_sec.max(d1_fdur);
     let d2_dur = snap.decks[1].duration_sec.max(d2_fdur);
 
-    let d1_curve = (s.practise.view_mode == ViewMode::Transition).then(|| {
-        let low = snap.decks[0].eq[0].clamp(0.08, 0.92);
-        (
-            vec![
-                [0.0, 0.88],
-                [0.36, 0.88],
-                [0.54, low.max(0.42)],
-                [0.60, 0.08],
-                [1.0, 0.08],
-            ],
-            rb_red(),
-        )
-    });
-    let d1_target = (s.practise.view_mode == ViewMode::Transition).then(|| {
-        vec![[0.0, 0.88], [0.32, 0.88], [0.36, 0.08], [1.0, 0.08]]
-    });
-    let d2_curve = (s.practise.view_mode == ViewMode::Transition).then(|| {
-        let low = snap.decks[1].eq[0].clamp(0.12, 0.92);
-        (
-            vec![[0.50, 0.12], [0.68, low.max(0.60)], [1.0, 0.86]],
-            rb_blue(),
-        )
-    });
-
     let bars1 = bars_countdown(snap.decks[0].position_sec, d1_dur, d1_bpm, d1_analysis.as_deref());
     let bars2 = bars_countdown(snap.decks[1].position_sec, d2_dur, d2_bpm, d2_analysis.as_deref());
 
     let lane_w = s.practise.wave_width;
-    let lane1 = el()
-        .w_full()
-        .h(wave_h)
-        .on_layout(|s: &mut State, rect| {
-            if rect[2] > 100.0 {
-                s.practise.wave_width = rect[2];
-            }
-        })
-        .child(zoomed_wave_lane(
-            d1_analysis,
-            d1_ov,
-            snap.decks[0].position_sec,
-            d1_dur,
-            d1_bpm,
-            wave_h,
-            lane_w,
-            d1_curve,
-            d1_target,
-        ))
-        .child(
-            row()
-                .absolute(0.0, 4.0)
-                .w_full()
-                .justify_center()
-                .child(
-                    el().w(140.0)
-                        .pr(72.0)
-                        .child(
-                            text(bars1)
-                                .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
-                                .color(rb_blue()),
-                        ),
-                ),
-        );
-
-    let lane2 = el()
-        .w_full()
-        .h(wave_h)
-        .border_sides([1.0, 0.0, 0.0, 0.0], Color::WHITE.alpha(0.08))
-        .child(zoomed_wave_lane(
-            d2_analysis,
-            d2_ov,
-            snap.decks[1].position_sec,
-            d2_dur,
-            d2_bpm,
-            wave_h,
-            lane_w,
-            d2_curve,
-            None,
-        ))
-        .child(
-            row()
-                .absolute(0.0, 4.0)
-                .w_full()
-                .justify_center()
-                .child(
-                    el().w(140.0)
-                        .pr(72.0)
-                        .child(
-                            text(bars2)
-                                .font(TextStyle::new(12.0, 700.0).features("'tnum' 1"))
-                                .color(rb_red()),
-                        ),
-                ),
-        );
-
+    let lane = |number: &str, bars: String, tint: Color, wave: El| {
+        el().w_full().h(wave_h).child(wave)
+            .child(row().absolute(10.0, 8.0).center_y().gap(8.0).radius(4.0)
+                .px(8.0).py(4.0).fill(Color::BLACK.alpha(0.85))
+                .child(text(number).font(TextStyle::new(13.0, 700.0)).color(tint))
+                .child(text(bars).font(TextStyle::new(12.0, 650.0).features("'tnum' 1")).color(rb_ink())))
+    };
+    let lane1 = lane("1", bars1, srgb_color(93, 190, 255), zoomed_wave_lane(
+        d1_analysis, d1_ov, snap.decks[0].position_sec, d1_dur, d1_bpm, wave_h, lane_w, 8.0));
+    let lane2 = lane("2", bars2, srgb_color(255, 133, 98), zoomed_wave_lane(
+        d2_analysis, d2_ov, snap.decks[1].position_sec, d2_dur, d2_bpm, wave_h, lane_w, 8.0));
     let wave_well = col()
+        .on_layout(|s: &mut State, rect| {
+            if rect[2] > 100.0 { s.practise.wave_width = rect[2]; }
+        })
         .w_full()
         .fill(rb_black())
         .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
@@ -3188,8 +2746,8 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(rb_black())
+        .child(coach_strip(s, &snap))
         .child(wave_well)
         .child(decks)
-        .child(coach_strip(s))
-        .child(crate_browser(s))
+        .child(if s.tab == Tab::Perform { track_table(s) } else { crate_browser(s) })
 }
