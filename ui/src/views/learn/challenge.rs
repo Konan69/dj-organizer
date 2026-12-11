@@ -475,7 +475,11 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
                 g.step = Some(Step::RetryCut);
                 return true;
             }
-            g.cut_played = true;
+            g.cut_played = g.lesson.as_ref().is_some_and(|lesson| {
+                lesson.guide.iter().flat_map(|step| &step.until)
+                    .filter(|signal| matches!(signal, Signal::CrossRight | Signal::Fader1Down))
+                    .all(|signal| heard(*signal))
+            });
         }
     }
     let next = match g.step {
@@ -554,24 +558,36 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
 
 #[test]
 fn cut_requires_the_incoming_cue_at_the_change() {
+    use backend::lessons::GuideStep;
     let mut s = State::default();
     s.tab = Tab::Practise;
-    s.learn.game.lesson = Some(Lesson::course(Exercise::Cut));
+    let mut lesson = Lesson::course(Exercise::Cut);
+    lesson.guide = [vec![Signal::Hear1], vec![Signal::Hear2, Signal::CrossRight]].map(|until| {
+        GuideStep { title: String::new(), instruction: String::new(), until }
+    }).into();
+    s.learn.game.lesson = Some(lesson);
     s.learn.game.change = 16.0;
-    for (out, incoming, expected) in [(8.0, 4.0, false), (16.0, 7.0, false), (16.0, 4.0, true)] {
+    for (out, incoming, delayed, expected) in [
+        (8.0, 4.0, false, false), (16.0, 7.0, false, false),
+        (16.0, 4.0, true, false), (16.0, 4.0, false, true),
+    ] {
         restart(&mut s);
-        s.learn.game.step = Some(Step::Lead);
         let mut mix = LiveEngineSnapshot::default();
         mix.decks[0].playing = true;
         mix.decks[0].bpm = 120.0;
         mix.decks[0].position_sec = out;
         mix.decks[0].peak_level = 0.5;
         observe(&mut s, &mix);
-        mix.crossfader = 1.0;
         mix.decks[1].playing = true;
         mix.decks[1].cue_sec = 4.0;
         mix.decks[1].position_sec = incoming;
         mix.decks[1].peak_level = 0.5;
+        if delayed {
+            mix.decks[0].fader = 0.0;
+            observe(&mut s, &mix);
+            for deck in &mut mix.decks { deck.position_sec += 2.0; }
+        }
+        mix.crossfader = 1.0;
         observe(&mut s, &mix);
         assert_eq!(s.learn.game.lesson.as_ref().unwrap().completed, expected);
     }

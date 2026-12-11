@@ -838,6 +838,10 @@ fn start_take(s: &mut State) {
         return;
     };
     let directory = backend.data_dir().join("takes");
+    if s.notice.as_deref().is_some_and(|message| message.starts_with("Take wasn't saved.")) {
+        s.notice = None;
+    }
+    s.practise.live_coach = None;
     let bpm = snap.decks[0].bpm;
     let from_track = s.practise.deck_tracks[0];
     let to_track = s.practise.deck_tracks[1];
