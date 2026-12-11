@@ -301,15 +301,19 @@ impl ApplicationHandler for Show {
                 let mut frame = Frame::default();
                 frame[0] = [size.width as f32, size.height as f32, 0., 0.];
                 self.source.sample(&mut frame);
-                if self.last_frame == Some(frame) {
+                let presented = self.last_frame != Some(frame)
+                    && match render.present(&frame) {
+                        Ok(presented) => presented,
+                        Err(error) => {
+                            self.error = Some(error);
+                            event_loop.exit();
+                            return;
+                        }
+                    };
+                if !presented {
                     event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(
                         Duration::from_millis(33),
                     ));
-                    return;
-                }
-                if let Err(error) = render.present(&frame) {
-                    self.error = Some(error);
-                    event_loop.exit();
                     return;
                 }
                 self.last_frame = Some(frame);

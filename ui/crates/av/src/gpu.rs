@@ -159,23 +159,23 @@ impl Renderer {
         encoder
     }
 
-    pub fn present(&self, frame: &Frame) -> Result<()> {
+    pub fn present(&self, frame: &Frame) -> Result<bool> {
         let surface = self.surface.as_ref().context("projector closed")?;
         let target = match surface.get_current_texture() {
             CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(false),
             CurrentSurfaceTexture::Validation => {
                 anyhow::bail!("failed to acquire projector surface")
             }
             _ => {
                 self.resize(frame[0][0] as u32, frame[0][1] as u32);
-                return Ok(());
+                return Ok(false);
             }
         };
         self.queue
             .submit([self.draw(&target.texture, frame).finish()]);
         self.queue.present(target);
-        Ok(())
+        Ok(true)
     }
 
     pub fn save(&self, frame: &Frame, path: &Path) -> Result<()> {

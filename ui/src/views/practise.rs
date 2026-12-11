@@ -416,7 +416,8 @@ fn publish_live_state(s: &mut State) {
         rec_secs.unwrap_or(0.0),
     );
     *s.practise.live_state_shared.lock().unwrap() = value;
-    s.practise.last_live_publish = Some(Instant::now());
+    s.practise.last_live_publish = (snap.decks.iter().any(|deck| deck.playing)
+        || snap.recording || s.practise.active_attempt.is_some()).then(Instant::now);
 }
 
 pub(crate) fn deck_tab(s: &State) -> Tab {
@@ -1110,8 +1111,11 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         .practise
         .last_live_publish
         .is_none_or(|t| t.elapsed() >= LIVE_PUBLISH_INTERVAL);
-    if midi_changed || ((any_playing || recording) && publish_due) {
+    let active = any_playing || recording;
+    let stopped = !active && s.practise.last_live_publish.is_some();
+    if midi_changed || stopped || (active && publish_due) {
         publish_live_state(s);
+        changed = true;
     }
 
     if matches!(s.tab, Tab::Practise | Tab::Perform) && !s.practise.auto_loaded && s.data.is_some() {
