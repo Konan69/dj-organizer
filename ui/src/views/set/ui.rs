@@ -298,7 +298,8 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         order = order.child(track_row(s, k, draft, index, id));
         if let Some(&to) = draft.track_ids.get(index + 1) {
             let pair = format!("{id}:{to}");
-            let handoff = timeline.transitions.iter().find(|tr| tr.key == pair);
+            let handoff = timeline.transitions.iter().find(|tr| tr.key == pair)
+                .filter(|_| timeline.clips.len() == draft.track_ids.len());
             order = order.child(connector(s, k, draft, id, to, handoff));
         }
     }
