@@ -1027,12 +1027,6 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if agent::on_key_capture(s, event, tx) {
         return true;
     }
-    if !s.agent.open && !tx.text_focused() && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt
-        && matches!(&event.key, rune::Key::Text(key) if key == " ")
-        && views::learn::challenge::tap(s)
-    {
-        return true;
-    }
     if s.player.expanded && !s.agent.open && !tx.text_focused() {
         let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
         if plain && matches!(&event.key, rune::Key::Text(key) if key == " ") {

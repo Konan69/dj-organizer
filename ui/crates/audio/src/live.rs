@@ -719,6 +719,10 @@ impl LiveDeckEngine {
         self.capture.stop_to_wav(path)
     }
 
+    pub fn deck_pcm(&self, deck: Deck) -> Arc<Vec<[f32; 2]>> {
+        Arc::clone(&self.controls.decks[deck.index()].pcm)
+    }
+
     pub fn snapshot(&self) -> LiveEngineSnapshot {
         let mut snapshot = self.controls.snapshot.clone();
         let mut feedback = self.feedback.lock().unwrap();

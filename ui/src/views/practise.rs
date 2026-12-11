@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use actions::{LiveStateReader, UiCommand};
 use audio::live::{LiveDeckEngine, LiveDeckSnapshot, LiveEngineSnapshot, LiveTrackLoad};
-use backend::analysis::{Analysis, AnalysisPhrase};
+use backend::analysis::Analysis;
 use backend::loudness_gain::AutoGain;
 use backend::practice::{
     Attempt, AttemptEvent, AttemptMode, AttemptRating, NewAttempt, NewAttemptEvent,
@@ -225,7 +225,6 @@ pub(crate) struct PractiseState {
     engine: Option<LiveDeckEngine>,
     flx4: Flx4Bridge,
     flx4_status: Flx4Status,
-    flx4_tried: bool,
     show_controls: bool,
     restart: Option<[(f64, bool); 2]>,
     session_mode: SessionMode,
@@ -245,7 +244,6 @@ pub(crate) struct PractiseState {
     live_coach: Option<(String, AttemptRating)>,
     last_live_publish: Option<Instant>,
     auto_loaded: bool,
-    wave_width: f32,
 }
 
 impl Default for PractiseState {
@@ -265,7 +263,6 @@ impl Default for PractiseState {
             engine: None,
             flx4,
             flx4_status,
-            flx4_tried: false,
             show_controls: false,
             restart: None,
             session_mode: SessionMode::Drill,
@@ -285,7 +282,6 @@ impl Default for PractiseState {
             live_coach: None,
             last_live_publish: None,
             auto_loaded: false,
-            wave_width: 1240.0,
         }
     }
 }
@@ -427,6 +423,7 @@ pub(crate) fn deck_tab(s: &State) -> Tab {
 }
 
 pub(crate) fn on_open(s: &mut State) {
+    if s.tab == Tab::Perform { learn::challenge::end(s); }
     s.practise.session_mode = if s.tab == Tab::Perform {
         SessionMode::RunThrough
     } else {
@@ -441,8 +438,7 @@ pub(crate) fn on_open(s: &mut State) {
 }
 
 pub(crate) fn connect_controller(s: &mut State) {
-    if !s.practise.flx4_tried {
-        s.practise.flx4_tried = true;
+    if !s.practise.flx4_status.connected {
         if let Ok(status) = s.practise.flx4.connect_auto() {
             s.practise.flx4_status = status;
         }
@@ -535,6 +531,7 @@ fn ensure_analysis(s: &mut State, track_id: Id) {
 
 fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
     s.player.pause();
+    learn::challenge::end(s);
     s.practise.restart = None;
     s.practise.deck_tracks[deck.index()] = Some(track_id);
     s.practise.live_coach = None;
@@ -588,6 +585,9 @@ pub(crate) fn open_pair_on_flx4(
     load_deck(s, Deck::One, deck1, cues[0]);
     if let Some(deck2) = deck2 {
         load_deck(s, Deck::Two, deck2, cues[1]);
+        if cues.iter().any(Option::is_some) {
+            s.practise.restart = Some(current_snapshot(s).decks.map(|d| (d.position_sec, false)));
+        }
     }
     publish_live_state(s);
 }
@@ -969,7 +969,7 @@ fn stop_take(s: &mut State) {
         diagnostics.summary = "No clashes flagged.".into();
         diagnostics.rating = AttemptRating::Unrated;
     }
-    s.practise.live_coach = Some((diagnostics.summary.clone(), diagnostics.rating));
+
     if let (Some(a), Some(b)) = (active.from_track, active.to_track) {
         let rehearsal = match diagnostics.rating {
             AttemptRating::Landed => Some(Rehearsal::Works),
@@ -1001,6 +1001,7 @@ fn stop_take(s: &mut State) {
         |s, result| {
             match result {
                 Ok(_) => {
+                    s.practise.live_coach = Some(("Take saved in Learn".into(), AttemptRating::Unrated));
                     refresh_attempts(s);
                     learn::refresh_attempts(s);
                 }
@@ -1019,8 +1020,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         let ids = crate_track_ids(s);
         for event in events {
             match event {
-                Flx4Event::Pad { mode: midi::PadMode::HotCue, index: 0, pressed: true, .. }
-                    if learn::challenge::tap(s) => {}
+                Flx4Event::BrowsePush { pressed: true } if learn::challenge::guided(s) => retry(s),
                 Flx4Event::BrowseEncoder { delta } if !ids.is_empty() => {
                     let next = (s.practise.selected_row as isize + isize::from(delta))
                         .clamp(0, ids.len().saturating_sub(1) as isize)
@@ -1045,6 +1045,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     }
 
     let snap = current_snapshot(s);
+    changed |= learn::challenge::observe(s, &snap);
     let any_playing = snap.decks[0].playing || snap.decks[1].playing;
     let recording = s.practise.active_attempt.is_some() || snap.recording;
 
@@ -1071,36 +1072,12 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
 
-    let live_clash = if any_playing && s.practise.session_mode == SessionMode::Drill {
-        let xf_l = ((1.0 - snap.crossfader) * 2.0).clamp(0.0, 1.0);
-        let xf_r = (snap.crossfader * 2.0).clamp(0.0, 1.0);
-        let audible_both = snap.decks[0].playing
-            && snap.decks[1].playing
-            && snap.decks[0].fader * xf_l > 0.25
-            && snap.decks[1].fader * xf_r > 0.25;
-        audible_both && snap.decks[0].eq[0] > 0.35 && snap.decks[1].eq[0] > 0.35
-    } else {
-        false
-    };
-    if live_clash {
-        s.practise.live_coach = Some((
-            "Both lows are up. Cut Deck 1 Low on the phrase.".into(),
-            AttemptRating::Clash,
-        ));
-    } else if s
-        .practise
-        .live_coach
-        .as_ref()
-        .is_some_and(|(msg, _)| msg == "Both lows are up. Cut Deck 1 Low on the phrase.")
-    {
-        s.practise.live_coach = None;
-    }
-
     let midi_changed = changed;
     if any_playing {
         if let Some(clip) = &mut s.learn.playback && clip.playing() { clip.pause(); }
         s.player.pause();
     }
+    if flx4_connected(s) { tx.wake_after(PLAYHEAD_TICK); }
     if any_playing || recording {
         tx.wake_after(PLAYHEAD_TICK);
         changed = true;
@@ -1153,125 +1130,85 @@ fn track_meta(s: &State, id: Option<Id>) -> (String, String, Option<f64>, Option
     (title, artist, bpm, key, dur)
 }
 
-fn bars_countdown(pos: f64, dur: f64, bpm: f64, analysis: Option<&Analysis>) -> String {
-    if bpm <= 0.0 {
-        return "0.0 Bars".into();
+fn phrase_meter(analysis: &Analysis, position: f64) -> El {
+    let mut meter = col().w(104.0).h(50.0).center().gap(1.0).fill(rb_well());
+    if let Some(p) = analysis.phrases.iter().find(|p| p.start <= position && position < p.end) {
+        let (color, _) = phrase_palette(&p.label);
+        let mut label = p.label.to_lowercase();
+        if let Some(initial) = label.get_mut(..1) { initial.make_ascii_uppercase(); }
+        meter = meter.child(text(label).font(TextStyle::new(13.0,650.0))
+            .color(color.mix(Color::WHITE,0.44)).truncate());
+        let start = analysis.beats.partition_point(|b| b.time < p.start - 0.05);
+        let bars = analysis.beats[start..].iter().take_while(|b| b.time < p.end - 0.05).filter(|b| b.beat==1);
+        let total = bars.clone().count();
+        if total > 0 {
+            let current = bars.take_while(|b| b.time <= position).count().max(1);
+            meter = meter.child(text(format!("{current} / {total}"))
+                .font(TextStyle::new(16.0,650.0).features("'tnum' 1")).color(rb_ink()));
+        }
     }
-    let bar_sec = 240.0 / bpm;
-    let target = analysis
-        .and_then(|a| a.phrases.iter().find(|p| p.start > pos + 0.05).map(|p| p.start))
-        .unwrap_or(dur);
-    let rem_bars = ((target - pos) / bar_sec).max(0.0);
-    format!("-{rem_bars:.1} Bars")
+    meter
 }
 
-pub(crate) fn zoomed_wave_lane(
+fn zoomed_wave_lane(
     analysis: Option<Arc<Analysis>>,
-    overview: Option<Arc<Vec<[u8; 3]>>>,
+    pcm: Option<Arc<Vec<[f32; 2]>>>,
     position_sec: f64,
-    duration_sec: f64,
     bpm: f64,
     height: f32,
-    lane_width: f32,
-    bars: f64,
 ) -> El {
     let bpm = if bpm > 20.0 { bpm } else { 128.0 };
     let bar_sec = 240.0 / bpm;
-    let half_window = (bars * 0.5) * bar_sec;
+    let half_window = bar_sec;
     let view_start = position_sec - half_window;
     let view_end = position_sec + half_window;
     let span = (view_end - view_start).max(1.0);
-    let phrases: Vec<AnalysisPhrase> = analysis
-        .as_ref().filter(|_| lane_width > 0.0)
-        .map(|a| a.phrases.clone())
-        .unwrap_or_default();
-    let phrases_for_canvas = phrases.clone();
-
-    let wave_canvas = canvas_with(move |[w, h], _| {
+    canvas_with(move |[w, h], _| {
         let mut shape = Shape::new().view_box(w, h);
         shape = shape.rect([0.0, 0.0, w, h], rb_black());
         if w <= 2.0 || h <= 2.0 {
             return shape;
         }
-        let phrase_h = if lane_width > 0.0 { 17.0_f32 } else { 0.0 };
-        let plot_h = (h - phrase_h).max(8.0);
+        let plot_h = h;
         let mid = plot_h * 0.5;
 
         let to_x = |t: f64| ((t - view_start) / span) as f32 * w;
         let to_t = |x: f32| view_start + f64::from(x / w) * span;
 
-        let step = 2.0_f32;
-        if let Some(bands) = analysis
-            .as_ref()
-            .and_then(|a| a.bands.as_ref())
-            .filter(|b| !b.low.is_empty() && b.rate > 0.0)
-        {
-            let len = bands.low.len().min(bands.mid.len()).min(bands.high.len());
-            let mut x = 0.0_f32;
-            while x < w {
-                let t0 = to_t(x);
-                let t1 = to_t(x + step);
-                if t1 > 0.0 {
-                    let from = ((t0.max(0.0) * bands.rate).floor() as usize).min(len);
-                    let to = ((t1.max(0.0) * bands.rate).ceil() as usize)
-                        .max(from + 1)
-                        .min(len);
-                    if from < to {
-                        let peak = |slice: &[f32]| {
-                            (slice[from..to]
-                                .iter()
-                                .copied()
-                                .fold(0.0_f32, f32::max)
-                                / 100.0)
-                                .min(1.0)
-                        };
-                        let lo = peak(&bands.low);
-                        let md = peak(&bands.mid);
-                        let hi = peak(&bands.high);
-                        let amp = lo.max(md).max(hi);
-                        let bh = amp * mid * 0.94;
-                        if bh > 0.6 {
-                            let (col, core) = pioneer_rgb_color(lo, md, hi, 0.96);
-                            let bw = (step - 0.35).max(1.0);
-                            shape = shape.rect([x, mid - bh, bw, bh * 2.0], col);
-                            if bh > 3.5 {
-                                let ch = bh * 0.36;
-                                shape = shape.rect([x, mid - ch, bw, ch * 2.0], core);
-                            }
-                        }
-                    }
+        if let Some(samples) = pcm.as_deref().filter(|v| !v.is_empty()) {
+            let rate = f64::from(audio::DEFAULT_SAMPLE_RATE);
+            let frame = |x| ((to_t(x).max(0.0) * rate) as usize).min(samples.len());
+            let mut previous = samples[frame(0.0).saturating_sub(1)][0];
+            let low = srgb_color(42,124,242);
+            let body = srgb_color(230,73,177);
+            let high = srgb_color(255,169,64);
+            for i in 0..w.ceil() as usize {
+                let x = i as f32;
+                let slice = &samples[frame(x)..frame(x+1.0)];
+                if slice.is_empty() { continue; }
+                let mut power = 0.0;
+                let mut edge = 0.0;
+                let mut peak = 0.0f32;
+                for &[l,r] in slice {
+                    let v = (l+r)*0.5;
+                    power += (l*l+r*r)*0.5;
+                    edge += (v-previous)*(v-previous);
+                    previous = v;
+                    peak = peak.max(l.abs()).max(r.abs());
                 }
-                x += step;
+                let rms = (power / slice.len() as f32).sqrt();
+                let amplitude = (0.85*rms + 0.22*peak).min(1.0)*mid;
+                if amplitude < 0.15 { continue; }
+                let bright = ((edge / power.max(1e-6)).sqrt()*2.0).min(1.0);
+                let tint = if bright < 0.5 {
+                    low.mix(body,bright*2.0)
+                } else {
+                    body.mix(high,bright*2.0-1.0)
+                };
+                let inner = amplitude * (0.24 + bright*0.44);
+                shape = shape.rect([x,mid-amplitude,1.0,amplitude*2.0],tint.alpha(0.89))
+                    .rect([x,mid-inner,1.0,inner*2.0],tint.mix(Color::WHITE,0.23+bright*0.50));
             }
-        } else if let Some(rgb) = overview.as_ref().filter(|v| !v.is_empty())
-            && duration_sec > 0.0
-        {
-            let n = rgb.len();
-            let mut x = 0.0_f32;
-            while x < w {
-                let t = to_t(x);
-                if t >= 0.0 && t <= duration_sec {
-                    let idx = (((t / duration_sec) * n as f64).floor() as usize).min(n - 1);
-                    let [r, g, b] = rgb[idx];
-                    let lo = f32::from(r) / 255.0;
-                    let md = f32::from(g) / 255.0;
-                    let hi = f32::from(b) / 255.0;
-                    let amp = lo.max(md).max(hi);
-                    let bh = amp * mid * 0.94;
-                    if bh > 0.6 {
-                        let (col, core) = pioneer_rgb_color(lo, md, hi, 0.96);
-                        let bw = (step - 0.35).max(1.0);
-                        shape = shape.rect([x, mid - bh, bw, bh * 2.0], col);
-                        if bh > 3.5 {
-                            let ch = bh * 0.36;
-                            shape = shape.rect([x, mid - ch, bw, ch * 2.0], core);
-                        }
-                    }
-                }
-                x += step;
-            }
-        } else {
-            shape = shape.line([0.0, mid], [w, mid], 1.0, LineCap::Butt, Color::WHITE.alpha(0.12));
         }
 
         let draw_beat = |mut layer: Shape, x: f32, downbeat: bool| {
@@ -1298,13 +1235,11 @@ pub(crate) fn zoomed_wave_lane(
             }
         }
 
-        for p in &phrases_for_canvas {
-            let x0 = to_x(p.start).clamp(0.0, w);
-            let x1 = to_x(p.end).clamp(0.0, w);
-            if x1 > x0 + 1.0 {
-                let (bg, _) = phrase_palette(&p.label);
-                shape = shape.rect([x0, plot_h + 1.0, (x1 - x0 - 1.0).max(1.0), phrase_h - 1.0], bg.alpha(0.16));
-                shape = shape.rect([x0, plot_h + 1.0, 2.0, phrase_h - 1.0], bg);
+        if let Some(a) = analysis.as_ref() {
+            for p in a.phrases.iter().filter(|p| (view_start..view_end).contains(&p.start)) {
+                let x = to_x(p.start);
+                let (color, _) = phrase_palette(&p.label);
+                shape = shape.rect([x, h-4.0, 16.0, 4.0], color.mix(Color::WHITE, 0.25));
             }
         }
 
@@ -1314,39 +1249,10 @@ pub(crate) fn zoomed_wave_lane(
         shape
     })
     .w_full()
-    .h(height);
-
-    let mut container = el()
-        .w_full()
-        .h(height)
-        .fill(rb_black())
-        .clip_soft(0.0)
-        .child(wave_canvas);
-
-    for p in &phrases {
-        let f0 = ((p.start - view_start) / span) as f32;
-        let f1 = ((p.end - view_start) / span) as f32;
-        let s0 = f0.clamp(0.0, 1.0);
-        let s1 = f1.clamp(0.0, 1.0);
-        if s1 - s0 > 0.05 {
-            let fg = rb_sec();
-            let label = p.label.to_uppercase();
-            let width = ((s1 - s0) * lane_width.max(320.0) - 8.0).max(20.0);
-            container = container.child(
-                text(label)
-                    .font(TextStyle::new(10.0, 650.0))
-                    .color(fg)
-                    .w(width)
-                    .truncate()
-                    .pin(Some(s0 * lane_width.max(320.0) + 7.0), None, None, Some(2.0)),
-            );
-        }
-    }
-
-    container
+    .h(height)
 }
 
-fn overview_wave(
+pub(crate) fn overview_wave(
     analysis: Option<Arc<Analysis>>,
     overview: Option<Arc<Vec<[u8; 3]>>>,
     played_frac: f32,
@@ -1359,66 +1265,36 @@ fn overview_wave(
             return shape;
         }
         let mid = h * 0.5;
-        let step = 1.6_f32;
-        if let Some(bands) = analysis
-            .as_ref()
-            .and_then(|a| a.bands.as_ref())
-            .filter(|b| !b.low.is_empty() && !b.mid.is_empty() && !b.high.is_empty())
-        {
-            let len = bands.low.len().min(bands.mid.len()).min(bands.high.len());
-            let mut x = 0.0_f32;
-            while x < w {
-                let from = (((x / w) * len as f32).floor() as usize).min(len - 1);
-                let to = ((((x + step) / w) * len as f32).ceil() as usize)
-                    .max(from + 1)
-                    .min(len);
-                let peak = |slice: &[f32]| {
-                    (slice[from..to]
-                        .iter()
-                        .copied()
-                        .fold(0.0_f32, f32::max)
-                        / 100.0)
-                        .min(1.0)
+        let bass_color = srgb_color(45,135,235);
+        let mid_color = srgb_color(246,92,165);
+        let high_color = rb_amber();
+        let bands = analysis.as_ref().and_then(|a| a.bands.as_ref());
+        let n = bands.map_or(0, |b| b.low.len().min(b.mid.len()).min(b.high.len()));
+        for x in 0..w.ceil() as usize {
+            let (low, midrange, high) = if let Some(b) = bands.filter(|_| n>0) {
+                let start = (x*n / w.ceil() as usize).min(n-1);
+                let end = ((x+1)*n / w.ceil() as usize).max(start+1).min(n);
+                let level = |v: &[f32]| {
+                    v[start..end].iter().sum::<f32>() / (end-start) as f32 / 100.0
                 };
-                let lo = peak(&bands.low);
-                let md = peak(&bands.mid);
-                let hi = peak(&bands.high);
-                let amp = lo.max(md).max(hi);
-                let bh = amp * mid * 0.94;
-                if bh > 0.5 {
-                    let (col, core) = pioneer_rgb_color(lo, md, hi, 0.95);
-                    shape = shape.rect([x, mid - bh, 1.3, bh * 2.0], col);
-                    if bh > 3.0 {
-                        let ch = bh * 0.34;
-                        shape = shape.rect([x, mid - ch, 1.3, ch * 2.0], core);
-                    }
-                }
-                x += step;
-            }
-        } else if let Some(rgb) = overview.as_ref().filter(|v| !v.is_empty()) {
-            let n = rgb.len();
-            let mut x = 0.0_f32;
-            while x < w {
-                let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
-                let [r, g, b] = rgb[idx];
-                let lo = f32::from(r) / 255.0;
-                let md = f32::from(g) / 255.0;
-                let hi = f32::from(b) / 255.0;
-                let amp = lo.max(md).max(hi);
-                let bh = amp * mid * 0.94;
-                if bh > 0.5 {
-                    let (col, core) = pioneer_rgb_color(lo, md, hi, 0.95);
-                    shape = shape.rect([x, mid - bh, 1.3, bh * 2.0], col);
-                    if bh > 3.0 {
-                        let ch = bh * 0.34;
-                        shape = shape.rect([x, mid - ch, 1.3, ch * 2.0], core);
-                    }
-                }
-                x += step;
-            }
+                (level(&b.low),level(&b.mid),level(&b.high))
+            } else if let Some(rgb) = overview.as_deref().filter(|r| !r.is_empty()) {
+                let [r,g,b] = rgb[x*rgb.len()/w.ceil() as usize];
+                (f32::from(r)/255.0, f32::from(g)/255.0, f32::from(b)/255.0)
+            } else {
+                break;
+            };
+            let amp = low.max(midrange).max(high).min(1.0);
+            let bright = (high+midrange*0.45)/(low+midrange+high).max(0.001);
+            let tint = bass_color.mix(mid_color, (bright*1.7).min(1.0))
+                .mix(high_color,(bright*2.0-1.0).max(0.0));
+            let top = amp*mid*0.94;
+            let inner = top*(0.25+bright*0.6);
+            shape = shape.rect([x as f32,mid-top,1.0,top*2.0],tint)
+                .rect([x as f32,mid-inner,1.0,inner*2.0],tint.mix(Color::WHITE,0.32));
         }
         let px = (w * played_frac.clamp(0.0, 1.0)).clamp(1.0, w - 1.0);
-        shape.rect([px - 0.8, 0.0, 1.6, h], Color::WHITE)
+        shape.rect([0.0,0.0,px,h],Color::BLACK.alpha(0.32)).rect([px - 0.8, 0.0, 1.6, h], Color::WHITE)
     })
     .w_full()
     .h(height)
@@ -1463,18 +1339,19 @@ fn phrase_ribbon(
     analysis: Option<&Analysis>,
     duration: f64,
 ) -> El {
-    let mut strip = row().w_full().h(15.0).fill(rb_black()).pt(1.0);
+    let mut strip = row().w_full().h(6.0).gap(1.0).fill(rb_black()).pt(1.0);
     if let Some(a) = analysis.filter(|a| !a.phrases.is_empty()) {
         let total = duration.max(a.duration).max(1.0);
         for p in &a.phrases {
             let weight = ((p.end - p.start) / total).max(0.0) as f32;
             let (bg, _) = phrase_palette(&p.label);
-            strip = strip.child(el().grow(weight).min_w(0.0).h(14.0).fill(bg.alpha(0.38)));
+            strip = strip.child(el().grow(weight).min_w(0.0).h(5.0).fill(bg.alpha(0.7)));
         }
     } else {
+        strip = strip.h(20.0);
         let analyzing = track_id.is_some() && s.analysis_status.active == track_id;
         let label = if analyzing {
-            "ANALYZING..."
+            "Analyzing…"
         } else if track_id.is_some() {
             "Analyze track"
         } else {
@@ -1482,13 +1359,13 @@ fn phrase_ribbon(
         };
         let empty = row()
             .grow(1.0)
-            .h(14.0)
-            .pl(4.0)
+            .h(19.0)
+            .pl(8.0)
             .center_y()
             .fill(srgb_color(0x1b, 0x1b, 0x22))
             .child(
                 text(label)
-                    .font(TextStyle::new(8.5, 600.0))
+                    .font(TextStyle::new(12.0, 600.0))
                     .color(if analyzing { rb_blue() } else { rb_dim() }),
             );
         let empty = match track_id.filter(|_| !analyzing) {
@@ -1639,9 +1516,8 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 publish_live_state(s);
             }));
     let played_frac = if duration > 0.0 { (elapsed / duration) as f32 } else { 0.0 };
-    let mut panel = col().grow(1.0).min_w(0.0).fill(rb_panel())
-        .child(header)
-        .child(overview_wave(analysis.clone(), overview, played_frac, 36.0)
+    let overview = col().grow(1.0).min_w(0.0)
+        .child(overview_wave(analysis.clone(), overview, played_frac, 44.0)
             .key(format!("deck-{}-seek", deck.number()))
             .on_drag(move |s: &mut State, drag, _| {
                 if !drag.cancelled() && drag.w > 0.0 && duration > 0.0 {
@@ -1650,6 +1526,19 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 }
             }))
         .child(phrase_ribbon(s, track_id, analysis.as_deref(), duration));
+
+    let mut row_overview = row().center_y().fill(rb_black());
+    if let Some(a) = analysis.as_deref().filter(|a| !a.phrases.is_empty()) {
+        let meter = phrase_meter(a, elapsed);
+        row_overview = if idx == 0 {
+            row_overview.child(overview).child(meter)
+        } else {
+            row_overview.child(meter).child(overview)
+        };
+    } else {
+        row_overview = row_overview.child(overview);
+    }
+    let mut panel = col().grow(1.0).min_w(0.0).fill(rb_panel()).child(header).child(row_overview);
 
     let stems_spec: [(&str, Color); 4] = [
         ("Vocal", srgb_color(0x29, 0x9e, 0x5e)),
@@ -2078,6 +1967,7 @@ fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
 }
 
 fn retry(s: &mut State) {
+    learn::challenge::restart(s);
     let targets = s.practise.restart.unwrap_or_else(|| {
         current_snapshot(s).decks.map(|d| ((d.position_sec - 8.0 * 240.0 / d.bpm).max(0.0), d.playing))
     });
@@ -2622,44 +2512,18 @@ fn track_table(s: &State) -> El {
 
 pub(crate) fn view(s: &State, _: &Kit) -> El {
     let snap = current_snapshot(s);
-    let wave_h = 90.0;
-    let d1_id = snap.decks[0].track_id.or(s.practise.deck_tracks[0]);
-    let d2_id = snap.decks[1].track_id.or(s.practise.deck_tracks[1]);
-    let d1_analysis = d1_id.and_then(|id| s.practise.deck_analyses.get(&id).cloned());
-    let d2_analysis = d2_id.and_then(|id| s.practise.deck_analyses.get(&id).cloned());
-    let d1_ov = d1_id.and_then(|id| s.overviews.get(&id).cloned());
-    let d2_ov = d2_id.and_then(|id| s.overviews.get(&id).cloned());
-    let (_, _, d1_fbpm, _, d1_fdur) = track_meta(s, d1_id);
-    let (_, _, d2_fbpm, _, d2_fdur) = track_meta(s, d2_id);
-    let d1_bpm = d1_fbpm.unwrap_or(snap.decks[0].bpm);
-    let d2_bpm = d2_fbpm.unwrap_or(snap.decks[1].bpm);
-    let d1_dur = snap.decks[0].duration_sec.max(d1_fdur);
-    let d2_dur = snap.decks[1].duration_sec.max(d2_fdur);
-
-    let bars1 = bars_countdown(snap.decks[0].position_sec, d1_dur, d1_bpm, d1_analysis.as_deref());
-    let bars2 = bars_countdown(snap.decks[1].position_sec, d2_dur, d2_bpm, d2_analysis.as_deref());
-
-    let lane_w = s.practise.wave_width;
-    let lane = |number: &str, bars: String, tint: Color, wave: El| {
-        el().w_full().h(wave_h).child(wave)
-            .child(row().absolute(10.0, 8.0).center_y().gap(8.0).radius(4.0)
-                .px(8.0).py(4.0).fill(Color::BLACK.alpha(0.85))
-                .child(text(number).font(TextStyle::new(13.0, 700.0)).color(tint))
-                .child(text(bars).font(TextStyle::new(12.0, 650.0).features("'tnum' 1")).color(rb_ink())))
+    let lane = |deck: Deck| {
+        let d = &snap.decks[deck.index()];
+        let id = d.track_id.or(s.practise.deck_tracks[deck.index()]);
+        let analysis = id.and_then(|i| s.practise.deck_analyses.get(&i).cloned());
+        let pcm = s.practise.engine.as_ref().map(|e| e.deck_pcm(deck));
+        let bpm = id.and_then(|i| s.facts.get(&i)?.bpm).unwrap_or(d.bpm);
+        zoomed_wave_lane(analysis, pcm, d.position_sec, bpm, 96.0)
     };
-    let lane1 = lane("1", bars1, srgb_color(93, 190, 255), zoomed_wave_lane(
-        d1_analysis, d1_ov, snap.decks[0].position_sec, d1_dur, d1_bpm, wave_h, lane_w, 8.0));
-    let lane2 = lane("2", bars2, srgb_color(255, 133, 98), zoomed_wave_lane(
-        d2_analysis, d2_ov, snap.decks[1].position_sec, d2_dur, d2_bpm, wave_h, lane_w, 8.0));
-    let wave_well = col()
-        .on_layout(|s: &mut State, rect| {
-            if rect[2] > 100.0 { s.practise.wave_width = rect[2]; }
-        })
-        .w_full()
-        .fill(rb_black())
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
-        .child(lane1)
-        .child(lane2);
+    let wave_well = col().w_full().fill(rb_black())
+        .child(lane(Deck::One))
+        .child(el().w_full().h(1.0).fill(rb_hi()))
+        .child(lane(Deck::Two));
 
     let decks = row()
         .w_full()
@@ -2677,5 +2541,6 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .child(coach_strip(s, &snap))
         .child(wave_well)
         .child(decks)
+        .children(learn::challenge::guided(s).then(|| learn::challenge::guide(s, &snap)))
         .child(if s.tab == Tab::Perform { track_table(s) } else { crate_browser(s) })
 }

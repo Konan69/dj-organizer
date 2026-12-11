@@ -17,10 +17,9 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, TextArea, TextInput};
 
 use crate::agent::{self, LearnContext, TakeContext};
-use crate::kit::{Tone, chip};
 use crate::views::practise::{
     self, rb_amber, rb_bg, rb_black, rb_blue, rb_ctrl, rb_dim, rb_gap, rb_green, rb_hi, rb_ink,
-    rb_line, rb_red, rb_sec, rb_sel, rb_strip, rb_well, srgb_color, control,
+    rb_line, rb_sec, rb_sel, rb_strip, rb_well, srgb_color, control,
 };
 use crate::views::set;
 use crate::{State, Tab, clickable, switch_tab};
@@ -108,6 +107,7 @@ pub(crate) fn selected_context(s: &State) -> Option<LearnContext> {
 
 pub(crate) fn on_open(s: &mut State) {
     set::ensure_loaded(s);
+    challenge::open(s);
     refresh_queue(s);
     refresh_decompositions(s);
     refresh_attempts(s);
@@ -666,23 +666,10 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
                 (Some(a), None) => track_title(s, Some(a)),
                 _ => format!("Take #{id}"),
             };
-            let (summary, col_status) = match attempt.rating {
-                AttemptRating::Clash => (
-                    if attempt.summary.is_empty() { "Low clash" } else { &attempt.summary },
-                    rb_red(),
-                ),
-                AttemptRating::NeedsWork => (
-                    if attempt.summary.is_empty() { "Needs work" } else { &attempt.summary },
-                    rb_amber(),
-                ),
-                AttemptRating::Landed => (
-                    if attempt.summary.is_empty() { "Landed" } else { &attempt.summary },
-                    rb_green(),
-                ),
-                AttemptRating::Unrated => (
-                    if attempt.summary.is_empty() { "Recorded" } else { &attempt.summary },
-                    rb_dim(),
-                ),
+            let summary = if attempt.rating == AttemptRating::Landed {
+                format!("Take {id}    /    Kept")
+            } else {
+                format!("Take {id}")
             };
             feed = feed.child(clickable(
                 col()
@@ -701,7 +688,7 @@ fn left_sidebar(s: &State, k: &Kit) -> El {
                     .child(
                         text(summary)
                             .font(TextStyle::new(11.0, 500.0).features("'tnum' 1"))
-                            .color(col_status)
+                            .color(rb_dim())
                             .truncate(),
                     ),
                 title,
@@ -1204,12 +1191,6 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
         t1.clone()
     };
 
-    let (badge_label, badge_tone) = match attempt.rating {
-        AttemptRating::Landed => ("Landed", Tone::Ok),
-        AttemptRating::NeedsWork => ("Needs work", Tone::Accent),
-        AttemptRating::Clash => ("Clash", Tone::Danger),
-        AttemptRating::Unrated => ("Recorded", Tone::Neutral),
-    };
     let events = s.learn.attempt_events.get(&id).map(Vec::as_slice).unwrap_or(&[]);
     let cues = [1, 2].map(|deck| events.iter()
         .find(|e| e.deck == deck && e.kind == "position").map(|e| e.value));
@@ -1243,47 +1224,20 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
             .children(d1.map(|track| crate::kit::cover(s, track, 42.0)))
             .children(d2.map(|track| crate::kit::cover(s, track, 42.0)))
             .child(text(title).font(TextStyle::new(21.0, 700.0)).color(rb_ink()).truncate().shrink())
-            .child(chip(badge_label, badge_tone)))
+            .child(text(format!("Take {id}")).color(rb_sec())))
         .child(actions);
     if let Some(error) = clip.and_then(StudioEngine::issue) {
         study_hdr = study_hdr.child(text(format!("Check the take file and audio output. {error}")).color(rb_amber()));
     }
-    let note_text = if attempt.summary.is_empty() {
-        "Run this pair again on your decks to refine the swap.".into()
-    } else {
-        attempt.summary.clone()
-    };
+    let note_text = "How did the second track come in?".to_owned();
     let meta = track_pair_bpm_key(s, d1, d2);
 
-    let ratings = [
-        (AttemptRating::Landed, "Landed", rb_green()),
-        (AttemptRating::NeedsWork, "Needs work", rb_amber()),
-        (AttemptRating::Clash, "Clash", rb_red()),
-    ];
-    let mut rating_row = row().gap(6.0).center_y().child(
-        text("Rating")
-            .font(TextStyle::new(11.5, 600.0))
-            .color(rb_dim()),
-    );
-    for (r, label, accent) in ratings {
-        let active = attempt.rating == r;
-        rating_row = rating_row.child(clickable(
-            el().h(24.0)
-                .px(10.0)
-                .center()
-                .radius(4.0)
-                .fill(if active { accent.alpha(0.22) } else { rb_ctrl() })
-                .border(1.0, if active { accent } else { rb_line() })
-                .child(
-                    text(label)
-                        .font(TextStyle::new(11.0, 650.0))
-                        .color(if active { accent } else { rb_sec() }),
-                ),
-            label,
-            format!("take-rate-{id}-{}", r.as_str()),
-            move |s| update_take(s, id, Some(r), None),
-        ));
-    }
+    let kept = attempt.rating == AttemptRating::Landed;
+    let rating_row = row().child(control(if kept { "Kept" } else { "Keep this take" },
+        if kept { "starFill" } else { "star" }, false, "take-keep", move |s| {
+            let rating = if kept { AttemptRating::Unrated } else { AttemptRating::Landed };
+            update_take(s, id, Some(rating), None);
+        }));
 
     let mut timeline = col().px(24.0).py(16.0).gap(10.0).fill(rb_well());
     if events.is_empty() && s.learn.waveform.is_none() {
@@ -1399,10 +1353,11 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
 pub(crate) fn view(s: &State, k: &Kit) -> El {
     let study = s.learn.game.study;
     let tabs = row().px(24.0).h(54.0).gap(8.0).center_y().fill(crate::SURFACE)
-        .child(control("Challenge", "visualize", !study, "learn-game", |s| {
+        .child(control("Guided mix", "transition", !study, "learn-game", |s| {
             if s.learn.game.study {
                 s.learn.playback = None;
                 s.learn.game.study = false;
+                challenge::open(s);
             }
         }))
         .child(control("References", "learn", study && !s.learn.takes, "learn-references", |s| {
