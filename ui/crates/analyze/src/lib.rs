@@ -19,6 +19,7 @@ pub mod decompose;
 pub mod diagnostics;
 pub mod fingerprint;
 pub mod queue;
+pub mod visual;
 
 pub use decompose::{DecomposeOptions, decompose_mix};
 pub use diagnostics::analyze_attempt_events;

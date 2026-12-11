@@ -17,6 +17,7 @@ pub mod ytm;
 pub use ytm::*;
 
 pub use library::*;
+pub use paths::data_dir;
 
 pub struct Backend {
     store: Mutex<Store>,

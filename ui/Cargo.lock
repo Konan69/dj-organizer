@@ -2101,6 +2101,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "headroom-av"
+version = "0.1.0"
+dependencies = [
+ "analyze",
+ "anyhow",
+ "audio",
+ "backend",
+ "bytemuck",
+ "mcp",
+ "midi",
+ "pico-args",
+ "png 0.18.1",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

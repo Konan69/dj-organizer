@@ -75,6 +75,33 @@ fn kick(t: f64) -> f64 {
 }
 
 #[test]
+fn visual_score_recognizes_a_return_even_when_the_first_entry_is_off_grid() -> Result<()> {
+    let files = Fixture::new();
+    let audio = files.wav("return.wav", 24, 2, |time| {
+        let section = if time >= 16.0 { time - 16.0 } else { time - 1.5 };
+        if !(0.0..8.0).contains(&section) {
+            return 0.0;
+        }
+        let note = (section * 4.0).floor();
+        let frequency = 90.0 + ((note * 1.37).sin() + 1.0).powi(2) * 1100.0;
+        (TAU * frequency * section).sin() * 0.6
+    });
+    let beats: Vec<_> = (0..48)
+        .map(|i| backend::analysis::AnalysisBeat {
+            time: f64::from(i) / 2.0,
+            beat: (i % 4 + 1) as u8,
+            bpm: 120.0,
+        })
+        .collect();
+    let score = visual::Score::read(&audio, &files.0, &beats)?;
+    let last = score.motifs.last().unwrap();
+    assert!((last.source - 1.5).abs() < 0.05);
+    assert!(last.similarity > 0.95);
+    assert_eq!(score.at(16.0).clock[1], 32.0);
+    Ok(())
+}
+
+#[test]
 fn analyzes_four_on_the_floor_and_persists_complete_payload() {
     let fixture = Fixture::new();
     let path = fixture.wav("four-on-the-floor.wav", 30, 1, |time| {

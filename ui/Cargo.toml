@@ -9,6 +9,7 @@ members = [
     "crates/backend",
     "crates/analyze",
     "crates/audio",
+    "crates/av",
     "crates/midi",
     "crates/actions",
     "crates/mcp",
