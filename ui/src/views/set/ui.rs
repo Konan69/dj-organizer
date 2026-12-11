@@ -297,8 +297,8 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     for (index, &id) in draft.track_ids.iter().enumerate() {
         order = order.child(track_row(s, k, draft, index, id));
         if let Some(&to) = draft.track_ids.get(index + 1) {
-            let handoff = timeline.transitions.get(index)
-                .filter(|tr| tr.key == format!("{id}:{to}"));
+            let pair = format!("{id}:{to}");
+            let handoff = timeline.transitions.iter().find(|tr| tr.key == pair);
             order = order.child(connector(s, k, draft, id, to, handoff));
         }
     }
@@ -338,13 +338,23 @@ fn flow(s: &State, k: &Kit, timeline: &Timeline) -> El {
             crate::switch_tab(s, crate::Tab::Studio);
         })))
         .child(ruler);
-    for lane in 0..timeline.clips.len().min(2) {
+    let mut lanes: Vec<Vec<(usize, &studio::model::Clip)>> = Vec::new();
+    for (index, clip) in timeline.clips.iter().enumerate() {
+        if let Some(lane) = lanes.iter_mut().find(|row| {
+            row.last().is_some_and(|(_, prev)| prev.lane == clip.lane && prev.end <= clip.start)
+        }) {
+            lane.push((index, clip));
+        } else {
+            lanes.push(vec![(index, clip)]);
+        }
+    }
+    for lane in lanes {
         let mut strip = row().h(68.0).fill(SURFACE).radius(6.0).clip_rounded(6.0);
-        for (index, clip) in timeline.clips.iter().enumerate().filter(|(_, c)| c.lane == lane) {
+        for (index, clip) in lane {
             let id = clip.id;
             let length = clip.end - clip.start;
             let offset = clip.source_start;
-            let tint = if lane == 0 { oklch(0.81, 0.12, 219.0) } else { oklch(0.81, 0.14, 53.0) };
+            let tint = if clip.lane == 0 { oklch(0.81, 0.12, 219.0) } else { oklch(0.81, 0.14, 53.0) };
             let left = (clip.start / duration) as f32 * s.set.flow_width;
             let width = (length / duration) as f32 * s.set.flow_width;
             let tempo = format!("{} BPM", format_bpm(clip.bpm));
@@ -717,10 +727,11 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id, handoff: Optio
     if let Some(tempo) = tempo(bpm(s, from), bpm(s, to)) {
         line = line.child(tempo);
     }
-    if let Some(tr) = handoff {
-        let bars = tr.prep.bars();
-        let label = tr.prep.preset.unwrap_or(Preset::Crossfade).label();
-        line = line.child(small(k, format!("{}   {label} · {bars} {}", clock(tr.start), if bars == 1 { "bar" } else { "bars" })).truncate());
+    if let Some(plan) = handoff.map(|tr| &tr.prep).or(prep) {
+        let bars = plan.bars();
+        let label = plan.preset.unwrap_or(Preset::Crossfade).label();
+        let start = handoff.map_or_else(String::new, |tr| format!("{}   ", clock(tr.start)));
+        line = line.child(small(k, format!("{start}{label} · {bars} {}", if bars == 1 { "bar" } else { "bars" })).truncate());
     }
     let rehearsal = prep.map_or(Rehearsal::NotTried, Transition::rehearsal);
     let mark = match rehearsal {
