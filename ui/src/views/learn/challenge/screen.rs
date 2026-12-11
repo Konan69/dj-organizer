@@ -561,6 +561,11 @@ pub(super) fn instruction<'a>(s: &'a State, snap: &LiveEngineSnapshot, step: Ste
             (Fader2, "Bring up the new track", "Raise the right channel fader so you can hear the new groove.")
         }
         Step::Finish => (Fader1, "Finish the switch", "Lower channel 1 until only the new track is playing."),
+        Step::RetryCut => (
+            Listen,
+            "Catch the next downbeat",
+            "The switch landed outside the change. Retry the lead-in and count the last four beats aloud.",
+        ),
         Step::ListenBack => (
             Listen,
             if g.drill { "Try it in context" } else { "You played the move" },
@@ -699,12 +704,14 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
     let (target, title, hint) = instruction(s, snap, step);
     let hint = g.lesson.as_ref().and_then(|l| (step == Step::ListenBack).then_some(l.reflect.as_deref()).flatten()).unwrap_or(hint);
     let mut controls = row().gap(8.0).center_y().flex_wrap();
-    if step == Step::ListenBack {
+    if matches!(step, Step::ListenBack | Step::RetryCut) {
         if let Some(id) = g.take {
             controls = controls
                 .child(control("Listen back", "play", false, "guide-take", move |s| super::super::open_take(s, id)));
         }
-        if !snap.recording && !snap.decks.iter().any(|d| d.playing) {
+        if step == Step::RetryCut {
+            controls = controls.child(control("Retry", "undo", true, "guide-retry", practise::retry));
+        } else if !snap.recording && !snap.decks.iter().any(|d| d.playing) {
             controls = controls.child(control(
                 if g.drill { "Full lesson" } else { "Next lesson" },
                 "chevronRight",

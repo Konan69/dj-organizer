@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{control, practise, video};
 use crate::{State, Tab};
@@ -27,6 +27,8 @@ pub(super) struct Challenge {
     error: Option<String>,
     alternate: bool,
     change: f64,
+    last_lead: Option<(f64, Instant)>,
+    cut_played: bool,
     analyses: Option<[Arc<Analysis>; 2]>,
     short: Option<f64>,
     step: Option<Step>,
@@ -53,6 +55,7 @@ enum Step {
     Effect,
     Tail,
     Dry,
+    RetryCut,
     ListenBack,
 }
 
@@ -265,6 +268,8 @@ fn prepare(s: &mut State, drill: bool) {
         let g = &mut s.learn.game;
         g.drill = drill;
         g.take = None;
+        g.last_lead = None;
+        g.cut_played = false;
         g.step = Some(g.start());
     }
 }
@@ -383,6 +388,8 @@ pub(crate) fn saved_take(s: &mut State, take: &backend::practice::Attempt) {
 pub(crate) fn restart(s: &mut State) {
     if guided(s) {
         let g = &mut s.learn.game;
+        g.last_lead = None;
+        g.cut_played = false;
         g.step = Some(g.start());
     }
 }
@@ -454,6 +461,23 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
     let left = a.playing && a.fader > 0.05 && snap.crossfader < 0.95;
     let right = b.playing && b.fader > 0.05 && snap.crossfader > 0.05;
     let heard = |signal| met(signal, snap, fx, event);
+    if skill == Exercise::Cut && !g.cut_played && !matches!(g.step, Some(Step::RetryCut | Step::ListenBack)) {
+        if left && (g.last_lead.is_some() || heard(Signal::Hear1)) {
+            g.last_lead = Some((a.position_sec, Instant::now()));
+        } else if !left && let Some((last, at)) = g.last_lead && heard(Signal::Hear2) {
+            let beat = 60.0 / a.bpm;
+            let handoff = if a.playing { a.position_sec } else { last + at.elapsed().as_secs_f64() * a.rate };
+            let target = g.change + if g.alternate { beat } else { 0.0 };
+            let aligned = (handoff - target).abs() < beat * 0.5
+                && (last - g.change).abs() < beat * 0.5
+                && (b.position_sec - b.cue_sec).abs() / b.rate < beat * 0.5 / a.rate;
+            if a.bpm <= 0.0 || !aligned {
+                g.step = Some(Step::RetryCut);
+                return true;
+            }
+            g.cut_played = true;
+        }
+    }
     let next = match g.step {
         Some(Step::Guided(i)) => {
             let Some(lesson) = &g.lesson else { return false };
@@ -502,6 +526,9 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
         Some(Step::Switch) if b.playing => Step::Finish,
         _ => return false,
     };
+    if next == Step::ListenBack && skill == Exercise::Cut && !g.cut_played {
+        return false;
+    }
     g.step = Some(next);
     if next == Step::ListenBack
         && !g.drill
@@ -523,6 +550,31 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
         }
     }
     true
+}
+
+#[test]
+fn cut_requires_the_incoming_cue_at_the_change() {
+    let mut s = State::default();
+    s.tab = Tab::Practise;
+    s.learn.game.lesson = Some(Lesson::course(Exercise::Cut));
+    s.learn.game.change = 16.0;
+    for (out, incoming, expected) in [(8.0, 4.0, false), (16.0, 7.0, false), (16.0, 4.0, true)] {
+        restart(&mut s);
+        s.learn.game.step = Some(Step::Lead);
+        let mut mix = LiveEngineSnapshot::default();
+        mix.decks[0].playing = true;
+        mix.decks[0].bpm = 120.0;
+        mix.decks[0].position_sec = out;
+        mix.decks[0].peak_level = 0.5;
+        observe(&mut s, &mix);
+        mix.crossfader = 1.0;
+        mix.decks[1].playing = true;
+        mix.decks[1].cue_sec = 4.0;
+        mix.decks[1].position_sec = incoming;
+        mix.decks[1].peak_level = 0.5;
+        observe(&mut s, &mix);
+        assert_eq!(s.learn.game.lesson.as_ref().unwrap().completed, expected);
+    }
 }
 
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {

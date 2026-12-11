@@ -191,7 +191,8 @@ fn apply_ui_command(s: &mut State, command: UiCommand) {
         }
         UiCommand::LessonReady { key } => views::learn::generated(s, key),
         UiCommand::OpenSet { id } => views::set::open_set(s, &id),
-        cmd @ (UiCommand::DeckLoad { .. }
+        cmd @ (UiCommand::RecordAttempt { .. }
+        | UiCommand::DeckLoad { .. }
         | UiCommand::DeckTransport { .. }
         | UiCommand::DeckControls { .. }
         | UiCommand::Crossfader { .. }

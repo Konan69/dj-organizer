@@ -160,7 +160,7 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
         ),
         (
             "record_attempt",
-            json!({"set_id": "set-1", "from_track": 1, "to_track": 2, "mode": "drill", "bpm": 128, "planned_bars": 16, "events": [{"time_sec": 2, "bar": 1, "deck": 1, "kind": "eq_low", "value": 0.5, "extra": "swap"}], "notes": "First take"}),
+            json!({"recording":true}),
         ),
         ("list_attempts", json!({"limit": 5})),
         ("get_attempt", json!({"attempt_id": 1})),
@@ -595,8 +595,8 @@ fn practice_and_learn_tools_return_reads_and_validation_errors() -> Result<()> {
         ),
         (
             "record_attempt",
-            json!({"mode": "unknown", "events": []}),
-            "Invalid attempt mode",
+            json!({"recording":true}),
+            "Open Headroom to record a take",
         ),
         (
             "review_attempt",

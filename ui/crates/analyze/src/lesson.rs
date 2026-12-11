@@ -114,6 +114,12 @@ pub fn inspect(
             }
         }
     }
+    ensure!(
+        passage.captions.is_some()
+            || passage.levels_dbfs.iter().any(|&(second, _)| second == moment)
+            || passage.frame_times_sec.iter().any(|&second| second.abs_diff(moment) < 4),
+        "Couldn't read this part of the video. Try playing the clip again or choose a different moment."
+    );
     Ok(passage)
 }
 
@@ -127,6 +133,14 @@ pub fn save(backend: &Backend, id: &str, passage: Passage, mut plan: Plan) -> Re
     for step in &plan.guide {
         ensure!(!step.until.is_empty() && !step.title.trim().is_empty() && !step.instruction.trim().is_empty(),
             "Give each step a title, instruction and at least one controller condition.");
+    }
+    if plan.exercise == Exercise::Cut {
+        let mut handoff = plan.guide.iter()
+            .skip_while(|step| !step.until.iter().any(|s| matches!(s, Signal::Hear1)))
+            .skip(1).flat_map(|step| &step.until);
+        ensure!(handoff.clone().any(|s| matches!(s, Signal::Hear2))
+            && handoff.any(|s| matches!(s, Signal::CrossRight | Signal::Fader1Down)),
+            "For a cut, start with hear1, then include hear2 and either cross_right or fader1_down.");
     }
     for (i, track) in plan.pair.into_iter().enumerate() {
         ensure!(backend.audio_path(track).is_some_and(|p| p.is_file()), "Track {track} has no local audio.");
@@ -147,7 +161,7 @@ pub fn save(backend: &Backend, id: &str, passage: Passage, mut plan: Plan) -> Re
         (true, true) => "Captions and audio levels",
         (true, false) => "Captions",
         (false, true) => "Audio levels",
-        (false, false) => "Video details only",
+        (false, false) => "Video",
     };
     let evidence = if passage.frame_times_sec.is_empty() {
         evidence.into()

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use backend::Id as TrackId;
 use backend::analysis::AnalysisPhrase;
-use backend::practice::{AttemptMode, AttemptRating, NewAttempt, NewAttemptEvent};
+use backend::practice::{AttemptMode, AttemptRating};
 use backend::prep::{Draft, GapKind, OpenedSet, SetSummary, SuggestionRequest};
 use backend::{Backend, LearnChapter, LearnKind, LearnPatch, LearnStatus, Track};
 use schemars::JsonSchema;
@@ -151,17 +151,8 @@ pub enum Action {
         preset: Option<String>,
         mode: Option<String>,
     },
-    #[schemars(description = "Record a practice take with its telemetry events and run diagnostics.")]
-    RecordAttempt {
-        set_id: Option<String>,
-        from_track: Option<TrackId>,
-        to_track: Option<TrackId>,
-        mode: Option<String>,
-        bpm: Option<f64>,
-        planned_bars: Option<u8>,
-        events: Vec<AttemptEventInput>,
-        notes: Option<String>,
-    },
+    #[schemars(description = "Request start (true) or stop (false) of real master audio recording in the open app. Check live_status and list_attempts to verify. No synthetic events or takes.")]
+    RecordAttempt { recording: bool },
     #[schemars(description = "List recent practice attempts and diagnostics.")]
     ListAttempts { limit: Option<usize> },
     #[schemars(description = "Read a practice attempt and its recorded telemetry events.")]
@@ -183,7 +174,7 @@ pub enum Action {
         exercise: String,
         pair: [TrackId; 2],
         title: String,
-        #[schemars(description = "Write the actual hands-on sequence. Each step has a short title, one friendly FLX4 instruction and one or more simultaneous conditions. Use hear1 or hear2 for audible playback, play1 or play2 for silent starts. Include audible playback and a specific action. Use cue1/2 for a cue press, loop1_in for IN, loop1_repeating for OUT and a completed cycle. Do not wait for conditions the learner cannot meet.")]
+        #[schemars(description = "Write the actual hands-on sequence. Each step has a short title, one friendly FLX4 instruction and one or more simultaneous conditions. Use hear1 or hear2 for audible playback, play1 or play2 for silent starts. For a cut, start with hear1, then teach hear2 with cross_right or fader1_down. Use cue1/2 for a cue press, loop1_in for IN, loop1_repeating for OUT and a completed cycle. Do not wait for conditions the learner cannot meet.")]
         guide: Vec<backend::lessons::GuideStep>,
         listen_for: String,
         try_it: String,
@@ -235,16 +226,6 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AttemptEventInput {
-    pub time_sec: f64,
-    pub bar: Option<f64>,
-    pub deck: u8,
-    pub kind: String,
-    pub value: f64,
-    pub extra: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LearnChapterInput {
     pub start: u64,
     pub title: String,
@@ -280,6 +261,7 @@ pub enum UiCommand {
     SelectTrack { track: TrackId },
     OpenSet { id: String },
     LessonReady { key: String },
+    RecordAttempt { recording: bool },
     DeckLoad {
         deck: u8,
         track: TrackId,
@@ -853,49 +835,10 @@ impl Dispatcher {
                     "bars": bars, "preset": preset, "mode": mode,
                 })
             }
-            Action::RecordAttempt {
-                set_id,
-                from_track,
-                to_track,
-                mode,
-                bpm,
-                planned_bars,
-                events,
-                notes,
-            } => {
-                let mode = attempt_mode(mode.as_deref())?;
-                ensure!(!events.is_empty(), "No recorded events supplied");
-                let events: Vec<_> = events
-                    .into_iter()
-                    .map(|event| NewAttemptEvent {
-                        time_sec: event.time_sec,
-                        bar: event.bar,
-                        deck: event.deck,
-                        kind: event.kind,
-                        value: event.value,
-                        extra: event.extra,
-                    })
-                    .collect();
-                let attempt = backend.create_attempt(&NewAttempt {
-                    started_at: None,
-                    set_id,
-                    from_track_id: from_track,
-                    to_track_id: to_track,
-                    mode,
-                    notes: notes.unwrap_or_default(),
-                })?;
-                let count = backend.record_attempt_events(attempt.id, &events)?;
-                let (_, stored_events) = backend
-                    .get_attempt(attempt.id)?
-                    .context("Attempt not found")?;
-                let diagnostics = analyze::analyze_attempt_events(
-                    &stored_events,
-                    bpm.unwrap_or_default(),
-                    planned_bars.unwrap_or(16),
-                );
-                let finished = backend.finish_attempt(attempt.id, None, &diagnostics)?;
-                invalidation.push(Invalidation::Attempts);
-                json!({ "attempt": finished, "diagnostics": diagnostics, "event_count": count })
+            Action::RecordAttempt { recording } => {
+                ui_dispatched = self.send_ui(UiCommand::RecordAttempt { recording });
+                ensure!(ui_dispatched, "Open Headroom to record a take");
+                json!({ "recording_requested": recording })
             }
             Action::ListAttempts { limit } => json!(backend.list_attempts(limit.unwrap_or(20))?),
             Action::GetAttempt { attempt_id } => {
@@ -919,6 +862,7 @@ impl Dispatcher {
             }
             Action::ListLearnVideos => json!(backend.learn_queue()?.videos),
             Action::InspectVideoMoment { video_id, moment } => {
+                *self.passage.lock().unwrap() = None;
                 let mut passage = analyze::lesson::inspect(backend, &video_id, moment, None)?;
                 video_frames = passage.frames.take();
                 let data = json!(passage);

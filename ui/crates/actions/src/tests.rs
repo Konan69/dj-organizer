@@ -393,8 +393,8 @@ fn practice_and_learn_dispatch_validate_before_backend_calls() -> Result<()> {
     );
     for (input, error) in [
         (
-            json!({"action": "record_attempt", "mode": "bad", "events": []}),
-            "Invalid attempt mode",
+            json!({"action": "record_attempt", "recording": true}),
+            "Open Headroom to record a take",
         ),
         (
             json!({"action": "review_attempt", "attempt_id": -1, "rating": "bad"}),
@@ -454,7 +454,7 @@ fn practice_and_learn_dispatch_validate_before_backend_calls() -> Result<()> {
 }
 
 #[test]
-fn integrated_attempt_diagnostics_and_mix_to_set_roundtrip() -> Result<()> {
+fn live_recording_requests_and_mix_to_set_roundtrip() -> Result<()> {
     let backend = Arc::new(Backend::open_in_memory()?);
     let recorded = Arc::new(Recorder::default());
     let dispatch = Dispatcher::new(
@@ -466,62 +466,13 @@ fn integrated_attempt_diagnostics_and_mix_to_set_roundtrip() -> Result<()> {
     let track_a = backend.register_audio_file(Path::new("Turn On The Lights.wav"))?;
     let track_b = backend.register_audio_file(Path::new("Crankdat Flip.wav"))?;
 
-    let attempt = dispatch.dispatch(Action::RecordAttempt {
-        set_id: None,
-        from_track: Some(track_a),
-        to_track: Some(track_b),
-        mode: Some("drill".into()),
-        bpm: Some(128.0),
-        planned_bars: Some(16),
-        events: vec![
-            AttemptEventInput {
-                time_sec: 0.0,
-                bar: Some(1.0),
-                deck: 1,
-                kind: "play".into(),
-                value: 1.0,
-                extra: None,
-            },
-            AttemptEventInput {
-                time_sec: 0.0,
-                bar: Some(1.0),
-                deck: 1,
-                kind: "eq_low".into(),
-                value: 0.55,
-                extra: None,
-            },
-            AttemptEventInput {
-                time_sec: 7.5,
-                bar: Some(5.0),
-                deck: 2,
-                kind: "play".into(),
-                value: 1.0,
-                extra: None,
-            },
-            AttemptEventInput {
-                time_sec: 7.5,
-                bar: Some(5.0),
-                deck: 2,
-                kind: "eq_low".into(),
-                value: 0.55,
-                extra: None,
-            },
-            AttemptEventInput {
-                time_sec: 15.0,
-                bar: Some(9.0),
-                deck: 1,
-                kind: "eq_low".into(),
-                value: 0.1,
-                extra: None,
-            },
-        ],
-        notes: None,
-    })?;
-    let attempt_id = attempt.data["attempt"]["id"].as_i64().unwrap();
-    assert_eq!(attempt.data["diagnostics"]["rating"], "unrated");
-    assert_eq!(attempt.data["event_count"], 5);
-    let fetched = dispatch.dispatch(Action::GetAttempt { attempt_id })?;
-    assert_eq!(fetched.data["events"].as_array().unwrap().len(), 5);
+    for recording in [true, false] {
+        let request = dispatch.dispatch(Action::RecordAttempt { recording })?;
+        assert!(request.ui_dispatched);
+        assert_eq!(recorded.commands.lock().unwrap().last(), Some(&UiCommand::RecordAttempt { recording }));
+    }
+    assert!(backend.list_attempts(1)?.is_empty());
+    let attempt_id = backend.create_attempt(&Default::default())?.id;
     let reviewed = dispatch.dispatch(Action::ReviewAttempt {
         attempt_id,
         rating: Some("needs_work".into()),

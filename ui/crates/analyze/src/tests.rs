@@ -599,9 +599,10 @@ fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Re
     let chapters = [(0,"Artist - La Noche"),(164,"Other - Click"),(245,"Third - Unknown")]
         .map(|(start,title)|LearnChapter {start,title:title.into()});
     b.learn_add_manual("saved_mix","Set",None,Some(300),LearnKind::Set,"",&chapters)?;
-    let passage = fixture.wav("transition.wav", 3, 2, |t| {
+    let passage = fixture.wav("transition.wav", 8, 2, |t| {
         if (1.0..2.0).contains(&t) { 0.0 } else { (TAU * 440.0 * t).sin() * 0.5 }
     });
+    assert!(lesson::inspect(&b, "saved_mix", 170, Some((passage.clone(), 0))).is_err());
     let source=lesson::inspect(&b,"saved_mix",170,Some((passage,164)))?;
     assert_eq!(source.levels_dbfs[1], (165,-100));
     let lesson=lesson::save(&b,"saved_mix",source,lesson::Plan {

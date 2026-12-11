@@ -586,6 +586,9 @@ pub(crate) fn load_and_open(s: &mut State, deck: Deck, track: Id, cue_sec: Optio
 
 pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
     match cmd {
+        UiCommand::RecordAttempt { recording } => {
+            if recording { start_take(s); } else { stop_take(s); }
+        }
         UiCommand::DeckLoad {
             deck,
             track,
@@ -1822,7 +1825,7 @@ fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
     ]));
 }
 
-fn retry(s: &mut State) {
+pub(crate) fn retry(s: &mut State) {
     learn::challenge::restart(s);
     if learn::challenge::guided(s) {
         let active = current_snapshot(s).decks[0];
