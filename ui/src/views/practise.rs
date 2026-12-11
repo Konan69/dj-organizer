@@ -2,7 +2,6 @@ pub(crate) mod sequence;
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +12,6 @@ use backend::loudness_gain::AutoGain;
 use backend::practice::{
     Attempt, AttemptEvent, AttemptMode, AttemptRating, NewAttempt, NewAttemptEvent,
 };
-use backend::prep::Rehearsal;
 use backend::{Id, PlaylistKind};
 use midi::{Deck, EqBand, Flx4Bridge, Flx4Event, Flx4Status};
 use rune::{
@@ -169,8 +167,8 @@ enum CrateTab {
 }
 
 struct ActiveTake {
-    attempt_id: Option<i64>,
-    started_at: Instant,
+    directory: std::path::PathBuf,
+    started_at: i64,
     from_track: Option<Id>,
     to_track: Option<Id>,
     set_id: Option<String>,
@@ -211,7 +209,6 @@ pub(crate) struct PractiseState {
     live_state_shared: Arc<Mutex<Value>>,
     active_preset: String,
     active_bars: u8,
-    deck_loop_auto: [bool; 2],
     live_coach: Option<(String, AttemptRating)>,
     last_live_publish: Option<Instant>,
     auto_loaded: bool,
@@ -253,7 +250,6 @@ impl Default for PractiseState {
             live_state_shared: Arc::new(Mutex::new(initial_json)),
             active_preset: String::new(),
             active_bars: 16,
-            deck_loop_auto: [true, true],
             live_coach: None,
             last_live_publish: None,
             auto_loaded: false,
@@ -297,7 +293,7 @@ fn deck_json(num: u8, d: &LiveDeckSnapshot, fallback_track: Option<Id>) -> Value
         "playing": d.playing,
         "position_sec": d.position_sec,
         "duration_sec": d.duration_sec,
-        "bpm": d.bpm,
+        "bpm": (d.bpm > 0.0).then_some(d.bpm),
         "rate": d.rate,
         "pitch_percent": d.pitch_percent,
         "cue_sec": d.cue_sec,
@@ -310,7 +306,8 @@ fn deck_json(num: u8, d: &LiveDeckSnapshot, fallback_track: Option<Id>) -> Value
         "fader": d.fader,
         "headphone_cue": d.headphone_cue,
         "echo_send": d.echo_send,
-        "stem_mutes": d.stem_mutes,
+        "eq_kills": d.eq_kills,
+        "hot_cues": d.hot_cues,
     })
 }
 
@@ -323,20 +320,12 @@ pub(crate) fn flx4_connected(s: &State) -> bool {
 }
 
 pub(crate) fn recording_secs(s: &State) -> Option<f64> {
-    let engine_rec = s
-        .practise
+    s.practise
         .engine
         .as_ref()
         .map(LiveDeckEngine::snapshot)
         .filter(|snap| snap.recording)
-        .map(|snap| snap.recorded_secs);
-    if let Some(active) = &s.practise.active_attempt {
-        let secs = engine_rec
-            .filter(|v| *v > 0.05)
-            .unwrap_or_else(|| active.started_at.elapsed().as_secs_f64());
-        return Some(secs);
-    }
-    engine_rec
+        .map(|snap| snap.recorded_secs)
 }
 
 fn ensure_engine(s: &mut State) -> &mut LiveDeckEngine {
@@ -507,20 +496,29 @@ fn ensure_analysis(s: &mut State, track_id: Id) {
             s.practise.loading_analyses.remove(&track_id);
             if let Ok(analysis) = result {
                 s.practise.deck_analyses.insert(track_id, Arc::new(analysis));
+                for deck in [Deck::One, Deck::Two] {
+                    if s.practise.deck_tracks[deck.index()] == Some(track_id) {
+                        apply_deck_analysis(s, deck, track_id);
+                    }
+                }
+                publish_live_state(s);
             }
         },
     );
 }
 
-fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
-    s.player.pause();
-    learn::challenge::end(s);
-    s.practise.restart = None;
-    s.practise.run = None;
-    s.practise.review_take = None;
-    s.practise.deck_tracks[deck.index()] = Some(track_id);
-    s.practise.live_coach = None;
-    ensure_analysis(s, track_id);
+fn apply_deck_analysis(s: &mut State, deck: Deck, id: Id) {
+    let Some(a) = s.practise.deck_analyses.get(&id).cloned() else { return };
+    let bpm = s.facts.get(&id).and_then(|f| f.bpm).or_else(|| a.beats.first().map(|beat| beat.bpm));
+    ensure_engine(s).apply_analysis(deck, bpm, &a.cues);
+    for (index, cue) in current_snapshot(s).decks[deck.index()].hot_cues.into_iter().enumerate() {
+        s.practise.flx4.send_led(midi::Flx4Led::Pad {
+            deck, mode: midi::PadMode::HotCue, index: index as u8, on: cue.is_some(),
+        });
+    }
+}
+
+fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) -> bool {
     let bpm = s.facts.get(&track_id).and_then(|f| f.bpm);
     let duration = s
         .data
@@ -535,24 +533,26 @@ fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
         .and_then(|b| b.track_loudness(track_id).ok().flatten())
         .map_or(1.0, |l| AutoGain::compute(Some(l)).gain_linear);
     let cue = cue_sec.unwrap_or(0.0).max(0.0);
-    if let Some(path) = audio_path {
-        let load = LiveTrackLoad {
-            track_id,
-            path,
-            bpm,
-            duration_sec: duration,
-            cue_sec: cue,
-            gain_linear,
-        };
-        let result = ensure_engine(s).load_deck(deck, load);
-        if let Err(err) = result {
-            s.notice = Some(format!("Could not load deck {}: {err}", deck.number()));
-        }
-    } else {
-        let engine = ensure_engine(s);
-        engine.load_pcm(deck, track_id, Vec::new(), bpm.unwrap_or(128.0));
+    let Some(path) = audio_path else {
+        s.notice = Some(format!("Deck {} couldn't load this track. Locate the audio file in Library.", deck.number()));
+        return false;
+    };
+    let load = LiveTrackLoad { track_id, path, bpm, duration_sec: duration, cue_sec: cue, gain_linear };
+    if let Err(err) = ensure_engine(s).load_deck(deck, load) {
+        s.notice = Some(format!("Could not load deck {}: {err}", deck.number()));
+        return false;
     }
+    s.player.pause();
+    learn::challenge::end(s);
+    s.practise.restart = None;
+    s.practise.run = None;
+    s.practise.review_take = None;
+    s.practise.deck_tracks[deck.index()] = Some(track_id);
+    s.practise.live_coach = None;
+    ensure_analysis(s, track_id);
+    apply_deck_analysis(s, deck, track_id);
     publish_live_state(s);
+    true
 }
 
 pub(crate) fn open_pair_on_flx4(
@@ -562,19 +562,20 @@ pub(crate) fn open_pair_on_flx4(
     preset: Option<String>,
     bars: u8,
     cues: [Option<f64>; 2],
-) {
+) -> bool {
     s.practise.auto_loaded = true;
     switch_tab(s, Tab::Practise);
     s.practise.active_preset = preset.unwrap_or_default();
     s.practise.active_bars = bars.clamp(1, 64);
-    load_deck(s, Deck::One, deck1, cues[0]);
+    if !load_deck(s, Deck::One, deck1, cues[0]) { return false; }
     if let Some(deck2) = deck2 {
-        load_deck(s, Deck::Two, deck2, cues[1]);
+        if !load_deck(s, Deck::Two, deck2, cues[1]) { return false; }
         if cues.iter().any(Option::is_some) {
             s.practise.restart = Some(current_snapshot(s).decks.map(|d| (d.position_sec, false)));
         }
     }
     publish_live_state(s);
+    true
 }
 
 pub(crate) fn load_and_open(s: &mut State, deck: Deck, track: Id, cue_sec: Option<f64>) {
@@ -729,10 +730,10 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
 }
 
 fn record_manual_event(s: &mut State, deck: Deck, kind: &str, value: f64) {
+    let elapsed = recording_secs(s).unwrap_or_default();
     let Some(active) = &mut s.practise.active_attempt else {
         return;
     };
-    let elapsed = active.started_at.elapsed().as_secs_f64();
     let bar = if active.bpm > 0.0 {
         Some(1.0 + elapsed / (240.0 / active.bpm))
     } else {
@@ -749,10 +750,10 @@ fn record_manual_event(s: &mut State, deck: Deck, kind: &str, value: f64) {
 }
 
 fn record_crossfader_event(s: &mut State, value: f64) {
+    let elapsed = recording_secs(s).unwrap_or_default();
     let Some(active) = &mut s.practise.active_attempt else {
         return;
     };
-    let elapsed = active.started_at.elapsed().as_secs_f64();
     let bar = if active.bpm > 0.0 {
         Some(1.0 + elapsed / (240.0 / active.bpm))
     } else {
@@ -772,7 +773,7 @@ fn record_flx4_event(s: &mut State, event: Flx4Event, snap: &LiveEngineSnapshot)
     let Some(active) = &mut s.practise.active_attempt else {
         return;
     };
-    let elapsed = active.started_at.elapsed().as_secs_f64();
+    let elapsed = snap.recorded_secs;
     let bar = if active.bpm > 0.0 {
         Some(1.0 + elapsed / (240.0 / active.bpm))
     } else {
@@ -789,10 +790,7 @@ fn record_flx4_event(s: &mut State, event: Flx4Event, snap: &LiveEngineSnapshot)
         });
     };
     match event {
-        Flx4Event::PlayPause {
-            deck,
-            pressed: true,
-        } => {
+        Flx4Event::PlayPause { deck, pressed: true } | Flx4Event::Pad { deck, mode: midi::PadMode::HotCue, pressed: true, .. } => {
             let playing = snap.decks[deck.index()].playing;
             push(
                 &mut active.events,
@@ -812,7 +810,7 @@ fn record_flx4_event(s: &mut State, event: Flx4Event, snap: &LiveEngineSnapshot)
             band: EqBand::Low,
             value,
         } => {
-            push(&mut active.events, deck.number(), "eq_low", f64::from(value));
+            push(&mut active.events, deck.number(), "eq_low", if snap.decks[deck.index()].eq_kills[0] { 0.0 } else { f64::from(value) });
         }
         Flx4Event::ChannelFader { deck, value } => {
             push(&mut active.events, deck.number(), "fader", f64::from(value));
@@ -829,7 +827,12 @@ fn start_take(s: &mut State) {
         return;
     }
     let snap = current_snapshot(s);
-    let bpm = snap.decks[0].bpm.max(60.0);
+    let Some(backend) = &s.backend else {
+        s.notice = Some("Open your library to record takes.".into());
+        return;
+    };
+    let directory = backend.data_dir().join("takes");
+    let bpm = snap.decks[0].bpm;
     let from_track = s.practise.deck_tracks[0];
     let to_track = s.practise.deck_tracks[1];
     let mode = s.practise.session_mode.attempt_mode();
@@ -872,7 +875,7 @@ fn start_take(s: &mut State) {
             bar: Some(1.0),
             deck: deck.number(),
             kind: "eq_low".into(),
-            value: f64::from(d.eq[0]),
+            value: if d.eq_kills[0] { 0.0 } else { f64::from(d.eq[0]) },
             extra: None,
         });
     }
@@ -887,35 +890,16 @@ fn start_take(s: &mut State) {
     ensure_engine(s).start_capture();
     let now = Instant::now();
     s.practise.active_attempt = Some(ActiveTake {
-        attempt_id: None,
-        started_at: now,
+        directory,
+        started_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64,
         from_track,
         to_track,
-        set_id: set_id.clone(),
+        set_id,
         mode,
         bpm,
         events: initial_events,
         last_sample: now,
     });
-    let new_attempt = NewAttempt {
-        set_id,
-        from_track_id: from_track,
-        to_track_id: to_track,
-        mode,
-        notes: String::new(),
-    };
-    s.request(
-        move |backend| backend.create_attempt(&new_attempt),
-        move |s, result| {
-            if let Ok(attempt) = result
-                && let Some(active) = &mut s.practise.active_attempt
-                && active.started_at == now
-                && active.attempt_id.is_none()
-            {
-                active.attempt_id = Some(attempt.id);
-            }
-        },
-    );
     publish_live_state(s);
 }
 
@@ -923,7 +907,16 @@ fn stop_take(s: &mut State) {
     let Some(mut active) = s.practise.active_attempt.take() else {
         return;
     };
-    let elapsed = active.started_at.elapsed().as_secs_f64();
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = active.directory.join(format!("take-{ts}.wav"));
+    let elapsed = match ensure_engine(s).stop_capture_to_wav(&path) {
+        Ok(seconds) => seconds,
+        Err(err) => {
+            s.notice = Some(format!("Take wasn't saved. {err}"));
+            publish_live_state(s);
+            return;
+        }
+    };
     let bars = elapsed * active.bpm / 240.0;
     active.events.push(NewAttemptEvent {
         time_sec: elapsed,
@@ -933,32 +926,13 @@ fn stop_take(s: &mut State) {
         value: 0.0,
         extra: None,
     });
-    let data_dir = s.backend.as_ref().map(|backend| backend.data_dir().to_path_buf());
-    let mut stopped_capture = false;
-    let wav_path = data_dir.and_then(|dir| {
-        let dir = dir.join("takes");
-        std::fs::create_dir_all(&dir).ok()?;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let path: PathBuf = dir.join(format!("take-{ts}.wav"));
-        stopped_capture = true;
-        let saved = ensure_engine(s).stop_capture_to_wav(&path).ok()?;
-        (saved > 0.0).then(|| path.to_string_lossy().into_owned())
-    });
-    if !stopped_capture {
-        let fallback_path = std::env::temp_dir().join("headroom-take-discard.wav");
-        let _ = ensure_engine(s).stop_capture_to_wav(&fallback_path);
-        let _ = std::fs::remove_file(&fallback_path);
-    }
     let eval_events: Vec<AttemptEvent> = active
         .events
         .iter()
         .enumerate()
         .map(|(i, e)| AttemptEvent {
             id: i as i64,
-            attempt_id: active.attempt_id.unwrap_or(0),
+            attempt_id: 0,
             time_sec: e.time_sec,
             bar: e.bar,
             deck: e.deck,
@@ -967,28 +941,11 @@ fn stop_take(s: &mut State) {
             extra: e.extra.clone(),
         })
         .collect();
-    let mut diagnostics = analyze::analyze_attempt_events(&eval_events, active.bpm, bars.floor() as u8);
-    if diagnostics.rating == AttemptRating::Landed {
-        diagnostics.summary = "No clashes flagged.".into();
-        diagnostics.rating = AttemptRating::Unrated;
-    }
-
-    if let (Some(a), Some(b)) = (active.from_track, active.to_track)
-        && set::draft(s).map(|d| &d.set_id) == active.set_id.as_ref()
-    {
-        let rehearsal = match diagnostics.rating {
-            AttemptRating::Landed => Some(Rehearsal::Works),
-            AttemptRating::NeedsWork | AttemptRating::Clash => Some(Rehearsal::NeedsWork),
-            AttemptRating::Unrated => None,
-        };
-        if let Some(rehearsal) = rehearsal {
-            set::set_rehearsal(s, format!("{a}:{b}"), rehearsal);
-        }
-    }
+    let diagnostics = analyze::analyze_attempt_events(&eval_events, active.bpm, bars.floor() as u8);
     let studio_take = active.events.iter().any(|e| e.kind == "studio_run");
     let events = active.events;
-    let attempt_id = active.attempt_id;
-    let fallback = NewAttempt {
+    let take = NewAttempt {
+        started_at: Some(active.started_at),
         set_id: active.set_id,
         from_track_id: active.from_track,
         to_track_id: active.to_track,
@@ -997,12 +954,9 @@ fn stop_take(s: &mut State) {
     };
     s.request(
         move |backend| {
-            let id = match attempt_id {
-                Some(id) => id,
-                None => backend.create_attempt(&fallback)?.id,
-            };
+            let id = backend.create_attempt(&take)?.id;
             backend.record_attempt_events(id, &events)?;
-            backend.finish_attempt(id, wav_path.as_deref(), &diagnostics)
+            backend.finish_attempt(id, Some(&path.to_string_lossy()), &diagnostics)
         },
         move |s, result| {
             match result {
@@ -1022,6 +976,16 @@ fn stop_take(s: &mut State) {
             }
         },
     );
+    publish_live_state(s);
+}
+
+fn apply_control(s: &mut State, event: Flx4Event) {
+    for led in ensure_engine(s).apply_flx4(event) {
+        s.practise.flx4.send_led(led);
+    }
+    let snap = current_snapshot(s);
+    record_flx4_event(s, event, &snap);
+    learn::challenge::on_control(s, event, &snap);
     publish_live_state(s);
 }
 
@@ -1046,13 +1010,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                     }
                 }
                 _ => {
-                    let leds = ensure_engine(s).apply_flx4(event);
-                    for led in leds {
-                        s.practise.flx4.send_led(led);
-                    }
-                    let snap = current_snapshot(s);
-                    record_flx4_event(s, event, &snap);
-                    learn::challenge::on_control(s, event, &snap);
+                    apply_control(s, event);
                 }
             }
         }
@@ -1067,7 +1025,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         && active.last_sample.elapsed() >= Duration::from_millis(500)
     {
         active.last_sample = Instant::now();
-        let elapsed = active.started_at.elapsed().as_secs_f64();
+        let elapsed = snap.recorded_secs;
         let bar = if active.bpm > 0.0 {
             Some(1.0 + elapsed / (240.0 / active.bpm))
         } else {
@@ -1080,7 +1038,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 bar,
                 deck: deck.number(),
                 kind: "eq_low".into(),
-                value: f64::from(d.eq[0]),
+                value: if d.eq_kills[0] { 0.0 } else { f64::from(d.eq[0]) },
                 extra: None,
             });
         }
@@ -1172,8 +1130,7 @@ fn zoomed_wave_lane(
     height: f32,
     bars: f64,
 ) -> El {
-    let bpm = if bpm > 20.0 { bpm } else { 128.0 };
-    let bar_sec = 240.0 / bpm;
+    let bar_sec = if bpm > 0.0 { 240.0 / bpm } else { 2.0 };
     let half_window = bar_sec * bars / 2.0;
     let view_start = position_sec - half_window;
     let view_end = position_sec + half_window;
@@ -1230,11 +1187,6 @@ fn zoomed_wave_lane(
             let first = a.beats.partition_point(|b| b.time < view_start);
             for beat in a.beats[first..].iter().take_while(|b| b.time <= view_end) {
                 shape = draw_beat(shape, to_x(beat.time), beat.beat == 1);
-            }
-        } else {
-            let beat_sec = 60.0 / bpm;
-            for beat in (view_start.max(0.0) / beat_sec).ceil() as i64..=(view_end / beat_sec) as i64 {
-                shape = draw_beat(shape, to_x(beat as f64 * beat_sec), beat % 4 == 0);
             }
         }
 
@@ -1370,7 +1322,7 @@ fn circle_points(cx: f32, cy: f32, r: f32, start_angle: f32, sweep: f32, segs: u
 }
 
 fn jog_wheel(bpm: f64, pitch_percent: f32, angle: f32) -> El {
-    let bpm_str = format!("{bpm:.2}");
+    let bpm_str = if bpm > 0.0 { format!("{bpm:.2}") } else { "—".into() };
     let sign = if pitch_percent > 0.05 { "+" } else { "" };
     let pitch_str = format!("{sign}{pitch_percent:.1}% ±6");
     let wheel = canvas_with(move |[w, h], _| {
@@ -1482,13 +1434,17 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             .child(text(format_deck_time(remaining, true)).font(TextStyle::new(17.0, 650.0).features("'tnum' 1")).color(rb_ink()))
             .child(text(format_deck_time(elapsed, false)).font(TextStyle::new(12.0, 550.0).features("'tnum' 1")).color(rb_sec())))
         .child(col().gap(1.0)
-            .child(text(if track_id.is_some() { format!("{effective_bpm:.2}") } else { "—".into() })
+            .child(text(if effective_bpm > 0.0 { format!("{effective_bpm:.2}") } else { "—".into() })
                 .font(TextStyle::new(22.0, 700.0).features("'tnum' 1")).color(tint))
             .child(text(format!("BPM  {:+.1}%", snap.pitch_percent)).font(TextStyle::new(10.0, 600.0)).color(rb_sec())))
         .child(clickable(el().h(28.0).px(8.0).center().radius(4.0).fill(rb_ctrl())
-            .child(text(if snap.is_master { "Master" } else { "Sync" }).font(TextStyle::new(11.0, 650.0))
+            .child(text(if snap.is_master { "Master" } else { "Tempo sync" }).font(TextStyle::new(11.0, 650.0))
                 .color(if snap.sync_enabled { tint } else if snap.is_master { rb_amber() } else { rb_sec() })),
             format!("Sync deck {}", deck.number()), format!("deck-{}-sync", deck.number()), move |s| {
+                if current_snapshot(s).decks.iter().any(|d| d.bpm <= 0.0) {
+                    s.notice = Some("Tempo sync needs a BPM on both decks.".into());
+                    return;
+                }
                 let enabled = !current_snapshot(s).decks[idx].sync_enabled;
                 ensure_engine(s).set_sync(deck, enabled);
                 publish_live_state(s);
@@ -1519,27 +1475,26 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
     }
     let mut panel = col().grow(1.0).min_w(0.0).fill(rb_panel()).child(header).child(row_overview);
 
-    let stems_spec: [(&str, Color); 4] = [
-        ("Vocal", srgb_color(0x29, 0x9e, 0x5e)),
-        ("Inst", srgb_color(0xb5, 0x84, 0x2a)),
-        ("Bass", srgb_color(0xb5, 0x3a, 0x54)),
-        ("Drums", srgb_color(0x2b, 0x6c, 0xc4)),
+    let bands = [
+        ("Low", srgb_color(0xb5, 0x3a, 0x54)),
+        ("Mid", srgb_color(0xb5, 0x84, 0x2a)),
+        ("High", srgb_color(0x2b, 0x6c, 0xc4)),
     ];
-    let mut stems = row()
+    let mut cuts = row()
         .h(28.0)
         .center_y()
         .gap(6.0);
     if deck == Deck::One {
-        stems = stems.justify_end();
+        cuts = cuts.justify_end();
     }
-    stems = stems.child(
+    cuts = cuts.child(
         text("EQ CUT")
             .font(TextStyle::new(9.5, 700.0))
             .color(rb_dim()),
     );
-    for (stem_idx, (label, border_col)) in stems_spec.into_iter().enumerate() {
-        let muted = snap.stem_mutes[stem_idx];
-        stems = stems.child(clickable(
+    for (band, (label, border_col)) in bands.into_iter().enumerate() {
+        let muted = snap.eq_kills[band];
+        cuts = cuts.child(clickable(
             el().h(24.0)
                 .px(9.0)
                 .center()
@@ -1551,11 +1506,15 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                         .font(TextStyle::new(10.0, 650.0))
                         .color(if muted { rb_ink() } else { rb_sec() }),
                 ),
-            format!("Mute {label}"),
-            format!("deck-{}-stem-{stem_idx}", deck.number()),
+            format!("Cut {label} EQ"),
+            format!("deck-{}-eq-{band}", deck.number()),
             move |s| {
-                let next = !current_snapshot(s).decks[idx].stem_mutes[stem_idx];
-                ensure_engine(s).set_stem_mute(deck, stem_idx, next);
+                let next = !current_snapshot(s).decks[idx].eq_kills[band];
+                ensure_engine(s).set_eq_kill(deck, band, next);
+                if band == 0 {
+                    let low = current_snapshot(s).decks[idx].eq[0];
+                    record_manual_event(s, deck, "eq_low", if next { 0.0 } else { f64::from(low) });
+                }
                 publish_live_state(s);
             },
         ));
@@ -1567,18 +1526,14 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         .child(clickable(el().h(28.0).px(10.0).radius(4.0).center().fill(rb_ctrl())
             .child(text("Cue").font(TextStyle::new(12.0, 650.0)).color(rb_amber())),
             format!("Cue deck {}", deck.number()), format!("deck-{}-cue", deck.number()), move |s| {
-                ensure_engine(s).cue(deck);
-                record_manual_event(s, deck, "pause", 0.0);
-                publish_live_state(s);
+                apply_control(s, Flx4Event::Cue { deck, pressed: true });
+                apply_control(s, Flx4Event::Cue { deck, pressed: false });
             }))
         .child(clickable(el().size(38.0, 28.0).radius(4.0).center()
             .fill(if snap.playing { tint } else { rb_ctrl() })
             .child(icon(if snap.playing { "pause" } else { "play" }, 16.0, if snap.playing { rb_black() } else { tint })),
             format!("{} deck {}", if snap.playing { "Pause" } else { "Play" }, deck.number()), format!("deck-{}-play", deck.number()), move |s| {
-                ensure_engine(s).toggle_play(deck);
-                let playing = current_snapshot(s).decks[idx].playing;
-                record_manual_event(s, deck, if playing { "play" } else { "pause" }, if playing { 1.0 } else { 0.0 });
-                publish_live_state(s);
+                apply_control(s, Flx4Event::PlayPause { deck, pressed: true });
             }));
     let peak = snap.peak_level.clamp(0.0, 1.0);
     panel = panel.child(row().center_y().px(12.0).h(42.0).gap(12.0)
@@ -1586,11 +1541,10 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         .child(el().grow(1.0).min_w(0.0).h(4.0).fill(rb_well())
             .child(canvas_with(move |[w,h],_| Shape::new().view_box(w,h)
                 .rect([0.0,0.0,w*peak,h], if peak >= 0.98 { rb_red() } else { tint })).w_full().h_full()))
-        .child(stems));
+        .child(cuts));
     if !s.practise.show_controls {
         return panel;
     }
-    let loop_auto = s.practise.deck_loop_auto[idx];
     let loop_box = col()
         .w(64.0)
         .align(Align::Center)
@@ -1649,51 +1603,16 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                     },
                 )),
         )
-        .child(
-            row()
-                .gap(4.0)
-                .justify_center()
-                .child(clickable(
-                    el().px(5.0)
-                        .py(3.0)
-                        .radius(3.0)
-                        .fill(if loop_auto { rb_blue() } else { rb_ctrl() })
-                        .border(1.0, if loop_auto { rb_blue() } else { rb_line() })
-                        .child(
-                            text("AU")
-                                .font(TextStyle::new(9.0, 700.0))
-                                .color(if loop_auto { Color::WHITE } else { rb_sec() }),
-                        ),
-                    "Auto loop",
-                    format!("deck-{}-loop-au", deck.number()),
-                    move |s| {
-                        s.practise.deck_loop_auto[idx] = true;
-                        let cur = current_snapshot(s).decks[idx];
-                        ensure_engine(s).set_loop_bars(deck, cur.loop_bars, true);
-                        publish_live_state(s);
-                    },
+        .child([("IN", Flx4Event::LoopIn { deck, pressed: true }),
+                ("OUT", Flx4Event::LoopOut { deck, pressed: true })]
+            .into_iter().fold(row().gap(4.0).justify_center(), |r, (label, event)| {
+                r.child(clickable(
+                    el().px(4.0).py(3.0).radius(3.0).fill(rb_ctrl())
+                        .child(text(label).font(TextStyle::new(9.0, 700.0)).color(rb_sec())),
+                    format!("Loop {label}"), format!("deck-{}-loop-{label}", deck.number()),
+                    move |s| apply_control(s, event),
                 ))
-                .child(clickable(
-                    el().px(5.0)
-                        .py(3.0)
-                        .radius(3.0)
-                        .fill(if !loop_auto { rb_blue() } else { rb_ctrl() })
-                        .border(1.0, if !loop_auto { rb_blue() } else { rb_line() })
-                        .child(
-                            text("MA")
-                                .font(TextStyle::new(9.0, 700.0))
-                                .color(if !loop_auto { Color::WHITE } else { rb_sec() }),
-                        ),
-                    "Manual loop",
-                    format!("deck-{}-loop-ma", deck.number()),
-                    move |s| {
-                        s.practise.deck_loop_auto[idx] = false;
-                        let cur = current_snapshot(s).decks[idx];
-                        ensure_engine(s).set_loop_bars(deck, cur.loop_bars, false);
-                        publish_live_state(s);
-                    },
-                )),
-        );
+            }));
 
     let pads = build_pads(s, deck, snap, analysis.as_deref());
     let rot = (elapsed * snap.rate * (33.33 / 60.0)) as f32 * TAU
@@ -1711,27 +1630,14 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
 
 fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&Analysis>) -> El {
     if deck == Deck::One {
-        let intro_time = analysis
-            .and_then(|a| {
-                a.phrases
-                    .iter()
-                    .find(|p| p.label.to_ascii_lowercase().contains("intro"))
-                    .map(|p| p.start)
-                    .or_else(|| a.cues.first().map(|c| c.time))
-            })
-            .unwrap_or(0.0);
-        let drop_time = analysis
-            .and_then(|a| {
-                a.phrases
-                    .iter()
-                    .find(|p| {
-                        let l = p.label.to_ascii_lowercase();
-                        l.contains("chorus") || l.contains("drop")
-                    })
-                    .map(|p| p.start)
-                    .or_else(|| a.cues.get(1).map(|c| c.time))
-            })
-            .unwrap_or(60.0);
+        let section = |names: &[&str]| {
+            let a = analysis?;
+            let matches = |label: &str| names.iter().any(|n| label.to_lowercase().contains(n));
+            a.phrases.iter().find(|p| matches(&p.label)).map(|p| (p.label.clone(), p.start))
+                .or_else(|| a.cues.iter().find(|c| matches(&c.label)).map(|c| (c.label.clone(), c.time)))
+        };
+        let (intro, intro_time) = section(&["intro"]).unwrap_or_else(|| ("Start".into(), 0.0));
+        let (drop, drop_time) = section(&["drop", "chorus"]).unwrap_or_else(|| ("Cue".into(), snap.cue_sec));
         let echo_on = snap.echo_send;
         let top_row = row()
             .gap(4.0)
@@ -1759,7 +1665,7 @@ fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&
                 },
             ))
             .child(pad_button(
-                "Intro",
+                intro,
                 format_mmss(intro_time),
                 rb_blue(),
                 rb_ink(),
@@ -1771,7 +1677,7 @@ fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&
                 },
             ))
             .child(pad_button(
-                "Drop 1",
+                drop,
                 format_mmss(drop_time),
                 rb_green(),
                 rb_ink(),
@@ -1822,70 +1728,33 @@ fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&
                 },
             ))
             .child(pad_button(
-                "Mark",
-                "Flag",
-                rb_line(),
-                rb_sec(),
-                rb_dim(),
-                "d1-pad-mark".into(),
+                if s.practise.active_attempt.is_some() { "Flag" } else { "Set start" },
+                if s.practise.active_attempt.is_some() { "This take" } else { "Both decks" },
+                rb_line(), rb_sec(), rb_dim(), "d1-pad-mark".into(),
                 |s| {
                     if s.practise.active_attempt.is_some() {
                         record_manual_event(s, Deck::One, "mark", 1.0);
-                        s.practise.live_coach =
-                            Some(("Flagged bar in active take.".into(), AttemptRating::Unrated));
+                        s.practise.live_coach = Some(("Flag added to this take".into(), AttemptRating::Unrated));
                     } else {
-                        let pos = current_snapshot(s).decks[0].position_sec;
-                        s.practise.live_coach = Some((
-                            format!("Marked {}", format_mmss(pos)),
-                            AttemptRating::Unrated,
-                        ));
+                        s.practise.restart = Some(current_snapshot(s).decks.map(|d| (d.position_sec, d.playing)));
                     }
                 },
             ));
         col().grow(1.0).min_w(0.0).gap(4.0).child(top_row).child(bot_row)
     } else {
         let letters = ["A", "B", "C", "D", "E", "F", "G"];
-        let mut points: Vec<(String, Option<f64>)> = Vec::with_capacity(7);
-        if let Some(a) = analysis {
-            for c in a.cues.iter().take(7) {
-                let lbl = if c.label.trim().is_empty() {
-                    format_mmss(c.time)
-                } else {
-                    c.label.clone()
-                };
-                points.push((lbl, Some(c.time)));
-            }
-            if points.is_empty() {
-                for p in a.phrases.iter().take(7) {
-                    points.push((p.label.clone(), Some(p.start)));
-                }
-            }
-        }
-        while points.len() < 7 {
-            points.push((String::new(), None));
-        }
-
         let make_pad = |idx: usize| {
-            let (sub, target) = points[idx].clone();
-            let border = match idx {
-                0 if target.is_some() => rb_blue(),
-                2 if target.is_some() => rb_green(),
-                _ => rb_line(),
-            };
-            let title_col = if border == rb_line() { rb_sec() } else { rb_ink() };
+            let target = snap.hot_cues[idx];
             pad_button(
                 letters[idx],
-                sub,
-                border,
-                title_col,
+                target.map_or_else(|| "Set cue".into(), format_mmss),
+                if target.is_some() { rb_blue() } else { rb_line() },
+                if target.is_some() { rb_ink() } else { rb_sec() },
                 rb_dim(),
                 format!("d2-pad-{idx}"),
-                move |s| {
-                    if let Some(sec) = target {
-                        ensure_engine(s).seek(Deck::Two, sec);
-                        publish_live_state(s);
-                    }
-                },
+                move |s| apply_control(s, Flx4Event::Pad {
+                    deck, mode: midi::PadMode::HotCue, index: idx as u8, pressed: true,
+                }),
             )
         };
 
@@ -1903,7 +1772,7 @@ fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&
             .child(make_pad(6))
             .child(pad_button(
                 "Next",
-                "Cue",
+                "Load",
                 rb_amber(),
                 rb_ink(),
                 rb_amber(),
@@ -1958,8 +1827,12 @@ fn retry(s: &mut State) {
             s.practise.flx4.send_led(midi::Flx4Led::LoopActive { deck: Deck::One, on: false });
         }
     }
+    if s.practise.restart.is_none() && current_snapshot(s).decks.iter().any(|d| d.track_id.is_some() && d.bpm <= 0.0) {
+        s.notice = Some("Analyze the tracks first or use Set start.".into());
+        return;
+    }
     let targets = s.practise.restart.unwrap_or_else(|| {
-        current_snapshot(s).decks.map(|d| ((d.position_sec - 8.0 * 240.0 / d.bpm).max(0.0), d.playing))
+        current_snapshot(s).decks.map(|d| ((d.position_sec - 8.0 * 240.0 / d.bpm.max(1.0)).max(0.0), d.playing))
     });
     for deck in [Deck::One, Deck::Two] {
         let (position, playing) = targets[deck.index()];
@@ -2097,7 +1970,7 @@ fn crate_browser(s: &State, k: &Kit) -> El {
             },
         ))
         .child(tree_item(
-            "Headphone cues",
+            "Queue",
             s.practise.headphone_cues.len(),
             s.practise.crate_tab == CrateTab::HeadphoneCues,
             "crate-tree-cues".into(),
@@ -2144,7 +2017,7 @@ fn crate_browser(s: &State, k: &Kit) -> El {
     } else {
         let name = match s.practise.crate_tab {
             CrateTab::Playlist(id) => playlists.iter().find(|p| p.id == id).map_or("Playlist", |p| p.name.as_str()),
-            CrateTab::HeadphoneCues => "Headphone cues",
+            CrateTab::HeadphoneCues => "Queue",
             _ => "Collection",
         };
         col().grow(1.0).min_h(0.0)
@@ -2344,7 +2217,7 @@ fn track_table(s: &State) -> El {
         let msg = if !perform && !s.practise.crate_search.text.is_empty() {
             "No tracks match"
         } else if s.practise.crate_tab == CrateTab::HeadphoneCues {
-            "No headphone cues yet. Click CUE on any track to queue it."
+            "Click + on a track to add it to the queue."
         } else {
             "No tracks in this crate."
         };
@@ -2382,7 +2255,7 @@ fn track_table(s: &State) -> El {
                             } else if on_d2 {
                                 "2"
                             } else {
-                                "CUE"
+                                if is_cued { "−" } else { "+" }
                             };
                             let text_col = rb_ink();
                             let deck_col = if on_d1 {
@@ -2413,7 +2286,7 @@ fn track_table(s: &State) -> El {
                                         .font(TextStyle::new(11.5, 700.0).features("'tnum' 1"))
                                         .color(deck_col)
                                         .w(36.0),
-                                    format!("Cue {title}"),
+                                    format!("{} {title}", if is_cued { "Remove from queue" } else { "Queue" }),
                                     format!("crate-cue-{id}"),
                                     move |s| {
                                         if let Some(pos) =
@@ -2423,7 +2296,6 @@ fn track_table(s: &State) -> El {
                                         } else {
                                             s.practise.headphone_cues.push(id);
                                         }
-                                        s.player.play_or_toggle(id, s.backend.as_deref());
                                     },
                                 ))
                                 .child(mini_wave(wave))
@@ -2480,7 +2352,7 @@ fn track_table(s: &State) -> El {
                                                 ),
                                             "Load Deck 1",
                                             format!("crate-load1-{id}"),
-                                            move |s| load_deck(s, Deck::One, id, None),
+                                            move |s| { load_deck(s, Deck::One, id, None); },
                                         ))
                                         .child(clickable(
                                             el().size(24.0, 20.0)
@@ -2502,7 +2374,7 @@ fn track_table(s: &State) -> El {
                                                 ),
                                             "Load Deck 2",
                                             format!("crate-load2-{id}"),
-                                            move |s| load_deck(s, Deck::Two, id, None),
+                                            move |s| { load_deck(s, Deck::Two, id, None); },
                                         )),
                                 )
                         },

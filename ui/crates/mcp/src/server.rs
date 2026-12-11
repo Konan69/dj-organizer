@@ -76,7 +76,14 @@ impl Headroom {
         let action = serde_json::from_value::<Action>(Value::Object(arguments))
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
         Ok(match self.dispatcher.dispatch(action) {
-            Ok(outcome) => CallToolResult::structured(json!(outcome)),
+            Ok(outcome) => {
+                let mut result = CallToolResult::structured(json!(outcome));
+                if let Some(frames) = outcome.video_frames {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    result.content.push(ContentBlock::image(STANDARD.encode(frames), "image/jpeg"));
+                }
+                result
+            }
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         })
     }

@@ -189,6 +189,7 @@ fn apply_ui_command(s: &mut State, command: UiCommand) {
             switch_tab(s, Tab::Library);
             s.library.select_track(track, s.data.as_ref(), &s.facts);
         }
+        UiCommand::LessonReady { key } => views::learn::generated(s, key),
         UiCommand::OpenSet { id } => views::set::open_set(s, &id),
         cmd @ (UiCommand::DeckLoad { .. }
         | UiCommand::DeckTransport { .. }

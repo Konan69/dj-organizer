@@ -7,7 +7,7 @@ use audio::{ClipPlan, MixPlan, StudioEngine, TransitionPlan, live::LiveEngineSna
 use backend::{
     Id,
     analysis::Analysis,
-    lessons::{Exercise, Lesson},
+    lessons::{Exercise, Lesson, Signal},
     loudness_gain::AutoGain,
     prep::Preset,
 };
@@ -36,6 +36,7 @@ pub(super) struct Challenge {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Step {
+    Guided(usize),
     Listen,
     Rewind,
     Launch,
@@ -61,6 +62,9 @@ impl Challenge {
     }
 
     fn start(&self) -> Step {
+        if self.lesson.as_ref().is_some_and(|l| !l.guide.is_empty()) {
+            return Step::Guided(0);
+        }
         match self.exercise() {
             Exercise::Cue => Step::Listen,
             Exercise::Cut if !self.drill => Step::Listen,
@@ -88,49 +92,25 @@ pub(super) fn removed(s: &mut State, id: &str) {
     }
 }
 
-fn choose(s: &mut State, lesson: Lesson) {
+pub(super) fn choose(s: &mut State, lesson: Lesson) {
     video::cancel(s);
-    let alternate = lesson.break_at.is_some() && lesson.exercise == Exercise::Cut;
+    let alternate = lesson.leave_gap.unwrap_or(lesson.break_at.is_some()) && lesson.exercise == Exercise::Cut;
     s.learn.game = Challenge { lesson: Some(lesson), alternate, ..Challenge::default() };
     pick(s);
 }
 
-pub(super) fn generate(s: &mut State, id: String, moment: u64) {
-    if s.learn.generating.is_some() {
-        return;
+pub(super) fn generate(s: &mut State, skill: Option<Exercise>) {
+    if let Some(player) = &mut s.learn.playback {
+        player.pause();
     }
-    let decks = practise::decks_context(s).map(|d| d.map(|d| d.track_id));
-    let preferred = decks[0].zip(decks[1]).map(|(a, b)| [a, b]);
-    if let Some(clip) = &mut s.learn.playback {
-        clip.pause();
-    }
-    s.learn.generating = Some((id.clone(), moment));
-    let vid = id.clone();
-    let clip = s.learn.video.clip.as_ref().map(|c| (c.audio(), c.start));
-    s.request(
-        move |b| analyze::lesson::build_lesson(b, &vid, moment, None, preferred, None, clip),
-        move |s, result| {
-            s.learn.generating = None;
-            match result {
-                Ok(lesson) => {
-                    s.learn.lessons.retain(|l| l.key != lesson.key);
-                    s.learn.lessons.insert(0, lesson.clone());
-                    super::refresh_queue(s);
-                    super::refresh_decompositions(s);
-                    if s.tab == Tab::Learn
-                        && s.learn.game.study
-                        && s.learn.selected == Some(super::SelectedItem::Video(id))
-                    {
-                        choose(s, lesson);
-                    } else {
-                        s.notice = Some("Lesson saved in Learn.".into());
-                    }
-                }
-                Err(e) => s.notice = Some(e),
-            }
-        },
-    );
+    let prompt = match skill {
+        Some(skill) => format!("Make me a {} lesson from this part that I can play on my FLX4.", skill.key()),
+        None => "Teach me this part. Make me a lesson I can play on my FLX4.".into(),
+    };
+    crate::agent::open_with_prompt(s, &prompt);
+    crate::agent::submit(s);
 }
+
 fn entry(a: &Analysis) -> Option<f64> {
     a.phrases
         .iter()
@@ -224,11 +204,11 @@ fn pick(s: &mut State) {
             .map_or(tracks[0], |f| f.track_id);
     }
     let mix = draft.and_then(|d| d.transitions.get(&format!("{}:{}", tracks[0], tracks[1])));
-    let out = lesson.offsets[0]
-        .filter(|_| lesson.matches[0] == Some(tracks[0]))
+    let out = lesson.cue_points.filter(|_| lesson.pair == Some(tracks)).map(|p| p[0]).or(lesson.offsets[0]
+        .filter(|_| lesson.matches[0] == Some(tracks[0])))
         .or_else(|| mix?.mix_out.as_ref().map(|p| p.time));
-    let incoming = lesson.offsets[1]
-        .filter(|_| lesson.matches[1] == Some(tracks[1]))
+    let incoming = lesson.cue_points.filter(|_| lesson.pair == Some(tracks)).map(|p| p[1]).or(lesson.offsets[1]
+        .filter(|_| lesson.matches[1] == Some(tracks[1])))
         .or_else(|| mix?.mix_in.as_ref().map(|p| p.time));
     let ungridded: Vec<_> =
         tracks.iter().copied().filter(|id| s.facts.get(id).is_some_and(|f| f.beat_source.is_none())).collect();
@@ -281,8 +261,7 @@ fn prepare(s: &mut State, drill: bool) {
     if drill {
         points[0] = s.learn.game.short.or(points[0]);
     }
-    practise::open_pair_on_flx4(s, a, Some(b), None, if drill { 2 } else { 8 }, points);
-    if practise::current_snapshot(s).decks.map(|d| d.track_id) == [Some(a), Some(b)] {
+    if practise::open_pair_on_flx4(s, a, Some(b), None, if drill { 2 } else { 8 }, points) {
         let g = &mut s.learn.game;
         g.drill = drill;
         g.take = None;
@@ -298,7 +277,15 @@ fn preview(s: &mut State) {
     let (Some(pair), Some(cues)) = (g.pair, g.cues) else { return };
     let skill = g.exercise();
     let cut = (g.change - cues[0]).max(0.1);
-    let bpm = pair.map(|id| s.facts.get(&id).and_then(|f| f.bpm).unwrap_or(120.0).max(1.0));
+    let Some(analyses) = &g.analyses else { return };
+    let bpm = std::array::from_fn::<_, 2, _>(|i| {
+        s.facts.get(&pair[i]).and_then(|f| f.bpm)
+            .or_else(|| analyses[i].beats.first().map(|b| b.bpm)).unwrap_or_default()
+    });
+    if bpm.iter().any(|b| *b <= 0.0) {
+        s.notice = Some("Analyze both tracks in Library to hear the timed example.".into());
+        return;
+    }
     let beat = 60.0 / bpm[0];
     let mut plan = MixPlan::default();
     let mut add = |i: usize, start: f64, end: f64, source_start: f64, rate: f64| {
@@ -409,10 +396,54 @@ pub(crate) fn on_control(s: &mut State, event: Flx4Event, snap: &LiveEngineSnaps
     {
         s.learn.game.step = Some(Step::LoopOut);
     }
-    observe(s, snap);
+    advance(s, snap, Some(event));
 }
 
 pub(crate) fn observe(s: &mut State, snap: &LiveEngineSnapshot) -> bool {
+    advance(s, snap, None)
+}
+
+fn met(signal: Signal, snap: &LiveEngineSnapshot, fx: Option<f32>, event: Option<Flx4Event>) -> bool {
+    let [a, b] = &snap.decks;
+    match signal {
+        Signal::Hear1 => a.playing && a.fader > 0.05 && snap.crossfader < 0.95 && a.peak_level * snap.master_level > 0.00001,
+        Signal::Hear2 => b.playing && b.fader > 0.05 && snap.crossfader > 0.05 && b.peak_level * snap.master_level > 0.00001,
+        Signal::Play1 => a.playing,
+        Signal::Play2 => b.playing,
+        Signal::Cue1 => matches!(event, Some(Flx4Event::Cue { deck: Deck::One, pressed: true })),
+        Signal::Cue2 => matches!(event, Some(Flx4Event::Cue { deck: Deck::Two, pressed: true })),
+        Signal::CrossLeft => snap.crossfader < 0.05,
+        Signal::CrossCenter => (snap.crossfader - 0.5).abs() < 0.08,
+        Signal::CrossRight => snap.crossfader > 0.95,
+        Signal::Fader1Up => a.fader >= 0.8,
+        Signal::Fader2Up => b.fader >= 0.8,
+        Signal::Fader1Down => a.fader <= 0.05,
+        Signal::Fader2Down => b.fader <= 0.05,
+        Signal::Low1Cut => a.eq_kills[0] || a.eq[0] < 0.15,
+        Signal::Low2Cut => b.eq_kills[0] || b.eq[0] < 0.15,
+        Signal::Low1Center => !a.eq_kills[0] && (a.eq[0] - 0.5).abs() < 0.1,
+        Signal::Low2Center => !b.eq_kills[0] && (b.eq[0] - 0.5).abs() < 0.1,
+        Signal::TemposMatched => a.bpm > 0.0 && b.bpm > 0.0 && (a.bpm * a.rate - b.bpm * b.rate).abs() < 0.5,
+        Signal::Loop1In => matches!(event, Some(Flx4Event::LoopIn { deck: Deck::One, pressed: true })),
+        Signal::Loop1Repeating => a.loop_repeated,
+        Signal::Loop1Off => !a.loop_active,
+        Signal::EchoOn => a.echo_send || fx.is_some_and(|v| v > 0.05),
+        Signal::EchoOff => !a.echo_send && fx.is_none(),
+    }
+}
+
+pub(super) fn context(s: &State) -> Option<String> {
+    let g = &s.learn.game;
+    let lesson = g.lesson.as_ref()?;
+    let current = g.step.map(|step| screen::instruction(s, &practise::current_snapshot(s), step).2);
+    Some(serde_json::json!({
+        "lesson": lesson.title.as_deref().unwrap_or(lesson.exercise.key()), "key":lesson.key,
+        "source_video":lesson.video_id, "second":lesson.moment, "goal":lesson.try_it,
+        "current_instruction":current, "tracks":g.pair, "cues":g.cues, "change":g.change,
+    }).to_string())
+}
+
+fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -> bool {
     if !guided(s) {
         return false;
     }
@@ -422,28 +453,35 @@ pub(crate) fn observe(s: &mut State, snap: &LiveEngineSnapshot) -> bool {
     let skill = g.exercise();
     let left = a.playing && a.fader > 0.05 && snap.crossfader < 0.95;
     let right = b.playing && b.fader > 0.05 && snap.crossfader > 0.05;
+    let heard = |signal| met(signal, snap, fx, event);
     let next = match g.step {
-        Some(Step::Listen) if right => Step::Rewind,
-        Some(Step::Rewind) if !b.playing && (b.position_sec - b.cue_sec).abs() < 0.1 => {
+        Some(Step::Guided(i)) => {
+            let Some(lesson) = &g.lesson else { return false };
+            let step = &lesson.guide[i];
+            if !step.until.iter().all(|signal| met(*signal, snap, fx, event)) { return false; }
+            if i + 1 < lesson.guide.len() { Step::Guided(i + 1) } else { Step::ListenBack }
+        }
+        Some(Step::Listen) if heard(Signal::Hear2) => Step::Rewind,
+        Some(Step::Rewind) if matches!(event, Some(Flx4Event::Cue { deck: Deck::Two, pressed: true })) => {
             if skill == Exercise::Cue {
                 Step::Launch
             } else {
                 Step::Lead
             }
         }
-        Some(Step::Launch) if right => Step::ListenBack,
-        Some(Step::Lead) if left => match skill {
+        Some(Step::Launch) if heard(Signal::Hear2) => Step::ListenBack,
+        Some(Step::Lead) if heard(Signal::Hear1) => match skill {
             Exercise::Loop => Step::LoopIn,
             Exercise::Echo => Step::Effect,
             Exercise::Blend | Exercise::Bass => Step::Match,
             _ => Step::Switch,
         },
-        Some(Step::LoopIn | Step::LoopOut) if a.playing && a.loop_active => Step::ExitLoop,
+        Some(Step::LoopIn | Step::LoopOut) if a.playing && a.loop_repeated => Step::ExitLoop,
         Some(Step::ExitLoop) if a.playing && !a.loop_active => Step::ListenBack,
         Some(Step::Match)
             if left
                 && b.fader <= 0.08
-                && (b.sync_enabled || (a.bpm * a.rate - b.bpm * b.rate).abs() < 0.5)
+                && heard(Signal::TemposMatched)
                 && (skill != Exercise::Bass || b.eq[0] < 0.15) =>
         {
             Step::Enter
@@ -460,7 +498,7 @@ pub(crate) fn observe(s: &mut State, snap: &LiveEngineSnapshot) -> bool {
         Some(Step::Effect) if left && (a.echo_send || fx.is_some_and(|v| v > 0.05)) => Step::Tail,
         Some(Step::Tail) if !left => Step::Dry,
         Some(Step::Dry) if !a.echo_send && fx.is_none() => Step::Switch,
-        Some(Step::Switch | Step::Finish) if right && !left => Step::ListenBack,
+        Some(Step::Switch | Step::Finish) if heard(Signal::Hear2) && !left => Step::ListenBack,
         Some(Step::Switch) if b.playing => Step::Finish,
         _ => return false,
     };

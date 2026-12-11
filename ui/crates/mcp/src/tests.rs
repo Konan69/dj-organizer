@@ -170,7 +170,8 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
         ),
         ("list_learn_videos", json!({})),
         ("list_lessons", json!({})),
-        ("generate_lesson", json!({"video_id": "abcdefghijk","moment": 12, "exercise": "cut", "pair": [1,2], "listen_for": "Listen for the first kick."})),
+        ("inspect_video_moment", json!({"video_id":"abcdefghijk", "moment":12})),
+        ("generate_lesson", json!({"video_id": "abcdefghijk","moment": 12, "exercise": "cut", "pair": [1,2], "listen_for": "Listen for the first kick.", "title":"Catch the kick", "guide":[{"title":"Play", "instruction":"Press PLAY on deck 1", "until":["hear1"]}], "try_it":"Cut the fader.", "reflect":"Did both kicks overlap?", "cue_points":null, "leave_gap":false})),
         (
             "save_learn_video",
             json!({"url": "https://youtu.be/abcdefghijk", "kind": "set", "topic": "house", "title": "Mix", "notes": "First track", "chapters": [{"start": 0, "title": "Opening"}]}),

@@ -52,14 +52,38 @@ impl Exercise {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Hear1, Hear2, Play1, Play2, Cue1, Cue2,
+    CrossLeft, CrossCenter, CrossRight,
+    Fader1Up, Fader1Down, Fader2Up, Fader2Down,
+    Low1Cut, Low2Cut, Low1Center, Low2Center,
+    TemposMatched, Loop1In, Loop1Repeating, Loop1Off, EchoOn, EchoOff,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuideStep {
+    pub title: String,
+    pub instruction: String,
+    pub until: Vec<Signal>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Lesson {
+    #[serde(default)]
+    pub guide: Vec<GuideStep>,
     pub key: String,
     pub video_id: Option<String>,
     pub moment: u64,
     pub exercise: Exercise,
     pub source: String,
     pub evidence: String,
+    pub title: Option<String>,
+    pub try_it: Option<String>,
+    pub reflect: Option<String>,
+    pub cue_points: Option<[f64; 2]>,
+    pub leave_gap: Option<bool>,
     pub listen_for: Option<String>,
     pub break_at: Option<u64>,
     pub matches: [Option<Id>; 2],
@@ -72,11 +96,17 @@ impl Lesson {
     pub fn course(exercise: Exercise) -> Self {
         Self {
             key: exercise.key().into(),
+            guide: Vec::new(),
             video_id: None,
             moment: 0,
             exercise,
             source: String::new(),
             evidence: String::new(),
+            title: None,
+            try_it: None,
+            reflect: None,
+            cue_points: None,
+            leave_gap: None,
             listen_for: None,
             break_at: None,
             matches: [None; 2],
@@ -180,6 +210,18 @@ impl VideoClip {
 
     pub fn audio(&self) -> PathBuf {
         self.dir.0.join("audio.wav")
+    }
+
+    pub fn contact_sheet(&self) -> Option<Vec<u8>> {
+        let mut command = Command::new("ffmpeg");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x08000000);
+        let output = command.current_dir(&self.dir.0)
+            .args(["-nostdin", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgba",
+                "-video_size", "512x288", "-framerate", "15", "-i", "frames", "-vf",
+                "framestep=60,tile=2x3", "-frames:v", "1", "-f", "mjpeg", "pipe:1"])
+            .output().ok()?;
+        (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
     }
 
     pub fn fetch(id: &str, moment: u64) -> Result<Self> {

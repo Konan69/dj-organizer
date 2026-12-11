@@ -518,7 +518,7 @@ fn integrated_attempt_diagnostics_and_mix_to_set_roundtrip() -> Result<()> {
         notes: None,
     })?;
     let attempt_id = attempt.data["attempt"]["id"].as_i64().unwrap();
-    assert_eq!(attempt.data["diagnostics"]["rating"], "clash");
+    assert_eq!(attempt.data["diagnostics"]["rating"], "unrated");
     assert_eq!(attempt.data["event_count"], 5);
     let fetched = dispatch.dispatch(Action::GetAttempt { attempt_id })?;
     assert_eq!(fetched.data["events"].as_array().unwrap().len(), 5);

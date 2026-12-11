@@ -324,7 +324,7 @@ fn matches_noisy_excerpt_to_the_correct_library_track_and_offset() -> Result<()>
 }
 
 #[test]
-fn reports_low_clash_and_a_clean_bass_swap() {
+fn reports_low_overlap_without_grading_the_mix() {
     use backend::practice::{AttemptEvent, AttemptRating};
 
     let event = |bar: f64, deck, kind: &str, value| AttemptEvent {
@@ -348,21 +348,21 @@ fn reports_low_clash_and_a_clean_bass_swap() {
         event(13.0, 1, "stop", 0.0),
     ];
     let clash = analyze_attempt_events(&events, 120.0, 16);
-    assert_eq!(clash.rating, AttemptRating::Clash);
+    assert_eq!(clash.rating, AttemptRating::Unrated);
     assert!((clash.low_clash_bars - 4.0).abs() < 0.01);
     assert_eq!(
         clash.summary,
-        "Low clash on bars 5–8. Cut Deck 1 Low at bar 5."
+        "Both LOW controls were up around bars 5–8. Listen for the two kicks."
     );
-    assert_eq!(clash.entry_bar_offset, Some(0.0));
+    assert_eq!(clash.entry_bar_offset, None);
 
     events[4].value = 0.0;
     let mut clean = events.to_vec();
     clean.push(event(9.0, 2, "eq_low", 0.55));
     let landed = analyze_attempt_events(&clean, 120.0, 16);
-    assert_eq!(landed.rating, AttemptRating::Landed);
+    assert_eq!(landed.rating, AttemptRating::Unrated);
     assert_eq!(landed.low_clash_bars, 0.0);
-    assert_eq!(landed.summary, "Clean 16-bar swap.");
+    assert!(landed.summary.is_empty());
 }
 
 #[test]
@@ -602,8 +602,17 @@ fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Re
     let passage = fixture.wav("transition.wav", 3, 2, |t| {
         if (1.0..2.0).contains(&t) { 0.0 } else { (TAU * 440.0 * t).sin() * 0.5 }
     });
-    let lesson=lesson::build_lesson(&b,"saved_mix",170,None,None,None,Some((passage,164)))?;
-    assert_eq!(lesson.break_at, Some(165));
+    let source=lesson::inspect(&b,"saved_mix",170,Some((passage,164)))?;
+    assert_eq!(source.levels_dbfs[1], (165,-100));
+    let lesson=lesson::save(&b,"saved_mix",source,lesson::Plan {
+        exercise: backend::lessons::Exercise::Echo, title: "Hold the tail".into(),
+        guide: vec![backend::lessons::GuideStep {
+            title: "Start".into(), instruction: "Press PLAY on deck 1".into(), until: vec![backend::lessons::Signal::Hear1],
+        }],
+        pair: [a,c], listen_for: "Hear the gap.".into(), try_it: "Echo the last kick.".into(),
+        reflect: "Was there room for the new kick?".into(), cue_points: None, leave_gap: None,
+    })?;
+    assert_eq!(lesson.exercise, backend::lessons::Exercise::Echo);
     assert_eq!(lesson.matches,[Some(a),Some(c)]);
     assert_eq!(lesson.pair,Some([a,c]));
     assert_eq!(lesson.source,"La Noche → Click");

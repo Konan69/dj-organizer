@@ -133,7 +133,7 @@ fn rail(s: &State) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(text(&lesson.source).font(TextStyle::new(13.0, 650.0)).color(INK).truncate())
+                        .child(text(lesson.title.as_ref().unwrap_or(&lesson.source)).font(TextStyle::new(13.0, 650.0)).color(INK).truncate())
                         .child(
                             text(format!("{}   {}", clock(lesson.moment), name(lesson.exercise)))
                                 .font(TextStyle::new(11.5, 550.0))
@@ -233,7 +233,7 @@ pub(crate) fn view(s: &State) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(14.0)
-        .child(text(name(skill)).font(TextStyle::new(32.0, 730.0).tracking(-0.8)).color(INK).wrap())
+        .child(text(lesson.title.as_deref().unwrap_or(name(skill))).font(TextStyle::new(32.0, 730.0).tracking(-0.8)).color(INK).wrap())
         .child(
             text(lesson.listen_for.as_deref().unwrap_or(intro))
                 .font(TextStyle::new(15.0, 500.0))
@@ -262,7 +262,9 @@ pub(crate) fn view(s: &State) -> El {
     } else if g.error.is_none() {
         actions = actions.child(text("Finding cue points…").color(MUTED));
     }
-    copy = copy.child(actions);
+    copy = copy.child(actions.child(control("Ask agent", "sparkle", false, "lesson-ask", |s| {
+        crate::agent::open_with_prompt(s, "Can you walk me through this move?");
+    })));
     if lesson.video_id.is_some() {
         copy = copy.child(
             text(format!("{}    ·    {}", lesson.evidence, lesson.source))
@@ -315,7 +317,7 @@ pub(crate) fn view(s: &State) -> El {
         let from_video = lesson.video_id.is_some();
         let actual = lesson.matches.iter().zip(pair).filter(|(m, id)| **m == Some(*id)).count();
         let caption = if pair[0] == pair[1] && matches!(skill, Exercise::Bass | Exercise::Blend) {
-            "One track, two cue points"
+            "One track on both decks"
         } else if !from_video {
             if matches!(skill, Exercise::Loop | Exercise::Cue) { "Your practice track" } else { "Your practice tracks" }
         } else {
@@ -388,13 +390,11 @@ pub(crate) fn view(s: &State) -> El {
         let showing_demo = demo.is_some();
         let (snap, target, description) = demo.unwrap_or_else(|| {
             let snap = practise::current_snapshot(s);
-            let step = match skill {
-                Exercise::Cue | Exercise::Cut => Step::Listen,
-                _ => Step::Lead,
-            };
+            let step = g.start();
             let (target, _, hint) = instruction(s, &snap, step);
             (snap, target, hint)
         });
+        let description = if showing_demo { description } else { lesson.try_it.as_deref().unwrap_or(description) };
         let focus = if showing_demo { "Demo playback".to_string() } else { format!("Start here   /   {zone}") };
         stage = stage.child(
             row()
@@ -411,10 +411,10 @@ pub(crate) fn view(s: &State) -> El {
                 .child(controller(&snap, target, None)),
         );
         let mut practice = row().gap(8.0).center_y().flex_wrap();
-        if g.short.is_some() && skill != Exercise::Cue {
+        if lesson.guide.is_empty() && g.short.is_some() && skill != Exercise::Cue {
             practice = practice.child(control("Two-bar drill", "loop", false, "lesson-short", |s| prepare(s, true)));
         }
-        if skill == Exercise::Cut {
+        if lesson.guide.is_empty() && skill == Exercise::Cut {
             practice = practice.child(control(
                 if g.alternate { "Use a direct cut" } else { "Try a beat of silence" },
                 "transition",
@@ -439,9 +439,10 @@ fn deck_color(i: usize) -> Color {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Target {
+pub(super) enum Target {
     Play1,
     Play2,
+    Cue1,
     Cue2,
     Low,
     Fader1,
@@ -453,14 +454,36 @@ enum Target {
     Listen,
 }
 
-fn instruction(s: &State, snap: &LiveEngineSnapshot, step: Step) -> (Target, &'static str, &'static str) {
+pub(super) fn instruction<'a>(s: &'a State, snap: &LiveEngineSnapshot, step: Step) -> (Target, &'a str, &'a str) {
     use Target::*;
     let g = &s.learn.game;
     let [a, b] = &snap.decks;
     if matches!(step, Step::Listen | Step::Lead | Step::Launch) && !(0.05..0.95).contains(&snap.crossfader) {
         return (Cross, "Center the crossfader", "Keep both sides open so you can hear either track.");
     }
+    if snap.master_level <= 0.001 && step != Step::ListenBack {
+        return (Listen, "Bring up the master", "Start low and raise MASTER LEVEL until you can hear the music.");
+    }
     match step {
+        Step::Guided(i) => {
+            let stage = &g.lesson.as_ref().unwrap().guide[i];
+            let pending = stage.until.iter().copied()
+                .find(|signal| !met(*signal, snap, practise::beat_fx(s), None));
+            let target = match pending.unwrap_or(stage.until[0]) {
+                Signal::Hear1 | Signal::Play1 => Play1,
+                Signal::Hear2 | Signal::Play2 => Play2,
+                Signal::Cue1 => Cue1,
+                Signal::Cue2 => Cue2,
+                Signal::CrossLeft | Signal::CrossCenter | Signal::CrossRight => Cross,
+                Signal::Fader1Up | Signal::Fader1Down => Fader1,
+                Signal::Fader2Up | Signal::Fader2Down => Fader2,
+                Signal::Low1Cut | Signal::Low2Cut | Signal::Low1Center | Signal::Low2Center => Low,
+                Signal::TemposMatched => Sync,
+                Signal::Loop1In | Signal::Loop1Repeating | Signal::Loop1Off => Loop,
+                Signal::EchoOn | Signal::EchoOff => Effect,
+            };
+            (target, &stage.title, &stage.instruction)
+        }
         Step::Listen | Step::Launch if b.fader <= 0.05 => {
             (Fader2, "Bring up channel 2", "Raise the right channel fader so the track will be audible.")
         }
@@ -478,6 +501,7 @@ fn instruction(s: &State, snap: &LiveEngineSnapshot, step: Step) -> (Target, &'s
         }
         Step::Lead => (Play1, "Start the lead-in", "Press PLAY on the left deck. Find the pulse in the kick."),
         Step::LoopIn => (Loop, "Catch the start", "Press IN on the first beat of a bar. Count one, two, three, four."),
+        Step::LoopOut if a.loop_active => (Loop, "Hear it come around", "Listen to the start of the bar as it repeats."),
         Step::LoopOut => (Loop, "Close the loop", "Press OUT on the next one. Listen to the seam as the bar repeats."),
         Step::ExitLoop => {
             (Loop, "Let the track move on", "Press 4 BEAT / EXIT on the one. Listen for the music that follows.")
@@ -588,9 +612,9 @@ fn controller(snap: &LiveEngineSnapshot, target: Target, fx: Option<f32>) -> El 
             for j in 0..8 {
                 let px = center - 42.0 + (j % 4) as f32 * 22.0;
                 let py = 126.0 + (j / 4) as f32 * 17.0;
-                shape = shape.rounded_rect([px, py, 19.0, 14.0], 2.5, shade.alpha(if j == 0 { 0.55 } else { 0.16 }));
+                shape = shape.rounded_rect([px, py, 19.0, 14.0], 2.5, shade.alpha(if d.hot_cues[j].is_some() { 0.55 } else { 0.16 }));
             }
-            for (y, on) in [(102.0, !left && target == Target::Cue2), (140.0, target == play)] {
+            for (y, on) in [(102.0, target == if left { Target::Cue1 } else { Target::Cue2 }), (140.0, target == play)] {
                 shape = shape.fill(circle(x, y, 14.0), if on { ACCENT } else { dark }).stroke(
                     circle(x, y, 14.0),
                     1.5,
@@ -643,7 +667,7 @@ fn controller(snap: &LiveEngineSnapshot, target: Target, fx: Option<f32>) -> El 
     for (label, x, y, width, color) in [
         ("1", 72.0, 54.0, 26.0, deck_color(0)),
         ("2", 356.0, 54.0, 26.0, deck_color(1)),
-        ("CUE", 9.0, 94.0, 26.0, INK),
+        ("CUE", 9.0, 94.0, 26.0, if target == Target::Cue1 { BG } else { INK }),
         ("CUE", 290.0, 94.0, 26.0, if target == Target::Cue2 { BG } else { INK }),
         ("LOW", 186.0, 7.0, 36.0, SECONDARY),
         ("LOW", 230.0, 7.0, 36.0, SECONDARY),
@@ -664,6 +688,7 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
     let g = &s.learn.game;
     let Some(step) = g.step else { return el() };
     let (target, title, hint) = instruction(s, snap, step);
+    let hint = g.lesson.as_ref().and_then(|l| (step == Step::ListenBack).then_some(l.reflect.as_deref()).flatten()).unwrap_or(hint);
     let mut controls = row().gap(8.0).center_y().flex_wrap();
     if step == Step::ListenBack {
         if let Some(id) = g.take {
@@ -691,7 +716,8 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
         .child(text(title).font(TextStyle::new(25.0, 700.0).tracking(-0.5)).color(INK))
         .child(text(hint).font(TextStyle::new(16.0, 500.0)).color(SECONDARY).wrap())
         .child(controls);
-    let label = if g.drill { format!("{}   /   Short drill", name(g.exercise())) } else { name(g.exercise()).into() };
+    let lesson = g.lesson.as_ref().and_then(|l| l.title.as_deref()).unwrap_or(name(g.exercise()));
+    let label = if g.drill { format!("{lesson}   /   Short drill") } else { lesson.into() };
     col()
         .grow(1.0)
         .min_h(0.0)

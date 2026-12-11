@@ -87,15 +87,14 @@ impl Run {
             s.notice = Some("A track in this pair is unavailable.".into());
             return;
         }
-        open_pair_on_flx4(
+        if open_pair_on_flx4(
             s,
             a,
             Some(b),
             Some(pair.preset.clone()),
             pair.bars,
             pair.cues.map(Some),
-        );
-        if current_snapshot(s).decks.map(|d| d.track_id) == [Some(a), Some(b)] {
+        ) {
             if let Some(positions) = resume {
                 for deck in [Deck::One, Deck::Two] {
                     ensure_engine(s).seek(deck, positions[deck.index()]);

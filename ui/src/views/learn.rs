@@ -35,7 +35,7 @@ enum SelectedItem {
 pub(crate) struct LearnState {
     game: challenge::Challenge,
     lessons: Vec<backend::lessons::Lesson>,
-    generating: Option<(String,u64)>,
+    techniques: bool,
     images: HashMap<String,Option<rune::Image>>,
     video: video::Player,
     details: bool,
@@ -92,7 +92,9 @@ pub(crate) fn latest_attempt(s: &State) -> Option<&Attempt> {
 }
 
 pub(crate) fn selected_context(s: &State) -> Option<LearnContext> {
-    if !s.learn.game.study { return None; }
+    if !s.learn.game.study {
+        return challenge::context(s).map(LearnContext::Lesson);
+    }
     match s.learn.selected.as_ref()? {
         SelectedItem::Video(id) => {
             let video = s.learn.videos().iter().find(|v| v.video_id == *id)?;
@@ -110,6 +112,23 @@ pub(crate) fn selected_context(s: &State) -> Option<LearnContext> {
             Some(LearnContext::Take { id, pair, rating, summary })
         }
     }
+}
+
+pub(crate) fn generated(s: &mut State, key: String) {
+    s.request(Backend::lessons, move |s, result| {
+        let Ok(lessons) = result else { return };
+        let Some(lesson) = lessons.iter().find(|l| l.key == key).cloned() else { return };
+        s.learn.lessons = lessons;
+        if s.tab == Tab::Learn && s.learn.game.study
+            && s.learn.selected == lesson.video_id.clone().map(SelectedItem::Video)
+        {
+            s.learn.techniques = false;
+            s.agent.open = false;
+            challenge::choose(s, lesson);
+        } else {
+            s.notice = Some("Lesson saved in Learn.".into());
+        }
+    });
 }
 
 pub(crate) fn on_open(s: &mut State) {
@@ -219,6 +238,7 @@ fn ensure_selection(s: &mut State) {
 fn select_video(s: &mut State, video_id: &str) {
     s.learn.selected = Some(SelectedItem::Video(video_id.to_owned()));
     s.learn.details=false;
+    s.learn.techniques=false;
     if s.learn.game.study { video::cancel(s); }
     s.learn.takes = false;
     s.learn.confirm_remove = None;
@@ -401,11 +421,12 @@ fn break_down_mix(s: &mut State, video_id: String) {
                 Ok(segments) => {
                     refresh_queue(s);
                     let count = segments.len();
-                    s.learn.mix_decompositions.insert(video_id, segments);
+                    s.learn.mix_decompositions.insert(video_id.clone(), segments);
                     s.notice = Some(if count == 0 {
                         "No timestamped tracks found in chapters or notes.".into()
                     } else {
-                        format!("Found {count} tracks in this mix.")
+                        let matched = s.learn.mix_decompositions[&video_id].iter().filter(|s| s.matched_track_id.is_some()).count();
+                        format!("{count} timestamps   ·   {matched} library matches")
                     });
                 }
                 Err(error) => s.notice = Some(error),
@@ -739,9 +760,11 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
     let yt_pos = parse_position(&s.learn.video_position.text).unwrap_or(v.position);
     let seg_idx = segments.partition_point(|seg| seg.start_sec <= yt_pos as f64).saturating_sub(1);
     let cur_seg = segments.get(seg_idx).filter(|seg| seg.start_sec <= yt_pos as f64);
-    let next_seg = segments.get(seg_idx + 1);
+    let near_change = seg_idx > 0 && cur_seg.is_some_and(|seg| yt_pos as f64 - seg.start_sec <= 8.0);
+    let first = if near_change { seg_idx - 1 } else { seg_idx };
+    let next_seg = segments.get(first + 1);
 
-    let pair = cur_seg.zip(next_seg).and_then(|(a,b)| {
+    let pair = segments.get(first).zip(next_seg).and_then(|(a,b)| {
         Some((a.matched_track_id?, b.matched_track_id?, [a.match_offset_sec, b.match_offset_sec]))
     });
     let pair_bars = next_seg.and_then(|seg| seg.transition_bars).unwrap_or(16);
@@ -752,11 +775,12 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
     let vid_yt = vid.clone();
     let vid_rem = vid.clone();
     let confirming = s.learn.confirm_remove.as_deref() == Some(vid.as_str());
-    let lesson_id=vid.clone();
-    let working = s.learn.generating.as_ref().is_some_and(|(id,_)|id==&vid);
+    let working = s.agent.running;
     let mut hdr_actions = row().gap(6.0).center_y().flex_wrap()
-        .child(compact_btn(if working {"Building lesson…"} else {"Make a lesson"}, true, s.learn.generating.is_some(),
-            "make-lesson".into(),move |s|challenge::generate(s,lesson_id.clone(),yt_pos)))
+        .child(compact_btn(if working {"OpenCode is working…"} else {"Make a lesson"}, true, working,
+            "make-lesson".into(),move |s|challenge::generate(s,None)))
+        .child(control("Choose move", "list", s.learn.techniques, "choose-technique",
+            |s|s.learn.techniques = !s.learn.techniques))
         .child(control("Ask agent","sparkle",false,"learn-mix-ask-agent",move |s| {
             if let Some(clip)=s.learn.playback.as_mut() {clip.pause();}
             agent::open_with_prompt(s,&format!("What can I learn from the part around {}? Make me a drill.",clock(yt_pos)));
@@ -766,11 +790,11 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
             false,busy,"learn-breakdown".into(),move |s|break_down_mix(s,vid_break.clone())));
     }
     if !segments.is_empty() {
-        hdr_actions = hdr_actions.child(compact_btn("Send to set", false, busy, "learn-send-set".into(),
+        hdr_actions = hdr_actions.child(compact_btn("Send to set", false, busy || segments.iter().all(|s|s.matched_track_id.is_none()), "learn-send-set".into(),
             move |s| send_mix_to_set(s, vid_send.clone(), title_send.clone())));
         if let Some((a,b,cues)) = pair {
             hdr_actions = hdr_actions.child(control("Practice pair", "practise", false, "learn-open-flx4",
-                move |s| practise::open_pair_on_flx4(s, a, Some(b), pair_preset.clone(), pair_bars, cues)));
+                move |s| { practise::open_pair_on_flx4(s, a, Some(b), pair_preset.clone(), pair_bars, cues); }));
         }
     }
     let mut manage = row().center_y().gap(8.0).flex_wrap();
@@ -817,6 +841,16 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
             .child(control(if s.learn.details {"Close notes"} else {"Notes"},"notes",false,"video-details",|s|s.learn.details=!s.learn.details)));
     let mut study_hdr=col().px(20.0).py(18.0).gap(12.0).fill(rb_bg())
         .child(row().center_y().gap(20.0).child(video::watch(s,&vid,yt_pos, (width - 680.0).clamp(260.0, 448.0))).child(info));
+    if s.learn.techniques {
+        let mut choices = row().center_y().gap(8.0).flex_wrap()
+            .child(text(format!("Practice at {}", clock(yt_pos))).color(rb_sec()));
+        for (skill, label) in backend::lessons::Exercise::PATH.into_iter()
+            .zip(["Cue", "Loop", "Cut", "Blend", "Bass swap", "Echo out"]) {
+            choices = choices.child(compact_btn(label, false, working,
+                format!("make-{}", skill.key()), move |s| challenge::generate(s,Some(skill))));
+        }
+        study_hdr = study_hdr.child(choices);
+    }
     if let Some(duration) = v.duration.filter(|&d| d > 0) {
         let marks: Vec<_> = if segments.is_empty() {
             v.chapters.iter().map(|c| c.start).collect()
@@ -869,7 +903,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
             let matched_id = seg.matched_track_id;
             let transition = seg.transition_kind.clone();
             let lib_label = if matched_id.is_some() {
-                "In library"
+                if offset.is_some() { "Audio match" } else { "Title match" }
             } else {
                 "No match"
             };

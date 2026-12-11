@@ -204,6 +204,10 @@ fn capture_writes_48_khz_pcm_and_load_deck_decodes_it() {
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let (mut engine, mut mixer) = LiveDeckEngine::offline();
+    engine.start_capture();
+    mixer.render_stereo(&mut [0.0; 128]);
+    assert!(engine.stop_capture_to_wav(&path).is_err());
+    assert!(!path.exists());
     engine.load_pcm(Deck::One, TrackId::default(), tone(440.0, 4800), 120.0);
     engine.set_playing(Deck::One, true);
     engine.start_capture();

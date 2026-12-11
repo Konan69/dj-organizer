@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 actions.workspace = true
 backend.workspace = true
+base64 = "0.22"
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
