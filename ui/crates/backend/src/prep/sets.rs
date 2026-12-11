@@ -24,6 +24,15 @@ pub struct Draft {
     pub seed_track_id: Option<TrackId>,
     pub transitions: BTreeMap<String, Transition>,
     pub track_notes: BTreeMap<TrackId, String>,
+    pub sequences: Vec<Sequence>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sequence {
+    pub track_ids: Vec<TrackId>,
+    pub name: String,
+    pub notes: String,
 }
 
 impl Draft {
@@ -244,4 +253,27 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[test]
+fn notes_follow_the_original_tracks_when_the_set_is_reordered() -> Result<()> {
+    let backend = crate::Backend::open_in_memory()?;
+    let a = backend.register_audio_file("A.wav".as_ref())?;
+    let b = backend.register_audio_file("B.wav".as_ref())?;
+    let mut draft = backend.draft(None)?;
+    draft.track_ids = vec![a, b];
+    draft.track_notes.insert(a, "Loop the vocal".into());
+    draft.sequences.push(Sequence {
+        track_ids: draft.track_ids.clone(),
+        name: "Opening".into(),
+        notes: "Swap bass on the one".into(),
+    });
+    let mut saved = backend.save_draft(draft)?;
+    saved.track_ids.reverse();
+    backend.save_draft(saved)?;
+    let loaded = backend.draft(None)?;
+    assert_eq!(loaded.track_notes[&a], "Loop the vocal");
+    assert_eq!(loaded.sequences[0].track_ids, [a, b]);
+    assert_eq!(loaded.sequences[0].notes, "Swap bass on the one");
+    Ok(())
 }

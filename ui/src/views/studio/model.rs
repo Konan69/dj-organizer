@@ -80,7 +80,7 @@ fn cue_name(cue: &Cue) -> String {
 }
 
 #[derive(Clone)]
-pub(super) struct Clip {
+pub(crate) struct Clip {
     pub id: Id,
     pub lane: usize,
     pub name: String,
@@ -102,7 +102,7 @@ impl Clip {
 }
 
 #[derive(Clone)]
-pub(super) struct Transition {
+pub(crate) struct Transition {
     pub key: String,
     pub start: f64,
     pub end: f64,
@@ -114,13 +114,13 @@ pub(super) struct Transition {
 }
 
 #[derive(Default)]
-pub(super) struct Timeline {
+pub(crate) struct Timeline {
     pub clips: Vec<Clip>,
     pub transitions: Vec<Transition>,
     pub duration: f64,
 }
 
-pub(super) fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
@@ -129,7 +129,7 @@ pub(super) fn clock(seconds: f64) -> String {
     }
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     s: &State,
     draft: &Draft,
     analyses: &HashMap<Id, std::sync::Arc<Analysis>>,

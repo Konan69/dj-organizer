@@ -1,4 +1,4 @@
-mod model;
+pub(crate) mod model;
 mod paint;
 mod panel;
 mod playback;
@@ -23,10 +23,11 @@ use playback::Audition;
 #[derive(Default)]
 pub(crate) struct StudioState {
     draft: Option<Draft>,
-    analyses: Arc<HashMap<Id, Arc<Analysis>>>,
+    pub(crate) analyses: Arc<HashMap<Id, Arc<Analysis>>>,
     timeline: Arc<Timeline>,
     drawing: u64,
     selected: Option<String>,
+    pub(super) requested_sequence: Option<Vec<Id>>,
     notes: TextEdit,
     loading: bool,
     saving: bool,
@@ -140,6 +141,19 @@ pub(crate) fn on_open(s: &mut State) {
 fn complete_load(s: &mut State) {
     s.studio.loading = false;
     rebuild(s);
+    let d = &mut s.studio;
+    if let Some(ids) = d.requested_sequence.take()
+        && let Some(first) = d.timeline.clips.windows(ids.len())
+            .position(|clips| clips.iter().map(|c| c.id).eq(ids.iter().copied()))
+    {
+        let incoming = &d.timeline.transitions[first];
+        let outgoing = &d.timeline.transitions[first + ids.len() - 2];
+        let from = (incoming.start - 16.0 * incoming.beat).max(0.0);
+        let to = (outgoing.end + 16.0 * outgoing.beat).min(d.timeline.duration);
+        d.zoom = (d.timeline.duration / (to - from).max(1.0)).max(1.0);
+        d.set_from(from);
+        d.select(first, true);
+    }
     s.studio.reset_notes();
 }
 
@@ -154,6 +168,10 @@ pub(crate) fn invalidate_analyses(s: &mut State, tracks: &[Id]) {
     }
     if s.tab == Tab::Studio {
         on_open(s);
+    } else if s.tab == Tab::Set && super::set::draft(s).is_some_and(|draft| {
+        tracks.is_empty() || tracks.iter().any(|id| draft.track_ids.contains(id))
+    }) {
+        super::set::refresh_checks(s, false);
     }
 }
 

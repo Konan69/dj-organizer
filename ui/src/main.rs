@@ -972,7 +972,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.tab {
             Tab::Library => views::library::view(s, &k, &mut layer, cx.window_size().0),
-            Tab::Set => views::set::view(s, &k),
+            Tab::Set => views::set::view(s, &k, &mut layer),
             Tab::Studio => views::studio::view(s, &k),
             Tab::Practise | Tab::Perform => views::practise::view(s, &k),
             Tab::Learn => views::learn::view(s, &k),

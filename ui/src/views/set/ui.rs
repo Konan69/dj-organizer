@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
 use rune::{Align, Color, El, Key, ScrollSpec, TextStyle, col, el, oklch, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle, TextArea, TextInput};
+use rune_kit::{Select, SelectAppearance, Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle, TextArea, TextInput};
 
 use crate::kit::{Tone, chip, cover, icon, key_badge};
 use crate::{
     ACCENT, BG, CONTROL, INK, MUTED, RAISED, SECONDARY, SURFACE, State, WARN, keys, player,
 };
 
+use crate::views::studio::{self, model::{Timeline, clock}};
 use super::*;
 
 const LINE: Color = Color {
@@ -167,7 +168,7 @@ fn add_tracks_button(k: &Kit, label: &'static str, glyph: &'static str, enabled:
         .key("set-add-tracks")
 }
 
-pub(crate) fn view(s: &State, k: &Kit) -> El {
+pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(draft) = &s.set.draft else {
         let mut body = col().center().gap(12.0).child(
             text(if s.set.busy {
@@ -183,6 +184,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         return body;
     };
     let ready = !s.set.busy && !s.set.save_failed;
+    let timeline = studio::model::build(s, draft, &s.studio.analyses);
     let mut head = row()
         .items_end()
         .gap(12.0)
@@ -201,7 +203,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                         .truncate(),
                 )
                 .child(
-                    small(k, metadata(s, draft))
+                    small(k, metadata(s, draft, &timeline))
                         .font(TextStyle::new(13.0, 400.0).lh(18.85).features("'tnum' 1")),
                 ),
         )
@@ -259,7 +261,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         );
     }
     if let Some(dialog) = s.set.overlay {
-        main = main.child(overlay(s, k, draft, dialog));
+        main = main.child(overlay(s, k, draft, dialog, layer));
     }
     let scrollbar = ScrollBarStyle::native(oklch(0.415, 0.004, 100.0), oklch(0.48, 0.004, 100.0))
         .webkit_parts(12.0, 3.0, 0.0)
@@ -285,10 +287,19 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
                 .child(add_tracks_button(k, "Browse library", "library", ready)),
         );
     }
+    if !draft.track_ids.is_empty() || !draft.sequences.is_empty() {
+        if timeline.clips.len() == draft.track_ids.len() {
+            order = order.child(flow(s, k, &timeline).ml(12.0));
+        }
+        order = order.child(sequences(s, k, draft).ml(12.0));
+        order = order.child(heading("Track order").ml(12.0).mt(16.0).mb(8.0));
+    }
     for (index, &id) in draft.track_ids.iter().enumerate() {
         order = order.child(track_row(s, k, draft, index, id));
         if let Some(&to) = draft.track_ids.get(index + 1) {
-            order = order.child(connector(s, k, draft, id, to));
+            let handoff = timeline.transitions.get(index)
+                .filter(|tr| tr.key == format!("{id}:{to}"));
+            order = order.child(connector(s, k, draft, id, to, handoff));
         }
     }
     main = main.child(
@@ -309,25 +320,188 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .child(panel(s, k, draft, scrollbar))
 }
 
-fn metadata(s: &State, draft: &Draft) -> String {
+fn flow(s: &State, k: &Kit, timeline: &Timeline) -> El {
+    let duration = timeline.duration;
+    let mut chart = col().gap(4.0).key("set-flow").mb(18.0)
+        .on_layout(|s: &mut State, rect| s.set.flow_width = rect[2]);
+    if duration <= 0.0 {
+        return chart;
+    }
+    let mut ruler = row().justify_between().mb(4.0);
+    for i in 0..=4 {
+        ruler = ruler.child(small(k, clock(duration * i as f64 / 4.0)));
+    }
+    chart = chart.child(row().center_y().justify_between()
+        .child(heading("Set flow"))
+        .child(action(k, "Open Studio", "set-flow-studio", !s.set.busy, |s| {
+            s.player.pause();
+            crate::switch_tab(s, crate::Tab::Studio);
+        })))
+        .child(ruler);
+    for lane in 0..timeline.clips.len().min(2) {
+        let mut strip = row().h(68.0).fill(SURFACE).radius(6.0).clip_rounded(6.0);
+        let mut end = 0.0;
+        for (index, clip) in timeline.clips.iter().enumerate().filter(|(_, c)| c.lane == lane) {
+            let id = clip.id;
+            let length = clip.end - clip.start;
+            let offset = clip.source_start;
+            let tint = if lane == 0 { oklch(0.81, 0.12, 219.0) } else { oklch(0.81, 0.14, 53.0) };
+            if clip.start > end {
+                strip = strip.child(el().grow((clip.start - end) as f32));
+            }
+            let width = (length / duration) as f32 * s.set.flow_width;
+            let tempo = format!("{} BPM", format_bpm(clip.bpm));
+            let caption = if timeline.clips.len() > 8 || width < 78.0 { (index + 1).to_string() } else { clip.name.clone() };
+            let mut bar = col().grow(length as f32).min_w(0.0).clip_soft(0.0)
+                .fill(tint.alpha(0.10)).hover_fill(tint.alpha(0.2))
+                .child(row().px(6.0).h(26.0).center_y().gap(6.0)
+                    .children((width >= 28.0).then(|| text(caption).font(TextStyle::new(12.5, 650.0)).color(INK).truncate()))
+                    .children((width >= 150.0).then(|| small(k, &tempo).color(tint))));
+            if let Some(audio) = s.studio.analyses.get(&id).filter(|a| a.bands.is_some()).cloned() {
+                bar = bar.child(rune::canvas_with(move |[w, h], _| {
+                    let bands = audio.bands.as_ref().unwrap();
+                    let mut wave = rune::Shape::new().view_box(w, h);
+                    let n = bands.low.len().min(bands.mid.len()).min(bands.high.len());
+                    for x in 0..w as usize {
+                        let at = |x: usize| ((offset + length * x as f64 / f64::from(w)) * bands.rate) as usize;
+                        let start = at(x);
+                        let stop = at(x + 1).max(start + 1).min(n);
+                        if start >= stop { continue; }
+                        let level = (start..stop).map(|i| bands.low[i].max(bands.mid[i]).max(bands.high[i]))
+                            .sum::<f32>() / (stop - start) as f32;
+                        let amp = level * h / 200.0;
+                        wave = wave.rect([x as f32, h * 0.5 - amp, 1.0, 2.0 * amp], tint);
+                    }
+                    wave
+                }).w_full().h(38.0));
+            }
+            strip = strip.child(crate::clickable(
+                bar.help(format!("{} · {} · {tempo}", clock(clip.start), clip.name)),
+                format!("Track notes for {}", clip.name), format!("flow-track-{id}"),
+                move |s| open_track(s, id),
+            ));
+            end = clip.end;
+        }
+        chart = chart.child(strip.child(el().grow((duration - end).max(0.0) as f32)));
+    }
+    chart
+}
+
+fn sequences(s: &State, k: &Kit, draft: &Draft) -> El {
+    let mut list = col().gap(6.0).pb(12.0).border_sides([0.0, 0.0, 1.0, 0.0], LINE)
+        .child(row().center_y().justify_between()
+            .child(heading("Sequences"))
+            .child(action(k, "+ New sequence", "set-new-sequence", !s.set.save_failed && draft.track_ids.len() >= 2, |s| {
+                s.set.range = [0, s.set.draft.as_ref().unwrap().track_ids.len() - 1];
+                s.set.range_menu = None;
+                s.set.sequence_name = TextEdit::default();
+                s.set.field = TextEdit::default();
+                s.set.overlay = Some(Overlay::Sequence(None));
+            })));
+    for (index, seq) in draft.sequences.iter().enumerate() {
+        let names = seq.track_ids.iter().map(|&id| title(track(s, id))).collect::<Vec<_>>().join(" → ");
+        let mut covers = row().gap(3.0);
+        for &id in seq.track_ids.iter().take(3) {
+            covers = covers.child(cover(s, id, 36.0));
+        }
+        let in_order = draft.track_ids.windows(seq.track_ids.len()).any(|ids| ids == seq.track_ids);
+        let mut item = row().center_y().gap(12.0).padding(10.0).fill(SURFACE).radius(6.0);
+        item = item.child(crate::clickable(
+            row().grow(1.0).min_w(0.0).center_y().gap(12.0).hover_fill(RAISED)
+                .child(covers)
+                .child(col().grow(1.0).min_w(0.0).gap(3.0)
+                    .child(text(&seq.name).font(TextStyle::new(14.0, 650.0)).color(INK).truncate())
+                    .child(small(k, names).truncate())
+                    .children((!seq.notes.is_empty()).then(|| small(k, &seq.notes).color(SECONDARY).max_lines(2))))
+                .child(icon("notes", 16.0, SECONDARY)),
+            format!("Edit {}", seq.name), format!("set-sequence-{index}"), move |s| {
+                let seq = &s.set.draft.as_ref().unwrap().sequences[index];
+                s.set.sequence_name = TextEdit::new(&seq.name);
+                s.set.field = TextEdit::new(&seq.notes);
+                s.set.overlay = Some(Overlay::Sequence(Some(index)));
+            }));
+        if in_order {
+            let run = seq.track_ids.clone();
+            item = item.child(action(k, "Open in Studio", format!("sequence-studio-{index}"), !s.set.busy,
+                move |s| {
+                    s.player.pause();
+                    s.studio.requested_sequence = Some(run.clone());
+                    crate::switch_tab(s, crate::Tab::Studio);
+                }));
+        } else {
+            item = item.child(small(k, "Order changed"));
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+fn sequence_editor(s: &State, k: &Kit, draft: &Draft, index: Option<usize>, layer: &mut Vec<El>) -> El {
+    let ready = !s.set.busy && !s.set.save_failed;
+    let mut form = col().gap(10.0);
+    if let Some(seq) = index.and_then(|i| draft.sequences.get(i)) {
+        form = form.child(small(k, seq.track_ids.iter().map(|&id| title(track(s, id))).collect::<Vec<_>>().join(" → ")).wrap().max_lines(3));
+    } else {
+        let labels = draft.track_ids.iter().enumerate().map(|(i, &id)| format!("{}   {}", i+1, title(track(s, id)))).collect::<Vec<_>>();
+        let mut range = row().center_y().gap(10.0).flex_wrap();
+        for (side, label) in ["From", "Through"].into_iter().enumerate() {
+            let choices = labels.iter().map(String::as_str).collect::<Vec<_>>();
+            let options = labels.clone();
+            range = range.child(small(k, label)).child(
+                Select::new(if side == 0 { "sequence-start" } else { "sequence-end" }, &choices)
+                    .label(label).appearance(SelectAppearance::Field).width(210.0)
+                    .current(choices.get(s.set.range[side]).copied())
+                    .open(s.set.range_menu == Some(side))
+                    .on_toggle(move |s: &mut State| s.set.range_menu = (s.set.range_menu != Some(side)).then_some(side))
+                    .on_close(|s: &mut State| s.set.range_menu = None)
+                    .on_choose(move |s: &mut State, value, _| {
+                        s.set.range_menu = None;
+                        if let Some(i) = options.iter().position(|label| label == value) {
+                            s.set.range[side] = i;
+                        }
+                    }).build(k, layer));
+        }
+        form = form.child(range);
+    }
+    let [start, end] = s.set.range;
+    let valid = index.is_some() || (start < end && end < draft.track_ids.len());
+    let mut buttons = row().gap(8.0).justify_end().center_y();
+    if !valid {
+        buttons = buttons.child(small(k, "Choose at least two tracks in order."));
+    }
+    if let Some(i) = index {
+        buttons = buttons.child(action(k, "Remove sequence", "sequence-remove", ready, move |s| {
+            s.set.overlay = None;
+            edit(s, |d| { d.sequences.remove(i); });
+        }));
+    }
+    form.child(TextInput::new(&s.set.sequence_name).label("Sequence name").placeholder("Sequence name")
+        .width(None).read_only(!ready).on_edit(|s: &mut State| &mut s.set.sequence_name).build(k).key("sequence-name"))
+        .child(TextArea::new(&s.set.field).label("Sequence notes").placeholder("Sequence notes")
+            .width(None).rows(2).read_only(!ready).on_edit(|s: &mut State| &mut s.set.field).build(k).key("sequence-notes"))
+        .child(buttons.child(action(k, "Save sequence", "sequence-save", ready && valid && !s.set.sequence_name.text.trim().is_empty(), move |s| {
+            let name = s.set.sequence_name.text.trim().to_owned();
+            let notes = s.set.field.text.trim().to_owned();
+            s.set.overlay = None;
+            edit(s, |draft| {
+                if let Some(i) = index {
+                    draft.sequences[i].name = name;
+                    draft.sequences[i].notes = notes;
+                } else {
+                    draft.sequences.push(Sequence { track_ids: draft.track_ids[start..=end].to_vec(), name, notes });
+                }
+            });
+        })))
+}
+
+fn metadata(s: &State, draft: &Draft, timeline: &Timeline) -> String {
     let n = draft.track_ids.len();
     if n == 0 {
         return "No tracks yet".into();
     }
-    let duration: f64 = draft
-        .track_ids
-        .iter()
-        .filter_map(|&id| track(s, id)?.duration)
-        .sum();
     let mut info = format!("{n} {}", if n == 1 { "track" } else { "tracks" });
-    if duration > 0.0 {
-        let hours = (duration / 3600.0) as u64;
-        let minutes = ((duration % 3600.0) / 60.0).round() as u64;
-        if hours == 0 {
-            info.push_str(&format!(" · {minutes} min"));
-        } else {
-            info.push_str(&format!(" · {hours}h {minutes}m"));
-        }
+    if timeline.duration > 0.0 && timeline.clips.len() == n {
+        info.push_str(&format!(" · {} mix", clock(timeline.duration)));
     }
     let bpms = draft
         .track_ids
@@ -504,19 +678,18 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
             .w(48.0),
         )
         .child(
-            Button::new(format!("More for {}", title(entry)))
+            Button::new(format!("Note and options for {}", title(entry)))
                 .variant(ButtonVariant::Ghost)
-                .label_with(|_, _| icon("more", 18.0, SECONDARY))
+                .label_with(|font, _| row().center_y().gap(6.0).child(icon("notes", 15.0, SECONDARY)).child(text("Note").font(font).color(SECONDARY)))
                 .on_press(move |s: &mut State| open_track(s, id))
                 .build(k)
                 .key(format!("set-more-{id}"))
-                .size(34.0, 34.0)
-                .px(0.0)
-                .group_opacity(0.0, 1.0),
+                .size(68.0, 34.0)
+                .px(0.0),
         )
 }
 
-fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
+fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id, handoff: Option<&studio::model::Transition>) -> El {
     let prep = draft.transitions.get(&format!("{from}:{to}"));
     let from_key = key(s, from);
     let to_key = key(s, to);
@@ -544,21 +717,10 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
     if let Some(tempo) = tempo(bpm(s, from), bpm(s, to)) {
         line = line.child(tempo);
     }
-    let plan = prep.and_then(|p| {
-        if let Some(bars) = p.bars {
-            let name = p.preset.unwrap_or(Preset::Custom).label();
-            Some(format!(
-                "{name} · {bars} {}",
-                if bars == 1 { "bar" } else { "bars" }
-            ))
-        } else if p.mix_out.is_some() || p.mix_in.is_some() {
-            Some("Mix points".into())
-        } else {
-            None
-        }
-    });
-    if let Some(plan) = plan {
-        line = line.child(small(k, plan));
+    if let Some(tr) = handoff {
+        let bars = tr.prep.bars();
+        let label = tr.prep.preset.unwrap_or(Preset::Crossfade).label();
+        line = line.child(small(k, format!("{}   {label} · {bars} {}", clock(tr.start), if bars == 1 { "bar" } else { "bars" })).truncate());
     }
     let rehearsal = prep.map_or(Rehearsal::NotTried, Transition::rehearsal);
     let mark = match rehearsal {
@@ -575,13 +737,13 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
     );
     if let Some(note) = prep.map(|p| p.notes.trim()).filter(|note| !note.is_empty()) {
         line = line.child(
-            icon("notes", 15.0, MUTED)
+            small(k, note).truncate()
                 .help(note)
                 .label(format!("Note: {note}")),
         );
     }
     line.child(el().grow(1.0))
-        .child(icon("chevronRight", 16.0, SECONDARY).group_opacity(0.0, 1.0))
+        .child(icon("chevronRight", 16.0, SECONDARY))
 }
 
 fn field(s: &State, k: &Kit, id: &'static str, label: &'static str) -> El {
@@ -595,7 +757,7 @@ fn field(s: &State, k: &Kit, id: &'static str, label: &'static str) -> El {
         .key(id)
 }
 
-fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
+fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay, layer: &mut Vec<El>) -> El {
     let ready = !s.set.busy && !s.set.save_failed;
     let (label, content) = match dialog {
         Overlay::Tracks => {
@@ -645,6 +807,7 @@ fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
                     .child(col().h(188.0).scroll(ScrollSpec::default()).child(results)),
             )
         }
+        Overlay::Sequence(index) => ("Sequence", sequence_editor(s, k, draft, index, layer)),
         Overlay::Track(id) => {
             let index = draft.track_ids.iter().position(|&track| track == id);
             (
@@ -662,7 +825,8 @@ fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay) -> El {
                                 "set-save-track-note",
                                 ready,
                                 move |s| {
-                                    let note = s.set.field.text.clone();
+                                    let note = s.set.field.text.trim().to_owned();
+                                    s.set.overlay = None;
                                     edit(s, |draft| {
                                         if note.is_empty() {
                                             draft.track_notes.remove(&id);
@@ -1048,17 +1212,13 @@ fn panel(s: &State, k: &Kit, draft: &Draft, scrollbar: ScrollBarStyle) -> El {
 }
 
 fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
-    let mut panel = col().gap(12.0).child(
-        row().center_y().gap(5.0).child(heading("Up next")).child(
-            row().shrink().gap(4.0).child(small(k, "after")).child(
-                text(title(track(s, seed)))
-                    .font(TextStyle::new(13.0, 550.0).lh(18.85))
-                    .color(SECONDARY)
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-        ),
-    );
+    let mut panel = col().gap(12.0)
+        .child(heading("Next track"))
+        .child(row().center_y().gap(10.0)
+            .child(cover(s, seed, 36.0))
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(small(k, "Mixing out of"))
+                .child(text(title(track(s, seed))).font(TextStyle::new(14.0, 650.0)).color(INK).truncate())));
     let mut filters = row().gap(2.0).padding(3.0).radius(8.0).fill(RAISED);
     for (priority, label, key) in [
         (Priority::Balanced, "Balanced", "set-priority-balanced"),

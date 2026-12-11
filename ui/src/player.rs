@@ -838,8 +838,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
 
     let queue_width = (width * 0.27).clamp(280.0, 400.0);
     let stage_width = width - queue_width;
-    let inset = (stage_width * 0.05).clamp(24.0, 64.0);
-    let cover_size = (stage_width * 0.36).min(height * 0.40).clamp(160.0, 440.0);
+    let inset = (stage_width * 0.04).clamp(24.0, 48.0);
     let mut header_actions = row().center_y().gap(8.0).flex_wrap();
     if let Some(id) = current_id {
         let in_set = set::contains_track(s, id);
@@ -871,7 +870,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
         }
     }
 
-    let top_bar = row()
+    let mut top_bar = row()
         .h(64.0)
         .px(inset)
         .center_y()
@@ -879,7 +878,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
         .child(clickable(
             el().size(32.0, 32.0)
                 .radius(16.0)
-                .fill(CONTROL)
+                .fill(Color::BLACK.alpha(0.52))
                 .hover_fill(RAISED)
                 .center()
                 .child(kit::icon("collapse", 20.0, INK)),
@@ -888,17 +887,6 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
             |s| s.player.expanded = false,
         ))
         .child(text("Now playing").font(TextStyle::new(16.0, 650.0)).color(INK));
-
-    let big_cover = el()
-        .size(cover_size, cover_size)
-        .radius(10.0)
-        .shadow(8.0, 26.0, Color::BLACK.alpha(0.33))
-        .clip_rounded(10.0)
-        .child(match current_id {
-            Some(id) => kit::cover(s, id, cover_size),
-            None => el().w_full().h_full().fill(RAISED).center()
-                .child(kit::icon("logo", 48.0, MUTED)),
-        });
 
     let meta_row = row()
         .center_y()
@@ -910,52 +898,22 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
         )
         .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), false));
 
-    let title = track.map_or("Pick a track to start listening", |t| t.name());
-    let mut title_font = TextStyle::new((stage_width * 0.04).clamp(24.0, 46.0), 750.0).tracking(-0.8);
-    if rune::text::measure(title, &[], title_font, None).0 > 2.0 * (stage_width - cover_size - 2.8 * inset) {
-        title_font = TextStyle::new(24.0, 700.0).tracking(-0.4);
+    if !idle {
+        top_bar = top_bar.child(el().grow(1.0)).child(meta_row);
     }
-    let hero = row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(inset * 0.8)
-        .child(big_cover)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(10.0)
-                .child(
-                    text(title)
-                        .font(title_font)
-                        .color(INK)
-                        .w_full()
-                        .wrap_anywhere().max_lines(4),
-                )
-                .children(
-                    track
-                        .and_then(|t| {
-                            t.artist
-                                .as_deref()
-                                .filter(|a| !a.trim().is_empty())
-                                .or_else(|| (!t.folder.is_empty()).then_some(t.folder.as_str()))
-                        })
-                        .or_else(|| {
-                            track.is_none().then_some(
-                                "Double-click any track in Library or pick one in Up Next",
-                            )
-                        })
-                        .map(|subtitle| {
-                            text(subtitle)
-                                .font(TextStyle::new(18.0, 500.0))
-                                .color(SECONDARY)
-                                .w_full().wrap_anywhere().max_lines(2)
-                        }),
-                )
-                .children(current_id.map(|_| meta_row.mt(10.0)))
-                .children(current_id.map(|_| header_actions.mt(14.0))),
-        );
+    let title = track.map_or("Choose a track", |t| t.name());
+    let mut title_font = TextStyle::new((stage_width * 0.066).clamp(32.0, 76.0), 760.0).tracking(-1.4);
+    if rune::text::measure(title, &[], title_font, None).0 > stage_width - 2.0 * inset {
+        title_font = TextStyle::new((stage_width * 0.034).clamp(24.0, 42.0), 700.0).tracking(-0.6);
+    }
+    let hero = col().w_full().gap(6.0)
+        .child(text(title).font(title_font).color(INK).w_full().wrap_anywhere().max_lines(4))
+        .child(row().center_y().gap(16.0)
+            .child(text(track.map_or("Play a song from Up next", |t| {
+                t.artist.as_deref().filter(|a| !a.is_empty()).unwrap_or(&t.folder)
+            })).font(TextStyle::new(17.0, 550.0)).color(INK.alpha(0.85))
+                .grow(1.0).min_w(0.0).wrap_anywhere().max_lines(2))
+            .children(current_id.map(|_| header_actions)));
 
     let wave_width = (stage_width - 2.0 * inset).max(0.0);
     let big_rgb = analysis
@@ -1042,21 +1000,25 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
         if a.cues.is_empty() {
             return None;
         }
-        let mut r = row().gap(8.0).center_y().flex_wrap();
-        for (idx, cue) in a.cues.iter().take(8).enumerate() {
+        let cues = &a.cues[..a.cues.len().min(8)];
+        let position = |cue: &Cue| (cue.time / duration.max(1.0)) as f32 * wave_width;
+        let spaced = cues.windows(2).all(|pair| position(&pair[1]) - position(&pair[0]) >= 80.0)
+            && position(cues.last()?) + 76.0 <= wave_width;
+        let mut r = if spaced { row().w_full().h(24.0) } else { row().flex_wrap().gap(8.0) };
+        for (idx, cue) in cues.iter().enumerate() {
             let target = cue.time;
             let label = cue_slot_label(cue, idx);
             let is_hot = cue.kind == CueKind::Hot;
+            let marker = if spaced { row().absolute(position(cue), 0.0).w(76.0) } else { row().max_w(144.0) };
             r = r.child(clickable(
-                row()
-                    .h(26.0)
-                    .px(10.0)
+                marker.h(24.0)
+                    .help(label.clone())
+                    .px(7.0)
                     .center_y()
-                    .radius(6.0)
-                    .fill(if is_hot { ACCENT.alpha(0.16) } else { RAISED })
+                    .border_sides([0.0, 0.0, 0.0, 2.0], if is_hot { ACCENT } else { SECONDARY })
                     .hover_fill(CONTROL)
                     .child(
-                        text(label).max_w(144.0).truncate()
+                        text(label).truncate()
                             .font(TextStyle::new(11.5, 600.0).features("'tnum' 1"))
                             .color(if is_hot { INK } else { SECONDARY }),
                     ),
@@ -1178,26 +1140,35 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
                 .child(big_volume),
         );
 
-    let tint = current_id.and_then(|id| s.covers.accent(id)).unwrap_or(BG);
-    let left_stage = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .radial_gradient(
-            [0.2, 0.18],
-            [stage_width * 0.91, height * 0.78],
-            [(0.0, tint.alpha(0.25)), (1.0, tint.alpha(0.0))],
-        )
-        .child(top_bar)
+    let mut left_stage = col().grow(1.0).min_w(0.0).fill(BG);
+    if let Some(id) = current_id {
+        let art_height = (height * 0.76).max(220.0);
+        let side = stage_width.max(art_height);
+        left_stage = left_stage.child(
+            el().absolute(0.0, 0.0).w_full().h(art_height)
+                .clip_soft(0.0).hover_passes_below().a11y_hidden()
+                .child(kit::cover(s, id, side).absolute((stage_width-side)*0.5, (art_height-side)*0.38).radius(0.0))
+                .child(el().absolute(0.0, 0.0).w_full().h_full()
+                    .linear_gradient(std::f32::consts::PI, [
+                        (0.0, Color::BLACK.alpha(0.78)),
+                        (0.18, Color::BLACK.alpha(if height < 650.0 { 0.65 } else { 0.12 })),
+                        (0.46, Color::BLACK.alpha(if height < 650.0 { 0.75 } else { 0.10 })),
+                        (0.72, Color::BLACK.alpha(0.80)),
+                        (1.0, BG),
+                    ]))
+        );
+    }
+    let left_stage = left_stage.child(top_bar)
         .child(col()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .px(inset)
-            .pb(if height < 560.0 { 12.0 } else { inset })
-            .gap(if height < 560.0 { 8.0 } else { 16.0 })
-            .child(col().grow(1.0).justify_center().child(hero))
+            .pb(14.0)
+            .gap(if height < 560.0 { 8.0 } else { 12.0 })
+            .child(col().grow(1.0).justify_end().pb(12.0).child(hero))
             .children(cues_row)
-            .child(col().w_full().gap(8.0).child(wave_box).child(time_row))
+            .child(col().w_full().gap(6.0).child(wave_box).child(time_row))
             .child(transport_bar));
 
     let queue_row = |id: Id, key: String, removable: Option<usize>| {
@@ -1213,13 +1184,13 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
         let bpm = keys::bpm(f.and_then(|f| f.bpm));
         let mut r = row()
             .w_full()
-            .h(52.0)
+            .h(60.0)
             .px(10.0)
             .gap(10.0)
             .center_y()
             .radius(8.0)
             .hover_fill(CONTROL.alpha(0.75))
-            .child(kit::cover(s, id, 36.0))
+            .child(kit::cover(s, id, 44.0))
             .child(
                 col()
                     .grow(1.0)
@@ -1294,7 +1265,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
                 .font(TextStyle::new(12.0, 650.0)).color(MUTED),
         );
     }
-    let upcoming = s.library.upcoming_tracks(current_id, 14, data);
+    let upcoming = s.library.upcoming_tracks(current_id, (height / 64.0).ceil() as usize + 1, data);
     if upcoming.is_empty() {
         queue_list = queue_list.child(
             text("End of list")
@@ -1340,6 +1311,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
     Some(
         row()
             .key("expanded-player")
+            .modal(false, |s: &mut State| s.player.expanded = false)
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
