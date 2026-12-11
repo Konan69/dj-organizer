@@ -496,7 +496,7 @@ pub(crate) fn refresh_attempts(s: &mut State) {
         |s, result| {
             s.practise.attempts_loading = false;
             if let Ok(attempts) = result {
-                s.practise.attempts = attempts;
+                s.practise.attempts = attempts.into_iter().filter(|a| a.ended_at.is_some()).collect();
             }
         },
     );
@@ -713,7 +713,7 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
     let Some(data) = &s.data else {
         return Vec::new();
     };
-    if s.tab == Tab::Perform {
+    if deck_tab(s) == Tab::Perform {
         if let Some(draft) = set::draft(s).filter(|d| !d.track_ids.is_empty()) {
             return draft.track_ids.clone();
         }

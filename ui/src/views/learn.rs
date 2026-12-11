@@ -152,7 +152,7 @@ pub(crate) fn refresh_attempts(s: &mut State) {
         |s, result| {
             s.learn.attempts_loading = false;
             if let Ok(attempts) = result {
-                s.learn.attempts = attempts;
+                s.learn.attempts = attempts.into_iter().filter(|a| a.ended_at.is_some()).collect();
                 ensure_selection(s);
                 sync_selected_take_notes(s);
             }
