@@ -34,6 +34,7 @@ fn commit(s: &mut State, mut edits: Vec<PlaylistChange>, undo: bool, message: St
     s.library.picker = None;
     s.request(move |db| {
         db.edit_playlists(&edits)?;
+        edits.retain(|edit| edit.before != edit.after);
         for edit in &mut edits {
             std::mem::swap(&mut edit.before, &mut edit.after);
         }
@@ -76,7 +77,7 @@ pub(super) fn transfer(s: &mut State, ids: &[Id], from: Option<Id>, targets: &[I
         } else {
             after.retain(|id| !ids.contains(id));
         }
-        if after != p.track_ids {
+        if after != p.track_ids || (from.is_some() && targets.contains(&p.id)) {
             edits.push(PlaylistChange { playlist: Some(p.id), before: p.track_ids.clone(), after });
         }
     }
@@ -116,9 +117,9 @@ pub(super) fn draggable(s: &State, mut view: El, item: Item, title: &str) -> El 
     let grid = matches!(item, Item::Track(_)) && s.library.mode == Mode::Grid;
     let source = editable(s);
     let manual = source.is_some() && s.library.table.sort() == Some(("order", SortDir::Ascending));
-    let selected = matches!(item, Item::Track(_)) && s.library.table.is_selected(&item.id().to_string());
-    let count = s.library.table.selected_len();
-    if s.library.dragging == Some(item) {
+    let selected = matches!(item, Item::Track(_)) && s.library.is_selected(&item.id().to_string());
+    let count = s.library.table.selected_len() + s.library.grid_selection.len();
+    if s.library.dragging == Some(item) || selected {
         view = view.fill(ACCENT.alpha(0.18));
     }
     if let Some((target, mark)) = s.library.drop_mark && target == item {
@@ -141,8 +142,8 @@ pub(super) fn draggable(s: &State, mut view: El, item: Item, title: &str) -> El 
     let below = move |p: rune::PointerEvent| if grid { p.x >= p.w * 0.5 } else { p.y >= p.h * 0.5 };
     if let Item::Track(id) = item {
         view = view.on_secondary_press(move |s: &mut State, point, _| {
-            if !s.library.table.is_selected(&id.to_string()) {
-                s.library.table.clear_selection();
+            if !s.library.is_selected(&id.to_string()) {
+                s.library.clear_selection();
                 s.library.table.select(id.to_string());
             }
             s.library.picker = None;
@@ -155,7 +156,7 @@ pub(super) fn draggable(s: &State, mut view: El, item: Item, title: &str) -> El 
         .drag_preview_label(if selected && count > 1 { format!("{count} tracks") } else { title.into() })
         .accepts_payload(move |s: &State, payload| !s.library.busy && match (payload.downcast_ref::<Item>(), item) {
             (Some(Item::Track(id)), Item::Track(target)) => manual && *id != target &&
-                !(selected && s.library.table.is_selected(&id.to_string())),
+                !(selected && s.library.is_selected(&id.to_string())),
             (Some(Item::Track(_)), Item::Playlist(id)) => source != Some(id),
             (Some(Item::Playlist(id)), Item::Playlist(target)) => *id != target,
             _ => false,
@@ -172,7 +173,7 @@ pub(super) fn draggable(s: &State, mut view: El, item: Item, title: &str) -> El 
             });
         })
         .on_payload_drop_as(move |s: &mut State, dragged: &Item, point, tx| {
-            let ids = if matches!(dragged, Item::Track(_)) && s.library.table.is_selected(&dragged.id().to_string()) {
+            let ids = if matches!(dragged, Item::Track(_)) && s.library.is_selected(&dragged.id().to_string()) {
                 s.library.selected()
             } else { vec![dragged.id()] };
             match (*dragged, item) {

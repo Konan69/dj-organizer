@@ -76,6 +76,7 @@ pub struct Library {
     playlist_query: TextEdit,
     destination: TextEdit,
     table: TableState,
+    grid_selection: HashSet<String>,
     mode: Mode,
     grid_columns: usize,
     sort_open: bool,
@@ -104,6 +105,7 @@ impl Default for Library {
             playlist_query: TextEdit::default(),
             destination: TextEdit::default(),
             table,
+            grid_selection: HashSet::new(),
             mode: Mode::List,
             grid_columns: 5,
             sort_open: false,
@@ -279,7 +281,7 @@ impl Library {
                 self.refresh(data, facts);
             }
         }
-        self.table.clear_selection();
+        self.clear_selection();
         self.table.select(key);
     }
 
@@ -340,11 +342,39 @@ impl Library {
         }
     }
 
+    fn is_selected(&self, id: &str) -> bool {
+        self.table.is_selected(id) || self.grid_selection.contains(id)
+    }
+
+    fn clear_selection(&mut self) {
+        self.table.clear_selection();
+        self.grid_selection.clear();
+    }
+
+    fn select_card(&mut self, id: Id, mods: rune::Mods) {
+        let key = id.to_string();
+        if mods.shift && let Some(anchor) = self.table.cursor()
+            && let Some(a) = self.rows.iter().position(|(_, k)| k == anchor)
+            && let Some(b) = self.rows.iter().position(|(_, k)| *k == key)
+        {
+            self.table.clear_selection();
+            self.grid_selection = self.rows[a.min(b)..=a.max(b)].iter().map(|(_, k)| k.clone()).collect();
+        } else if mods.cmd || mods.ctrl {
+            self.grid_selection.extend(self.table.selected().map(str::to_owned));
+            self.table.select(&key);
+            if self.grid_selection.remove(&key) {
+                self.table.clear_selection();
+            }
+        } else {
+            self.grid_selection.clear();
+            self.table.select(key);
+        }
+    }
+
     fn selected(&self) -> Vec<Id> {
-        let selected: HashSet<_> = self.table.selected().collect();
         self.rows
             .iter()
-            .filter(|(_, id)| selected.contains(id.as_str()))
+            .filter(|(_, id)| self.is_selected(id))
             .filter_map(|(_, id)| id.parse().ok())
             .collect()
     }
@@ -381,7 +411,7 @@ fn stage(s: &mut State, restore: bool) {
     if ids.is_empty() {
         return;
     }
-    s.library.table.clear_selection();
+    s.library.clear_selection();
     if s.library.busy {
         return;
     }
@@ -458,16 +488,17 @@ fn track_play(s: &State, track: &Track, size: f32, compact: bool) -> El {
             .child(kit::cover(s, id, size))
             .child(overlay)
     };
-    clickable(
-        art.opacity(if track.pending_delete { 0.45 } else { 1.0 }),
-        format!(
-            "{} {}",
-            if playing { "Pause" } else { "Play" },
-            track.name()
-        ),
-        format!("play-{id}"),
-        move |s| s.player.play_or_toggle(id, s.backend.as_deref()),
-    ).drag_payload(Item::Track(id))
+    art.opacity(if track.pending_delete { 0.45 } else { 1.0 })
+        .label(format!("{} {}", if playing { "Pause" } else { "Play" }, track.name()))
+        .key(format!("play-{id}")).role("button").focusable(true)
+        .on_press_tx(move |s: &mut State, tx| {
+            let mods = tx.mods();
+            if s.library.mode == Mode::Grid && (mods.ctrl || mods.cmd || mods.shift) {
+                s.library.select_card(id, mods);
+            } else {
+                s.player.play_or_toggle(id, s.backend.as_deref());
+            }
+        }).drag_payload(Item::Track(id))
         .on_payload_drag_start(move |s: &mut State, _, _| s.library.dragging = Some(Item::Track(id)))
         .on_payload_drag_end(|s: &mut State, _, _| s.library.dragging = None)
 }
@@ -759,6 +790,7 @@ fn table(s: &State, k: &Kit) -> El {
             let track = track_at(s, i);
             draggable(s, row, Item::Track(track.id), track.name())
         })
+        .on_select(|s, _, _| s.library.grid_selection.clear())
         .on_sort(|s: &mut State, column, _, _| {
             if column == "order" { s.library.table.set_sort("order", SortDir::Ascending); }
             s.refresh_rows();
@@ -857,13 +889,8 @@ fn grid(s: &State) -> El {
                             let track = track_at(s, i);
                             let id = track.id;
                             let facts = s.facts.get(&id);
-                            let selected = s
-                                .library
-                                .table
-                                .selected()
-                                .any(|value| value == s.library.rows[i].1);
-                            let card = clickable(
-                                col()
+                            let selected = s.library.is_selected(&s.library.rows[i].1);
+                            let card = col()
                                     .w(176.0)
                                     .gap(5.0)
                                     .radius(6.0)
@@ -900,14 +927,9 @@ fn grid(s: &State) -> El {
                                                     .font(TextStyle::new(13.0, 500.0))
                                                     .color(MUTED),
                                             ),
-                                    ),
-                                track.name(),
-                                format!("grid-track-{id}"),
-                                move |s| {
-                                    s.library.table.clear_selection();
-                                    s.library.table.select(id.to_string());
-                                },
-                            );
+                                    )
+                                    .key(format!("grid-track-{id}")).label(track.name()).role("button").focusable(true)
+                                    .on_press_tx(move |s: &mut State, tx| s.library.select_card(id, tx.mods()));
                             items = items.child(draggable(s, card, Item::Track(id), track.name()));
                         }
                         items
@@ -977,7 +999,7 @@ fn rail_item(
                 s.library.table.set_sort("artist", SortDir::Ascending);
             }
             s.library.picker = None;
-            s.library.table.clear_selection();
+            s.library.clear_selection();
             s.refresh_rows();
         },
     ))
@@ -1026,7 +1048,7 @@ fn playlist_search(s: &State, k: &Kit, data: &LibraryState, picking: bool) -> El
                                 s.library.rename = None;
                                 s.library.table.set_sort("order", SortDir::Ascending);
                                 s.library.picker = None;
-                                s.library.table.clear_selection();
+                                s.library.clear_selection();
                                 s.library.search = TextEdit::default();
                                 s.library.filters = Filters::default();
                             }
@@ -1541,7 +1563,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             .child(organize::actions(s, k, layer, &selected));
         tools = tools.child(button("Clear", "clear-selection", k, |s| {
             s.library.picker = None;
-            s.library.table.clear_selection()
+            s.library.clear_selection()
         }));
     }
     if s.library.busy {
@@ -1750,8 +1772,8 @@ pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.tab == Tab::Library && s.library.rename.take().is_some() { return true; }
-    if s.tab == Tab::Library && !tx.text_focused() && s.library.table.selected_len() > 0 {
-        s.library.table.clear_selection();
+    if s.tab == Tab::Library && !tx.text_focused() && !s.library.selected().is_empty() {
+        s.library.clear_selection();
         return true;
     }
     false
@@ -1770,7 +1792,7 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
     match &event.key {
         Key::Text(key) if key == "/" && plain => {
-            s.library.table.clear_selection();
+            s.library.clear_selection();
             tx.focus("library-search", true);
         }
         Key::Text(key) if key == " " && plain => {

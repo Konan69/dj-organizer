@@ -50,9 +50,9 @@ pub(crate) fn change_members(
     for (index, id) in tracks.iter().enumerate() {
         let payload = if add {
             let inserted = db.execute(
-                "INSERT INTO memberships(playlist_id,track_id,sort) VALUES(?,?,?)
+                "INSERT INTO memberships(playlist_id,track_id,sort,added_at) VALUES(?,?,?,?)
                  ON CONFLICT(playlist_id,track_id) DO NOTHING",
-                params![playlist, id, max_sort + index as i64 + 1],
+                params![playlist, id, max_sort + index as i64 + 1, now()],
             )?;
             if inserted == 0 {
                 continue;

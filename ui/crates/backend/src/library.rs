@@ -294,12 +294,12 @@ impl Backend {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let available: HashSet<_> = tracks.iter().map(|t| t.id).collect();
             let recent = db.prepare(
-                "SELECT playlist,MAX(id) FROM ops WHERE kind='add_to' AND undone=0 AND playlist IS NOT NULL GROUP BY playlist"
-            )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                "SELECT playlist_id,MAX(added_at) FROM memberships WHERE added_at IS NOT NULL GROUP BY playlist_id"
+            )?.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_,_>>>()?;
             let playlists: Vec<_> = lists.into_iter().map(|p| LibraryPlaylist {
                 id: p.id,
-                last_added: recent.get(&p.name).copied(),
+                last_added: recent.get(&p.id).copied(),
                 name: p.name,
                 kind: p.kind,
                 parent_id: p.parent_id,
@@ -807,5 +807,12 @@ fn moving_tracks_preserves_playlist_order_and_undo_restores_it() -> Result<()> {
     }
     db.edit_playlists(&change)?;
     assert_eq!(read()?, [vec![c, b, a], vec![b]]);
+    db.membership(target, &[b], false)?;
+    let stale = [
+        PlaylistChange { playlist: Some(source), before: vec![c, b, a], after: vec![c, a] },
+        PlaylistChange { playlist: Some(target), before: vec![b], after: vec![b] },
+    ];
+    assert!(db.edit_playlists(&stale).is_err());
+    assert_eq!(read()?, [vec![c, b, a], vec![]]);
     Ok(())
 }
