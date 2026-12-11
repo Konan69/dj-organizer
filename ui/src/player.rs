@@ -1265,7 +1265,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
                 .font(TextStyle::new(12.0, 650.0)).color(MUTED),
         );
     }
-    let upcoming = s.library.upcoming_tracks(current_id, (height / 64.0).ceil() as usize + 1, data);
+    let upcoming = s.library.upcoming_tracks(current_id, 14, data);
     if upcoming.is_empty() {
         queue_list = queue_list.child(
             text("End of list")

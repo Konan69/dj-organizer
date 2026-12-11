@@ -291,7 +291,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         if timeline.clips.len() == draft.track_ids.len() {
             order = order.child(flow(s, k, &timeline).ml(12.0));
         }
-        order = order.child(sequences(s, k, draft).ml(12.0));
+        order = order.child(sequences(s, k, draft, &timeline).ml(12.0));
         order = order.child(heading("Track order").ml(12.0).mt(16.0).mb(8.0));
     }
     for (index, &id) in draft.track_ids.iter().enumerate() {
@@ -340,19 +340,16 @@ fn flow(s: &State, k: &Kit, timeline: &Timeline) -> El {
         .child(ruler);
     for lane in 0..timeline.clips.len().min(2) {
         let mut strip = row().h(68.0).fill(SURFACE).radius(6.0).clip_rounded(6.0);
-        let mut end = 0.0;
         for (index, clip) in timeline.clips.iter().enumerate().filter(|(_, c)| c.lane == lane) {
             let id = clip.id;
             let length = clip.end - clip.start;
             let offset = clip.source_start;
             let tint = if lane == 0 { oklch(0.81, 0.12, 219.0) } else { oklch(0.81, 0.14, 53.0) };
-            if clip.start > end {
-                strip = strip.child(el().grow((clip.start - end) as f32));
-            }
+            let left = (clip.start / duration) as f32 * s.set.flow_width;
             let width = (length / duration) as f32 * s.set.flow_width;
             let tempo = format!("{} BPM", format_bpm(clip.bpm));
             let caption = if timeline.clips.len() > 8 || width < 78.0 { (index + 1).to_string() } else { clip.name.clone() };
-            let mut bar = col().grow(length as f32).min_w(0.0).clip_soft(0.0)
+            let mut bar = col().absolute(left, 0.0).size(width, 68.0).clip_soft(0.0)
                 .fill(tint.alpha(0.10)).hover_fill(tint.alpha(0.2))
                 .child(row().px(6.0).h(26.0).center_y().gap(6.0)
                     .children((width >= 28.0).then(|| text(caption).font(TextStyle::new(12.5, 650.0)).color(INK).truncate()))
@@ -380,14 +377,13 @@ fn flow(s: &State, k: &Kit, timeline: &Timeline) -> El {
                 format!("Track notes for {}", clip.name), format!("flow-track-{id}"),
                 move |s| open_track(s, id),
             ));
-            end = clip.end;
         }
-        chart = chart.child(strip.child(el().grow((duration - end).max(0.0) as f32)));
+        chart = chart.child(strip);
     }
     chart
 }
 
-fn sequences(s: &State, k: &Kit, draft: &Draft) -> El {
+fn sequences(s: &State, k: &Kit, draft: &Draft, timeline: &Timeline) -> El {
     let mut list = col().gap(6.0).pb(12.0).border_sides([0.0, 0.0, 1.0, 0.0], LINE)
         .child(row().center_y().justify_between()
             .child(heading("Sequences"))
@@ -420,7 +416,13 @@ fn sequences(s: &State, k: &Kit, draft: &Draft) -> El {
                 s.set.field = TextEdit::new(&seq.notes);
                 s.set.overlay = Some(Overlay::Sequence(Some(index)));
             }));
-        if in_order {
+        if !in_order {
+            item = item.child(small(k, "Order changed"));
+        } else if !timeline.clips.windows(seq.track_ids.len()).any(|clips| {
+            clips.iter().map(|c| c.id).eq(seq.track_ids.iter().copied())
+        }) {
+            item = item.child(small(k, "Missing duration"));
+        } else {
             let run = seq.track_ids.clone();
             item = item.child(action(k, "Open in Studio", format!("sequence-studio-{index}"), !s.set.busy,
                 move |s| {
@@ -428,8 +430,6 @@ fn sequences(s: &State, k: &Kit, draft: &Draft) -> El {
                     s.studio.requested_sequence = Some(run.clone());
                     crate::switch_tab(s, crate::Tab::Studio);
                 }));
-        } else {
-            item = item.child(small(k, "Order changed"));
         }
         list = list.child(item);
     }
