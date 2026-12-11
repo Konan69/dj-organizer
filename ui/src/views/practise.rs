@@ -1,3 +1,5 @@
+pub(crate) mod sequence;
+
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -234,6 +236,8 @@ pub(crate) struct PractiseState {
     attempts: Vec<Attempt>,
     attempts_loading: bool,
     active_attempt: Option<ActiveTake>,
+    run: Option<sequence::Run>,
+    review_take: Option<i64>,
     deck_tracks: [Option<Id>; 2],
     deck_analyses: HashMap<Id, Arc<Analysis>>,
     loading_analyses: HashSet<Id>,
@@ -272,6 +276,8 @@ impl Default for PractiseState {
             attempts: Vec::new(),
             attempts_loading: false,
             active_attempt: None,
+            run: None,
+            review_take: None,
             deck_tracks: [None, None],
             deck_analyses: HashMap::new(),
             loading_analyses: HashSet::new(),
@@ -423,7 +429,11 @@ pub(crate) fn deck_tab(s: &State) -> Tab {
 }
 
 pub(crate) fn on_open(s: &mut State) {
-    if s.tab == Tab::Perform { learn::challenge::end(s); }
+    if s.tab == Tab::Perform {
+        learn::challenge::end(s);
+        s.practise.run = None;
+        s.practise.review_take = None;
+    }
     s.practise.session_mode = if s.tab == Tab::Perform {
         SessionMode::RunThrough
     } else {
@@ -533,6 +543,8 @@ fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) {
     s.player.pause();
     learn::challenge::end(s);
     s.practise.restart = None;
+    s.practise.run = None;
+    s.practise.review_take = None;
     s.practise.deck_tracks[deck.index()] = Some(track_id);
     s.practise.live_coach = None;
     ensure_analysis(s, track_id);
@@ -836,9 +848,15 @@ fn start_take(s: &mut State) {
     let bpm = snap.decks[0].bpm.max(60.0);
     let from_track = s.practise.deck_tracks[0];
     let to_track = s.practise.deck_tracks[1];
-    let set_id = set::draft(s).map(|d| d.set_id.clone());
     let mode = s.practise.session_mode.attempt_mode();
     let mut initial_events = Vec::new();
+    let set_id = if let Some(run) = s.practise.run.as_ref().filter(|_| mode == AttemptMode::Drill) {
+        initial_events.push(run.event());
+        s.practise.review_take = None;
+        Some(run.set_id.clone())
+    } else {
+        set::draft(s).map(|d| d.set_id.clone())
+    };
     for (idx, deck) in [Deck::One, Deck::Two].into_iter().enumerate() {
         let d = snap.decks[idx];
         initial_events.push(NewAttemptEvent {
@@ -904,9 +922,10 @@ fn start_take(s: &mut State) {
     };
     s.request(
         move |backend| backend.create_attempt(&new_attempt),
-        |s, result| {
+        move |s, result| {
             if let Ok(attempt) = result
                 && let Some(active) = &mut s.practise.active_attempt
+                && active.started_at == now
                 && active.attempt_id.is_none()
             {
                 active.attempt_id = Some(attempt.id);
@@ -970,7 +989,9 @@ fn stop_take(s: &mut State) {
         diagnostics.rating = AttemptRating::Unrated;
     }
 
-    if let (Some(a), Some(b)) = (active.from_track, active.to_track) {
+    if let (Some(a), Some(b)) = (active.from_track, active.to_track)
+        && set::draft(s).map(|d| &d.set_id) == active.set_id.as_ref()
+    {
         let rehearsal = match diagnostics.rating {
             AttemptRating::Landed => Some(Rehearsal::Works),
             AttemptRating::NeedsWork | AttemptRating::Clash => Some(Rehearsal::NeedsWork),
@@ -980,6 +1001,7 @@ fn stop_take(s: &mut State) {
             set::set_rehearsal(s, format!("{a}:{b}"), rehearsal);
         }
     }
+    let studio_take = active.events.iter().any(|e| e.kind == "studio_run");
     let events = active.events;
     let attempt_id = active.attempt_id;
     let fallback = NewAttempt {
@@ -998,9 +1020,15 @@ fn stop_take(s: &mut State) {
             backend.record_attempt_events(id, &events)?;
             backend.finish_attempt(id, wav_path.as_deref(), &diagnostics)
         },
-        |s, result| {
+        move |s, result| {
             match result {
-                Ok(_) => {
+                Ok(saved) => {
+                    if studio_take && s.practise.active_attempt.is_none()
+                        && s.practise.run.as_ref().map(|r| &r.set_id) == saved.set_id.as_ref()
+                        && s.practise.deck_tracks == [saved.from_track_id, saved.to_track_id]
+                    {
+                        s.practise.review_take = Some(saved.id);
+                    }
                     s.practise.live_coach = Some(("Take saved in Learn".into(), AttemptRating::Unrated));
                     refresh_attempts(s);
                     learn::refresh_attempts(s);
@@ -2012,6 +2040,7 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
                 AttemptRating::Landed => rb_green(),
                 _ => rb_sec(),
             }),
+            None if s.practise.run.is_some() => (String::new(), rb_sec()),
             None => (if s.practise.active_preset.is_empty() { String::new() } else {
                 format!("{}   /   {} bars", s.practise.active_preset, s.practise.active_bars)
             }, rb_sec()),
@@ -2235,8 +2264,6 @@ fn takes_table(s: &State) -> El {
                 attempt.summary.clone()
             };
             let attempt_id = attempt.id;
-            let from_id = attempt.from_track_id;
-            let to_id = attempt.to_track_id;
             rows = rows.child(
                 row()
                     .h(34.0)
@@ -2301,9 +2328,11 @@ fn takes_table(s: &State) -> El {
                                 "Load tracks",
                                 format!("take-retry-{attempt_id}"),
                                 move |s| {
-                                    if let Some(d1) = from_id {
-                                        open_pair_on_flx4(s, d1, to_id, None, s.practise.active_bars, [None; 2]);
-                                    }
+                                    s.request(move |db| db.get_attempt(attempt_id), |s, result| match result {
+                                        Ok(Some((take, events))) => sequence::replay(s, &take, &events),
+                                        Ok(None) => s.notice = Some("Take unavailable".into()),
+                                        Err(err) => s.notice = Some(err),
+                                    });
                                 },
                             )),
                     ),
@@ -2544,6 +2573,7 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .min_h(0.0)
         .fill(rb_black())
         .child(coach_strip(s, &snap))
+        .children(s.practise.run.as_ref().filter(|_| s.tab == Tab::Practise).map(|run| run.strip(s)))
         .child(wave_well)
         .child(decks)
         .children(learn::challenge::guided(s).then(|| learn::challenge::guide(s, &snap)))

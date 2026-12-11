@@ -434,7 +434,7 @@ fn sequences(s: &State, k: &Kit, draft: &Draft, timeline: &Timeline) -> El {
         }) {
             item = item.child(small(k, "Missing duration"));
         } else {
-            let run = seq.track_ids.clone();
+            let run = seq.clone();
             item = item.child(action(k, "Open in Studio", format!("sequence-studio-{index}"), !s.set.busy,
                 move |s| {
                     s.player.pause();

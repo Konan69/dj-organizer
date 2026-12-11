@@ -27,7 +27,8 @@ pub(crate) struct StudioState {
     timeline: Arc<Timeline>,
     drawing: u64,
     selected: Option<String>,
-    pub(super) requested_sequence: Option<Vec<Id>>,
+    pub(super) requested_sequence: Option<backend::prep::Sequence>,
+    sequence: Option<usize>,
     notes: TextEdit,
     loading: bool,
     saving: bool,
@@ -74,12 +75,19 @@ pub(crate) fn on_open(s: &mut State) {
                 .is_none_or(|old| old.set_id == draft.set_id);
             if !same_set {
                 s.studio.selected = None;
+                s.studio.sequence = None;
                 s.studio.audition.reset();
                 s.studio.zoom = 1.0;
                 s.studio.from = 0.0;
                 s.studio.looping = false;
             }
             let d = &mut s.studio;
+            if let Some(i) = d.sequence
+                && d.draft.as_ref().and_then(|old| old.sequences.get(i)).map(|seq| &seq.track_ids)
+                    != draft.sequences.get(i).map(|seq| &seq.track_ids)
+            {
+                d.sequence = None;
+            }
             d.draft = Some(draft);
             d.point_menu = None;
             d.analysis_issue = None;
@@ -142,10 +150,13 @@ fn complete_load(s: &mut State) {
     s.studio.loading = false;
     rebuild(s);
     let d = &mut s.studio;
-    if let Some(ids) = d.requested_sequence.take()
-        && let Some(first) = d.timeline.clips.windows(ids.len())
-            .position(|clips| clips.iter().map(|c| c.id).eq(ids.iter().copied()))
+    if let Some(sequence) = d.requested_sequence.take()
+        && let Some(first) = d.timeline.clips.windows(sequence.track_ids.len())
+            .position(|clips| clips.iter().map(|c| c.id).eq(sequence.track_ids.iter().copied()))
     {
+        let ids = &sequence.track_ids;
+        d.sequence = d.draft.as_ref().and_then(|draft| draft.sequences.iter()
+            .position(|seq| seq.name == sequence.name && seq.track_ids == *ids));
         let incoming = &d.timeline.transitions[first];
         let outgoing = &d.timeline.transitions[first + ids.len() - 2];
         let from = (incoming.start - 16.0 * incoming.beat).max(0.0);
@@ -664,6 +675,22 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .child(add_tracks(k));
+    if let Some(i) = selected {
+        left = left.child(
+            Button::new("Practice")
+                .variant(ButtonVariant::Contrast)
+                .disabled(d.loading || d.saving)
+                .on_press(move |s: &mut State| {
+                    let d = &mut s.studio;
+                    let Some(draft) = &d.draft else { return };
+                    let sequence = d.sequence.and_then(|n| draft.sequences.get(n));
+                    let run = super::practise::sequence::Run::from_studio(draft, &d.timeline, sequence, i);
+                    d.audition.pause();
+                    run.load(s);
+                })
+                .build(k).key("studio-practice").fill(ACCENT),
+        );
+    }
     if let Some(issue) = d
         .error
         .as_deref()

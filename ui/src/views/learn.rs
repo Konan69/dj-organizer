@@ -433,7 +433,9 @@ fn update_take(s: &mut State, attempt_id: i64, rating: Option<AttemptRating>, no
         |s, attempt| {
             let id = attempt.id;
             let notes = attempt.notes.clone();
-            if let (Some(a), Some(b)) = (attempt.from_track_id, attempt.to_track_id) {
+            if let (Some(a), Some(b)) = (attempt.from_track_id, attempt.to_track_id)
+                && set::draft(s).map(|d| &d.set_id) == attempt.set_id.as_ref()
+            {
                 let rehearsal = match attempt.rating {
                     AttemptRating::Landed => Some(Rehearsal::Works),
                     AttemptRating::NeedsWork | AttemptRating::Clash => Some(Rehearsal::NeedsWork),
@@ -1192,8 +1194,7 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
     };
 
     let events = s.learn.attempt_events.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-    let cues = [1, 2].map(|deck| events.iter()
-        .find(|e| e.deck == deck && e.kind == "position").map(|e| e.value));
+    let run = practise::sequence::Run::recorded(events);
     let mut actions = row().center_y().gap(10.0).flex_wrap();
     let clip = s.learn.playback.as_ref();
     let playing = clip.is_some_and(StudioEngine::playing);
@@ -1217,7 +1218,11 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
             |s| agent::open_with_prompt(s, "What should I adjust on my next try?")))
         .child(compact_btn("Practice again", false, d1.is_none() || !s.learn.attempt_events.contains_key(&id),
             "take-open-flx4".into(), move |s| {
-                if let Some(d1) = d1 { practise::open_pair_on_flx4(s, d1, d2, None, 16, cues); }
+                if let Some(take) = s.learn.attempts.iter().find(|a| a.id == id).cloned()
+                    && let Some(events) = s.learn.attempt_events.get(&id).cloned()
+                {
+                    practise::sequence::replay(s, &take, &events);
+                }
             }));
     let mut study_hdr = col().px(24.0).py(18.0).gap(16.0).fill(crate::SURFACE)
         .child(row().gap(12.0).center_y()
@@ -1229,7 +1234,7 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
     if let Some(error) = clip.and_then(StudioEngine::issue) {
         study_hdr = study_hdr.child(text(format!("Check the take file and audio output. {error}")).color(rb_amber()));
     }
-    let note_text = "How did the second track come in?".to_owned();
+    let note_text = run.as_ref().map_or_else(|| "How did the second track come in?".to_owned(), |run| run.label());
     let meta = track_pair_bpm_key(s, d1, d2);
 
     let kept = attempt.rating == AttemptRating::Landed;
@@ -1340,6 +1345,7 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
         .fill(rb_bg())
         .child(study_hdr)
         .child(note_strip(note_text, meta))
+        .children(run.map(|run| text(run.detail()).px(24.0).py(8.0).color(rb_sec()).wrap()))
         .child(
             col()
                 .grow(1.0)
