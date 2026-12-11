@@ -298,7 +298,7 @@ fn waveform(
     let bottom = h - 23.0;
     let mid = (top + bottom) * 0.5;
     let half = ((bottom - top) * 0.5).max(0.0);
-    let draw = |mut shape: Shape, samples: &[f32], rate: f64, max: f32, color: Color| {
+    let draw = |mut shape: Shape, samples: &[f32], rate: f64, max: f32| {
         if rate <= 0.0 {
             return shape;
         }
@@ -307,15 +307,10 @@ fn waveform(
             let next = ((px + 1) as f32).min(x1);
             let from = (clip.source_at(view.time(x)) * rate).floor() as usize;
             let to = ((clip.source_at(view.time(next)) * rate).ceil() as usize).max(from + 1);
-            let peak = samples
-                .get(from..to.min(samples.len()))
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .fold(0.0, f32::max);
-            let y = (peak / max).min(1.0) * half;
-            if y > 0.25 {
-                shape = shape.rect([x, mid - y, next - x, 2.0 * y], color);
+            if let Some(bin) = samples.get(from..to.min(samples.len())).filter(|bin| !bin.is_empty()) {
+                let rms = (bin.iter().map(|v| v * v).sum::<f32>() / bin.len() as f32).sqrt();
+                let y = rms / max * (half - 4.0).max(0.0);
+                shape = kit::wave_column(shape, x, next - x, mid, y, [1.0, 0.0, 0.0], 0.95);
             }
         }
         shape
@@ -355,7 +350,6 @@ fn waveform(
             &w.samples,
             w.samples.len() as f64 / clip.duration,
             max,
-            oklch(0.6, 0.02, 250.0),
         );
     }
     let from = clip.source_at(view.time(x0));

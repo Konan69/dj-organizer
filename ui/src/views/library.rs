@@ -1310,11 +1310,6 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         .child(text("/").font(TextStyle::new(11.0, 500.0)).color(MUTED)),
                 ),
         );
-        if let Collection::Playlist(id) = s.library.collection && !s.library.rows.is_empty() {
-            tools = tools.child(button("Open in Decks", "playlist-decks", k, move |s| {
-                crate::views::practise::open_playlist(s, id);
-            }).h(36.0));
-        }
         let headroom_count = data
             .tracks
             .iter()
@@ -1629,7 +1624,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
         }));
         let restore = s.library.collection == Collection::Pending;
         tools = tools.child(button(
-            if restore { "Restore" } else { "Stage deletion" },
+            if restore { "Restore" } else { "Delete" },
             "stage-delete",
             k,
             move |s| stage(s, restore),
@@ -1768,11 +1763,20 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
                     text(title)
                         .font(rune::TextStyle::new(24.0, 650.0))
                         .color(INK)
+                        .shrink().help(title)
                         .truncate(),
                 )
                 .child(text(meta).font(TextStyle::new(14.0, 500.0)).color(MUTED))
                 .child(el().grow(1.0))
                 .children(loudness_action)
+                .children(match s.library.collection {
+                    Collection::Playlist(id) if total > 0 => Some(
+                        button("Open in Decks", "playlist-decks", k, move |s| {
+                            crate::views::practise::open_playlist(s, id);
+                        }).h(32.0).help("Open the whole playlist without changing the loaded tracks")
+                    ),
+                    _ => None,
+                })
                 .child(modes),
         )
         .child(toolbar(s, k, data, s.library.selected(), layer));
