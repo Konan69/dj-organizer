@@ -2143,14 +2143,7 @@ fn toggle_projector(s: &mut State) {
         return;
     }
     let launch = std::env::current_exe().and_then(|exe| {
-        let file = format!("headroom-av{}", std::env::consts::EXE_SUFFIX);
-        let mut cmd = std::process::Command::new(exe.with_file_name(file));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        cmd.arg("live").spawn()
+        std::process::Command::new(exe).arg("--av").spawn()
     });
     match launch {
         Ok(child) => s.practise.projector = Some(child),
@@ -2208,7 +2201,7 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
     }
     bar.child(control("AV", "visualize", s.practise.projector.is_some(), "toggle-av", toggle_projector))
         .child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
-        |s| s.practise.show_controls = !s.practise.show_controls))
+            |s| s.practise.show_controls = !s.practise.show_controls))
         .child(clickable(row().h(30.0).px(12.0).gap(8.0).center_y().radius(5.0)
             .fill(if rec.is_some() { rb_red().alpha(0.2) } else { rb_ctrl() })
             .child(el().size(9.0, 9.0).radius(if rec.is_some() { 1.0 } else { 5.0 }).fill(rb_red()))

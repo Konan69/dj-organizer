@@ -27,8 +27,8 @@ fn place(frame: &mut Frame, index: usize, m: Moment, gain: f32, eq: [f32; 3], fi
     frame[cue..cue + 3].copy_from_slice(&[m.from, m.to, m.motion]);
 }
 
-fn main() -> Result<()> {
-    let mut args = pico_args::Arguments::from_env();
+pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut args = pico_args::Arguments::from_vec(args.collect());
     let world: Option<PathBuf> = args.opt_value_from_os_str("--world", path)?;
     let program = match world {
         Some(file) => {

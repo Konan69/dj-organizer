@@ -1,11 +1,9 @@
 [package]
 name = "headroom"
-default-run = "headroom"
 version = "0.1.0"
 edition = "2024"
 
 [workspace]
-default-members = [".", "crates/av"]
 members = [
     ".",
     "crates/backend",
@@ -50,6 +48,7 @@ ndarray = "0.17"
 tooling = ["rune/tooling"]
 
 [dependencies]
+headroom-av = { path = "crates/av" }
 anyhow.workspace = true
 backend.workspace = true
 analyze.workspace = true

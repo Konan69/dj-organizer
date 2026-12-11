@@ -1190,6 +1190,15 @@ fn run_analyze(args: Vec<OsString>) -> ExitCode {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref().is_some_and(|arg| arg == "--av") {
+        return match headroom_av::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Headroom AV: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command.as_deref().is_some_and(|arg| arg == "--mcp") {
         if args.next().is_some() {
             eprintln!("Usage: headroom --mcp");

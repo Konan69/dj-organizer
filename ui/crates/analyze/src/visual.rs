@@ -169,6 +169,7 @@ impl Score {
 fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
     let beat = 60. / bpm.unwrap_or(120.).clamp(40., 260.);
     let mut cues = Vec::new();
+    let mut voices: Vec<([f32; BANDS], usize, usize)> = Vec::new();
     for motif in motifs {
         let start = ((motif.time * HZ).round() as usize).min(frames.len() - 1);
         let end = ((motif.end * HZ).round() as usize).clamp(start + 1, frames.len());
@@ -186,7 +187,6 @@ fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
             })
         .round() as usize;
         let mut last = start;
-        let mut ordinal = 0;
         for i in start..end {
             let f = frames[i];
             if i != start {
@@ -216,8 +216,28 @@ fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
                 .0;
             let harmonic = (root * 7) % 12;
             let [sub, low, _, body, _, vocal, edge, _, high] = signature.bands;
-            let folds = 2 + (harmonic + (width * 19.) as usize + ordinal / 3) % 10;
-            let harmonic_ratio = 1 + (root + (body * 11.) as usize + ordinal) % 7;
+            // Compare the part of the sound that arrived, independent of loudness
+            // and of notes that were already sustaining underneath it.
+            let before = frames[i.saturating_sub(3)].bands;
+            let attack: [f32; BANDS] = std::array::from_fn(|k| (f.bands[k] - before[k]).max(0.));
+            let level = attack.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let mut folds = 2 + (harmonic + (width * 19.) as usize) % 10;
+            let mut harmonic_ratio = 1 + (root + (body * 11.) as usize) % 7;
+            if level > 0.15 {
+                let unit = attack.map(|v| v / level);
+                let closest = voices
+                    .iter()
+                    .map(|(voice, n, h)| {
+                        let similarity = unit.iter().zip(voice).map(|(a, b)| a * b).sum::<f32>();
+                        (similarity, *n, *h)
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, n, h)) = closest.filter(|v| v.0 >= 0.94) {
+                    (folds, harmonic_ratio) = (n, h);
+                } else {
+                    voices.push((unit, folds, harmonic_ratio));
+                }
+            }
             let contour =
                 (sub * 0.39 + low * 0.22 + air * 0.46 - width * 0.42 + pitch * 0.3).clamp(0., 1.);
             let twist = ((edge - vocal) * 2.1 + high - body + f.impact * 0.8).clamp(-1.5, 1.5);
@@ -228,7 +248,6 @@ fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
                 scene,
             });
             last = i;
-            ordinal += 1;
         }
     }
     cues
