@@ -293,13 +293,27 @@ impl Backend {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let available: HashSet<_> = tracks.iter().map(|t| t.id).collect();
-            let recent = db.prepare(
-                "SELECT playlist_id,MAX(added_at) FROM memberships WHERE added_at IS NOT NULL GROUP BY playlist_id"
-            )?.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<HashMap<_,_>>>()?;
+            let mut recent = HashMap::new();
+            let mut history = db.prepare(
+                "SELECT id,kind,playlist,to_playlist FROM ops WHERE undone=0 AND playlist IS NOT NULL
+                 AND kind IN ('add_to','rename_playlist','create_playlist','delete_playlist') ORDER BY id"
+            )?;
+            let mut rows = history.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(2)?;
+                match row.get_ref(1)?.as_str()? {
+                    "add_to" => { recent.insert(name, row.get::<_, i64>(0)?); }
+                    "rename_playlist" => {
+                        if let Some(last) = recent.remove(&name) {
+                            recent.insert(row.get(3)?, last);
+                        }
+                    }
+                    _ => { recent.remove(&name); }
+                }
+            }
             let playlists: Vec<_> = lists.into_iter().map(|p| LibraryPlaylist {
                 id: p.id,
-                last_added: recent.get(&p.id).copied(),
+                last_added: recent.get(&p.name).copied(),
                 name: p.name,
                 kind: p.kind,
                 parent_id: p.parent_id,
@@ -814,5 +828,11 @@ fn moving_tracks_preserves_playlist_order_and_undo_restores_it() -> Result<()> {
     ];
     assert!(db.edit_playlists(&stale).is_err());
     assert_eq!(read()?, [vec![c, b, a], vec![]]);
+    db.rename_playlist(target, "Closer")?;
+    let replacement = db.create_playlist("Late")?;
+    let lists = db.state()?.playlists;
+    let recent = |id| lists.iter().find(|p| p.id == id).unwrap().last_added;
+    assert!(recent(target).is_some());
+    assert_eq!(recent(replacement), None);
     Ok(())
 }
