@@ -264,7 +264,7 @@ impl ApplicationHandler for Show {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some((window, render)) = &self.display else {
+        let Some((window, render)) = &mut self.display else {
             return;
         };
         match event {

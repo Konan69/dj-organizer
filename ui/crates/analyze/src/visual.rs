@@ -36,6 +36,7 @@ pub struct Score {
     pub duration: f64,
     pub bpm: Option<f64>,
     pub motifs: Vec<Motif>,
+    pub cues: Vec<Cue>,
     #[serde(skip)]
     beats: Vec<f64>,
     #[serde(skip)]
@@ -49,6 +50,17 @@ pub struct Moment {
     pub shape: [f32; 4],
     pub change: [f32; 4],
     pub pitch: [f32; 12],
+    pub from: [f32; 4],
+    pub to: [f32; 4],
+    pub motion: [f32; 4],
+}
+
+#[derive(Serialize)]
+pub struct Cue {
+    time: f64,
+    form: [f32; 4],
+    strength: f32,
+    scene: f32,
 }
 
 impl Score {
@@ -70,10 +82,12 @@ impl Score {
             }
         };
         let motifs = score_motifs(&frames, &grid, duration);
+        let cues = direct(&frames, &motifs, bpm);
         Ok(Self {
             duration,
             bpm,
             motifs,
+            cues,
             beats: grid.iter().map(|b| b.time).collect(),
             frames,
         })
@@ -108,7 +122,26 @@ impl Score {
             current.shape[i] + (target.shape[i] - current.shape[i]) * blend
         });
         let level = |i| interpolate(frame.bands[i], next.bands[i]);
+        let cue = self
+            .cues
+            .partition_point(|cue| cue.time <= t)
+            .saturating_sub(1);
+        let from = &self.cues[cue];
+        let to = self.cues.get(cue + 1).unwrap_or(from);
+        let gap = (to.time - from.time).max(1. / HZ);
+        let span = (gap * 0.78).min(0.68 - 0.54 * f64::from(to.strength));
+        let x = (1. - (to.time - t) / span).clamp(0., 1.) as f32;
+        let morph = x * x * (3. - 2. * x);
+        let decay = (-8.0 * (t - from.time)).exp() as f32;
         Moment {
+            from: from.form,
+            to: to.form,
+            motion: [
+                morph,
+                from.strength * decay,
+                from.scene + (to.scene - from.scene) * morph,
+                current.source as f32,
+            ],
             clock: [
                 t as f32,
                 beat as f32,
@@ -131,6 +164,74 @@ impl Score {
             pitch: std::array::from_fn(|k| interpolate(frame.pitch[k], next.pitch[k])),
         }
     }
+}
+
+fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
+    let beat = 60. / bpm.unwrap_or(120.).clamp(40., 260.);
+    let mut cues = Vec::new();
+    for motif in motifs {
+        let start = ((motif.time * HZ).round() as usize).min(frames.len() - 1);
+        let end = ((motif.end * HZ).round() as usize).clamp(start + 1, frames.len());
+        let [bass, air, width, pitch] = motif.shape;
+        let drive = (0.56 * air + 0.44 * bass).clamp(0., 1.);
+        let scene = (2.7 * (bass - air) + 8. * width + 5. * pitch).rem_euclid(1.);
+        let stride = (beat
+            * HZ
+            * if drive > 0.7 {
+                0.25
+            } else if drive > 0.4 {
+                0.5
+            } else {
+                1.
+            })
+        .round() as usize;
+        let mut last = start;
+        let mut ordinal = 0;
+        for i in start..end {
+            let f = frames[i];
+            if i != start {
+                if i - last < stride || end - i < stride {
+                    continue;
+                }
+                let peak = f.impact >= 0.24
+                    && f.impact > frames[i - 1].impact
+                    && f.impact >= frames[i + 1].impact;
+                let shifted = i - last >= 4 * stride
+                    && f.bands
+                        .iter()
+                        .zip(frames[last].bands)
+                        .any(|(now, then)| now - then > 0.18);
+                if !peak && !shifted {
+                    continue;
+                }
+            }
+            let source = (motif.source * HZ).round() as usize + i - start;
+            let signature = &frames[source.min(frames.len() - 1)];
+            let root = signature
+                .pitch
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let harmonic = (root * 7) % 12;
+            let [sub, low, _, body, _, vocal, edge, _, high] = signature.bands;
+            let folds = 2 + (harmonic + (width * 19.) as usize + ordinal / 3) % 10;
+            let harmonic_ratio = 1 + (root + (body * 11.) as usize + ordinal) % 7;
+            let contour =
+                (sub * 0.39 + low * 0.22 + air * 0.46 - width * 0.42 + pitch * 0.3).clamp(0., 1.);
+            let twist = ((edge - vocal) * 2.1 + high - body + f.impact * 0.8).clamp(-1.5, 1.5);
+            cues.push(Cue {
+                time: i as f64 / HZ,
+                form: [folds as f32, harmonic_ratio as f32, contour, twist],
+                strength: f.impact,
+                scene,
+            });
+            last = i;
+            ordinal += 1;
+        }
+    }
+    cues
 }
 
 fn check_triplet_grid(frames: &[Frame], bpm: f64) -> Option<(Vec<AnalysisBeat>, Option<f64>)> {

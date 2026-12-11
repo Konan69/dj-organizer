@@ -222,6 +222,7 @@ impl LiveStateReader for SharedLiveState {
 }
 
 pub(crate) struct PractiseState {
+    projector: Option<std::process::Child>,
     engine: Option<LiveDeckEngine>,
     flx4: Flx4Bridge,
     flx4_status: Flx4Status,
@@ -262,6 +263,7 @@ impl Default for PractiseState {
             0.0,
         );
         Self {
+            projector: None,
             engine: None,
             flx4,
             flx4_status,
@@ -1014,6 +1016,18 @@ fn stop_take(s: &mut State) {
 
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if let Some(child) = &mut s.practise.projector {
+        match child.try_wait() {
+            Ok(None) => { tx.wake_after(LIVE_PUBLISH_INTERVAL); }
+            result => {
+                s.practise.projector = None;
+                if !matches!(result, Ok(Some(status)) if status.success()) {
+                    s.notice = Some("AV stopped unexpectedly".into());
+                }
+                changed = true;
+            }
+        }
+    }
     let events = s.practise.flx4.poll_events();
     if !events.is_empty() {
         changed = true;
@@ -2104,6 +2118,46 @@ pub(crate) fn control(label: &str, glyph: &str, active: bool, key: &str, action:
         .child(text(label).font(TextStyle::new(12.0, 650.0)).color(ink)), label, key, action)
 }
 
+impl PractiseState {
+    fn stop_projector(&mut self) {
+        if let Some(mut child) = self.projector.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for PractiseState {
+    fn drop(&mut self) {
+        self.stop_projector();
+    }
+}
+
+fn toggle_projector(s: &mut State) {
+    if s.practise.projector.is_some() {
+        s.practise.stop_projector();
+        return;
+    }
+    if s.mcp_http.is_none() {
+        s.notice = Some("AV needs the live deck connection".into());
+        return;
+    }
+    let launch = std::env::current_exe().and_then(|exe| {
+        let file = format!("headroom-av{}", std::env::consts::EXE_SUFFIX);
+        let mut cmd = std::process::Command::new(exe.with_file_name(file));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.arg("live").spawn()
+    });
+    match launch {
+        Ok(child) => s.practise.projector = Some(child),
+        Err(error) => s.notice = Some(format!("Couldn't open Headroom AV: {error}")),
+    }
+}
+
 fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
     let perform = s.tab == Tab::Perform;
     let rec = recording_secs(s);
@@ -2152,7 +2206,8 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
             s.practise.live_coach = Some(("Flag saved for review".into(), AttemptRating::Unrated));
         }));
     }
-    bar.child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
+    bar.child(control("AV", "visualize", s.practise.projector.is_some(), "toggle-av", toggle_projector))
+        .child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
         |s| s.practise.show_controls = !s.practise.show_controls))
         .child(clickable(row().h(30.0).px(12.0).gap(8.0).center_y().radius(5.0)
             .fill(if rec.is_some() { rb_red().alpha(0.2) } else { rb_ctrl() })

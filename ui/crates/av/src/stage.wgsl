@@ -6,9 +6,15 @@ struct Voice {
     pitch: array<vec4f, 3>,
     mixer: vec4f,
 }
+struct Direction {
+    previous: vec4f,
+    next: vec4f,
+    motion: vec4f,
+}
 struct Frame {
     view: vec4f,
     decks: array<Voice, 2>,
+    direction: array<Direction, 2>,
 }
 @group(0) @binding(0) var<uniform> stage: Frame;
 

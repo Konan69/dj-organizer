@@ -7,7 +7,7 @@ use analyze::visual::{Moment, Score};
 use anyhow::{Context, Result, ensure};
 use gpu::Renderer;
 
-type Frame = [[f32; 4]; 17];
+type Frame = [[f32; 4]; 23];
 
 fn place(frame: &mut Frame, index: usize, m: Moment, gain: f32, eq: [f32; 3], filter: f32) {
     let offset = 1 + index * 8;
@@ -23,6 +23,8 @@ fn place(frame: &mut Frame, index: usize, m: Moment, gain: f32, eq: [f32; 3], fi
         m.pitch[8..12].try_into().unwrap(),
         [gain, filter, lo, hi],
     ]);
+    let cue = 17 + 3 * index;
+    frame[cue..cue + 3].copy_from_slice(&[m.from, m.to, m.motion]);
 }
 
 fn main() -> Result<()> {
@@ -65,10 +67,10 @@ fn main() -> Result<()> {
             start >= 0. && start + f64::from(count - 1) / 30. < score.duration,
             "render outside the recording"
         );
-        let renderer = Renderer::new(None, &program)?;
+        let mut renderer = Renderer::new(None, &program)?;
         for i in 0..count {
             let mut frame = Frame::default();
-            frame[0] = [960., 540., yaw.to_radians(), 0.];
+            frame[0] = [1280., 720., yaw.to_radians(), 0.];
             let moment = score.at(start + f64::from(i) / 30.);
             frame[0][3] = moment.clock[3];
             place(&mut frame, 0, moment, 1., [1.; 3], 0.);

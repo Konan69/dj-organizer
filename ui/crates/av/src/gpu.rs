@@ -12,6 +12,8 @@ pub struct Renderer {
     pipeline: RenderPipeline,
     uniform: Buffer,
     bindings: BindGroup,
+    strands: Option<RenderPipeline>,
+    exposure: Option<(Texture, BindGroup)>,
     surface: Option<Surface<'static>>,
     format: TextureFormat,
 }
@@ -49,7 +51,7 @@ impl Renderer {
             label: None,
             entries: &[BindGroupLayoutEntry {
                 binding: 0,
-                visibility: ShaderStages::FRAGMENT,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -66,37 +68,100 @@ impl Renderer {
                 resource: uniform.as_entire_binding(),
             }],
         });
-        let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+        let source = format!("{}\n{}", include_str!("stage.wgsl"), program);
+        let module = naga::front::wgsl::parse_str(&source)
+            .map_err(|error| anyhow::anyhow!(error.emit_to_string(&source)))?;
+        let draws_strands = module.entry_points.iter().any(|ep| ep.name == "strand");
+        let light_layout = draws_strands.then(|| {
+            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable: true },
+                            view_dimension: TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            })
         });
         let scope = device.push_error_scope(ErrorFilter::Validation);
-        let source = format!("{}\n{}", include_str!("stage.wgsl"), program);
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("AV world"),
             source: ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&pipeline_layout),
-            vertex: VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                targets: &[Some(format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            depth_stencil: None,
-            multiview_mask: None,
-            cache: None,
+        let build = |vs, fs, topology, target| {
+            let mut groups = vec![Some(&layout)];
+            if vs == "vertex"
+                && let Some(light) = &light_layout
+            {
+                groups.push(Some(light));
+            }
+            let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &groups,
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                vertex: VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(target)],
+                    compilation_options: Default::default(),
+                }),
+                primitive: PrimitiveState {
+                    topology,
+                    ..Default::default()
+                },
+                multisample: Default::default(),
+                depth_stencil: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = build(
+            "vertex",
+            "fragment",
+            PrimitiveTopology::TriangleList,
+            format.into(),
+        );
+        let strands = draws_strands.then(|| {
+            let additive = BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            };
+            build(
+                "strand",
+                "light",
+                PrimitiveTopology::LineStrip,
+                ColorTargetState {
+                    format: TextureFormat::Rgba16Float,
+                    blend: Some(BlendState {
+                        color: additive,
+                        alpha: additive,
+                    }),
+                    write_mask: ColorWrites::ALL,
+                },
+            )
         });
         if let Some(error) = pollster::block_on(scope.pop()) {
             anyhow::bail!("{error}");
@@ -107,6 +172,8 @@ impl Renderer {
             pipeline,
             uniform,
             bindings,
+            strands,
+            exposure: None,
             surface,
             format,
         })
@@ -134,32 +201,77 @@ impl Renderer {
         }
     }
 
-    fn draw(&self, texture: &Texture, frame: &Frame) -> CommandEncoder {
+    fn expose(&self, size: Extent3d) -> (Texture, BindGroup) {
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: Some("filament radiance"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let sampler = self.device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let group = self.device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(1),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(
+                        &texture.create_view(&Default::default()),
+                    ),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        (texture, group)
+    }
+
+    fn draw(&mut self, texture: &Texture, frame: &Frame) -> CommandEncoder {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::cast_slice(frame));
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let view = texture.create_view(&Default::default());
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
+        if let Some(pipeline) = &self.strands {
+            if self
+                .exposure
+                .as_ref()
+                .is_none_or(|(t, _)| t.size() != texture.size())
+            {
+                self.exposure = Some(self.expose(texture.size()));
+            }
+            let view = self
+                .exposure
+                .as_ref()
+                .unwrap()
+                .0
+                .create_view(&Default::default());
+            let mut pass = begin(&mut encoder, &view);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.bindings, &[]);
-            pass.draw(0..3, 0..1);
+            pass.draw(0..513, 0..1536);
         }
+        let view = texture.create_view(&Default::default());
+        let mut pass = begin(&mut encoder, &view);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bindings, &[]);
+        if let Some((_, group)) = &self.exposure {
+            pass.set_bind_group(1, group, &[]);
+        }
+        pass.draw(0..3, 0..1);
+        drop(pass);
         encoder
     }
 
-    pub fn present(&self, frame: &Frame) -> Result<bool> {
+    pub fn present(&mut self, frame: &Frame) -> Result<bool> {
         let surface = self.surface.as_ref().context("projector closed")?;
         let target = match surface.get_current_texture() {
             CurrentSurfaceTexture::Success(t) | CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -172,13 +284,13 @@ impl Renderer {
                 return Ok(false);
             }
         };
-        self.queue
-            .submit([self.draw(&target.texture, frame).finish()]);
+        let encoder = self.draw(&target.texture, frame);
+        self.queue.submit([encoder.finish()]);
         self.queue.present(target);
         Ok(true)
     }
 
-    pub fn save(&self, frame: &Frame, path: &Path) -> Result<()> {
+    pub fn save(&mut self, frame: &Frame, path: &Path) -> Result<()> {
         let [width, height, ..] = frame[0].map(|v| v as u32);
         let size = Extent3d {
             width,
@@ -240,4 +352,19 @@ impl Renderer {
         writer.finish()?;
         Ok(())
     }
+}
+
+fn begin<'a>(encoder: &'a mut CommandEncoder, view: &TextureView) -> RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::TRANSPARENT),
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
 }

@@ -98,6 +98,9 @@ fn visual_score_recognizes_a_return_even_when_the_first_entry_is_off_grid() -> R
     assert!((last.source - 1.5).abs() < 0.05);
     assert!(last.similarity > 0.95);
     assert_eq!(score.at(16.0).clock[1], 32.0);
+    assert_eq!(score.at(11.).from, score.at(15.).from);
+    assert_ne!(score.at(16.).from, score.at(18.).from);
+    assert_eq!(score.at(15.99).to, score.at(16.).from);
     Ok(())
 }
 

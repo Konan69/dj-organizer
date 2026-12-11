@@ -1,9 +1,11 @@
 [package]
 name = "headroom"
+default-run = "headroom"
 version = "0.1.0"
 edition = "2024"
 
 [workspace]
+default-members = [".", "crates/av"]
 members = [
     ".",
     "crates/backend",
