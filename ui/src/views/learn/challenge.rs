@@ -316,8 +316,10 @@ fn preview(s: &mut State) {
         }
         Exercise::Loop => {
             let bar = beat * 4.0;
+            let loop_in = g.lesson.as_ref().filter(|l| l.pair == Some(pair))
+                .and_then(|l| l.cue_points).map_or(cues[0], |points| points[0]);
             for i in 0..3 {
-                let _ = add(0, i as f64 * bar, (i + 1) as f64 * bar, cues[0], 1.0);
+                let _ = add(0, i as f64 * bar, (i + 1) as f64 * bar, loop_in, 1.0);
             }
             0.0
         }
