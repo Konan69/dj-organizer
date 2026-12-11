@@ -16,6 +16,7 @@ pub(crate) struct Covers {
     wake: Option<Waker>,
     queued: RefCell<HashSet<Id>>,
     loaded: HashMap<Id, Option<Image>>,
+    accents: HashMap<Id, Color>,
 }
 
 impl Covers {
@@ -26,6 +27,10 @@ impl Covers {
 
     pub(crate) fn idle(&self) -> bool {
         self.queued.borrow().is_empty()
+    }
+
+    pub(crate) fn accent(&self, track: Id) -> Option<Color> {
+        self.accents.get(&track).copied()
     }
 
     pub(crate) fn poll(s: &mut State) {
@@ -42,15 +47,86 @@ impl Covers {
                     Ok(image)
                 },
                 move |s, result| {
-                    s.covers.loaded.insert(id, result.ok());
+                    let image = result.ok();
+                    if let Some(ref img) = image
+                        && let Some(color) = extract_dominant_color(img.pixels())
+                    {
+                        s.covers.accents.insert(id, color);
+                    }
+                    s.covers.loaded.insert(id, image);
                 },
             );
         }
     }
 }
 
+fn extract_dominant_color(pixels: &Pixels) -> Option<Color> {
+    pixels.with_rgba(|w, h, rgba| {
+        if w == 0 || h == 0 || rgba.len() < 4 {
+            return None;
+        }
+        let step = ((w * h) as usize / 256).max(1);
+        let mut r_sum = 0.0_f64;
+        let mut g_sum = 0.0_f64;
+        let mut b_sum = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for px in rgba.chunks_exact(4).step_by(step) {
+            if px[3] < 128 {
+                continue;
+            }
+            let r = f64::from(px[0]) / 255.0;
+            let g = f64::from(px[1]) / 255.0;
+            let b = f64::from(px[2]) / 255.0;
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let sat = if max > 1e-4 { (max - min) / max } else { 0.0 };
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let mid_lum = 1.0 - (lum - 0.5).abs() * 1.6;
+            let w = (0.05 + sat * sat * 3.5) * mid_lum.max(0.15);
+            r_sum += r * w;
+            g_sum += g * w;
+            b_sum += b * w;
+            weight_sum += w;
+        }
+        if weight_sum <= 1e-6 {
+            return None;
+        }
+        let mut r = (r_sum / weight_sum) as f32;
+        let mut g = (g_sum / weight_sum) as f32;
+        let mut b = (b_sum / weight_sum) as f32;
+        let peak = r.max(g).max(b).max(0.01);
+        if peak < 0.45 {
+            let boost = 0.45 / peak;
+            r = (r * boost).min(1.0);
+            g = (g * boost).min(1.0);
+            b = (b * boost).min(1.0);
+        }
+        Some(Color {
+            r: srgb_to_linear(r),
+            g: srgb_to_linear(g),
+            b: srgb_to_linear(b),
+            a: 1.0,
+        })
+    })?
+}
+
+pub(crate) fn track_accent(s: &State, track: Id) -> Color {
+    if let Some(color) = s.covers.accent(track) {
+        return color;
+    }
+    if let Some(key) = s
+        .facts
+        .get(&track)
+        .and_then(|f| keys::parse(f.key.as_deref()))
+    {
+        return key.color();
+    }
+    ACCENT
+}
+
 pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
-    let tile = el().size(size, size).radius(6.0).fill(CONTROL);
+    let radius = (size * 0.12).clamp(6.0, 14.0);
+    let tile = el().size(size, size).radius(radius).fill(CONTROL);
     match s.covers.loaded.get(&track) {
         Some(Some(image)) => return tile.pixels_fit(image.pixels(), SurfaceFit::Fill),
         Some(None) => {}
@@ -62,6 +138,7 @@ pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
             }
         }
     }
+    let tint = track_accent(s, track);
     let letter = s
         .data
         .as_ref()
@@ -70,8 +147,15 @@ pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
         .unwrap_or('♪')
         .to_uppercase()
         .to_string();
-    tile.center()
-        .child(text(letter).font(TextStyle::new(16.0, 700.0)).color(MUTED))
+    let font_size = (size * 0.34).clamp(13.0, 72.0);
+    tile.gradient(tint.alpha(0.32), SURFACE)
+        .border(1.0, tint.alpha(0.28))
+        .center()
+        .child(
+            text(letter)
+                .font(TextStyle::new(font_size, 700.0))
+                .color(tint.alpha(0.88)),
+        )
 }
 
 pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
@@ -417,6 +501,30 @@ fn icon_paths(name: &str) -> Option<(&'static str, &'static str)> {
         "smart" => (
             "smart",
             r#"<path d="M4 6h16l-6 7v5l-4-2v-3z" />"#,
+        ),
+        "shuffle" => (
+            "shuffle",
+            r#"<path d="M16 4h4v4M4 20 20 4M20 16v4h-4M15 15l5 5M4 4l5 5" />"#,
+        ),
+        "repeat" => (
+            "repeat",
+            r#"<path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" />"#,
+        ),
+        "repeatOne" => (
+            "repeatOne",
+            r#"<path d="m17 2 4 4-4 4" /><path d="M3 11v-1a4 4 0 0 1 4-4h14" /><path d="m7 22-4-4 4-4" /><path d="M21 13v1a4 4 0 0 1-4 4H3" /><path d="M11 10h1v5" />"#,
+        ),
+        "expand" => (
+            "expand",
+            r#"<path d="m18 15-6-6-6 6" />"#,
+        ),
+        "collapse" => (
+            "collapse",
+            r#"<path d="m6 9 6 6 6-6" />"#,
+        ),
+        "queue" => (
+            "queue",
+            r#"<path d="M4 6h16M4 11h12M4 16h8M17 14v6M14 17h6" />"#,
         ),
         _ => return None,
     })

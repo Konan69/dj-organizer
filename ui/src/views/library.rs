@@ -275,6 +275,52 @@ impl Library {
         Some(data.tracks[self.rows[next].0].id)
     }
 
+    pub fn upcoming_tracks(
+        &self,
+        current: Option<Id>,
+        limit: usize,
+        data: &LibraryState,
+    ) -> Vec<Id> {
+        if self.rows.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let start = current
+            .and_then(|id| self.rows.iter().position(|(idx, _)| data.tracks[*idx].id == id))
+            .map_or(0, |pos| pos + 1);
+        self.rows
+            .iter()
+            .skip(start)
+            .take(limit)
+            .map(|(idx, _)| data.tracks[*idx].id)
+            .collect()
+    }
+
+    pub fn shuffled_track(
+        &self,
+        current: Option<Id>,
+        seed: u64,
+        data: &LibraryState,
+    ) -> Option<Id> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        if self.rows.len() == 1 {
+            return Some(data.tracks[self.rows[0].0].id);
+        }
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        let pick = (x as usize) % self.rows.len();
+        let candidate = data.tracks[self.rows[pick].0].id;
+        if Some(candidate) == current {
+            let alt = (pick + 1) % self.rows.len();
+            Some(data.tracks[self.rows[alt].0].id)
+        } else {
+            Some(candidate)
+        }
+    }
+
     fn selected(&self) -> Vec<Id> {
         let selected: HashSet<_> = self.table.selected().collect();
         self.rows
@@ -1484,6 +1530,10 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     );
                 }));
         }
+        let queue_ids = selected.clone();
+        tools = tools.child(button("Add to queue", "queue-selected", k, move |s| {
+            s.player.enqueue(&queue_ids);
+        }));
         let missing_selected_loudness = selected.iter().any(|id| {
             s.facts
                 .get(id)
@@ -1683,7 +1733,8 @@ pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key != Key::Escape {
         return false;
     }
-    if s.set_picker.take().is_some()
+    if s.player.close_expanded()
+        || s.set_picker.take().is_some()
         || s.modal.take().is_some()
         || std::mem::take(&mut s.menu)
         || s.library.picker.take().is_some()

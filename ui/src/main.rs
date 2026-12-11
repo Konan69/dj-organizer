@@ -27,64 +27,64 @@ use rune_kit::{Button, ButtonVariant, Kit, Placement, TextInput, popover};
 use views::library::Library;
 
 const BG: Color = Color {
-    r: 0.00478,
-    g: 0.00518,
-    b: 0.00659,
+    r: 0.0072,
+    g: 0.0088,
+    b: 0.0155,
     a: 1.0,
 };
 const SURFACE: Color = Color {
-    r: 0.00700,
-    g: 0.00700,
-    b: 0.00913,
+    r: 0.0114,
+    g: 0.0138,
+    b: 0.0242,
     a: 1.0,
 };
 const RAISED: Color = Color {
-    r: 0.01002,
-    g: 0.01033,
-    b: 0.01370,
+    r: 0.0176,
+    g: 0.0216,
+    b: 0.0378,
     a: 1.0,
 };
 const CONTROL: Color = Color {
-    r: 0.01681,
-    g: 0.01764,
-    b: 0.02315,
+    r: 0.0260,
+    g: 0.0320,
+    b: 0.0560,
     a: 1.0,
 };
 const PANEL_TOP: Color = Color {
-    r: 0.01229,
-    g: 0.01229,
-    b: 0.01599,
+    r: 0.0168,
+    g: 0.0205,
+    b: 0.0365,
     a: 1.0,
 };
 const PANEL_BOT: Color = Color {
-    r: 0.00659,
-    g: 0.00659,
-    b: 0.00857,
+    r: 0.0096,
+    g: 0.0118,
+    b: 0.0212,
     a: 1.0,
 };
 const INK: Color = Color {
-    r: 0.93011,
-    g: 0.93011,
-    b: 0.93869,
+    r: 0.935,
+    g: 0.945,
+    b: 0.975,
     a: 1.0,
 };
 const MUTED: Color = Color {
-    r: 0.26636,
-    g: 0.26636,
-    b: 0.31399,
+    r: 0.255,
+    g: 0.285,
+    b: 0.385,
     a: 1.0,
 };
 const ACCENT: Color = Color {
     r: 1.0,
-    g: 0.10224,
-    b: 0.04519,
+    g: 0.145,
+    b: 0.075,
     a: 1.0,
 };
 
 const SECONDARY: Color = Color {
-    r: 0.55201,
-    g: 0.55201,
-    b: 0.60383,
+    r: 0.545,
+    g: 0.585,
+    b: 0.705,
     a: 1.0,
 };
 const WARN: Color = Color {
@@ -94,16 +94,16 @@ const WARN: Color = Color {
     a: 1.0,
 };
 const LINE: Color = Color {
-    r: 1.0,
-    g: 1.0,
+    r: 0.85,
+    g: 0.90,
     b: 1.0,
-    a: 0.09,
+    a: 0.10,
 };
 const HIGHLIGHT: Color = Color {
-    r: 1.0,
-    g: 1.0,
+    r: 0.88,
+    g: 0.92,
     b: 1.0,
-    a: 0.14,
+    a: 0.17,
 };
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -359,6 +359,7 @@ impl State {
     fn refresh_analysis(&mut self, tracks: &[Id]) {
         self.refresh_facts();
         self.refresh_overviews();
+        self.player.invalidate_analysis(tracks);
         views::studio::invalidate_analyses(self, tracks);
         views::practise::invalidate_analyses(self, tracks);
     }
@@ -469,7 +470,7 @@ fn setup(s: &mut State, wake: Waker) {
 
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     kit::Covers::poll(s);
-    let mut changed = s.player.poll(tx);
+    let mut changed = player::poll_state(s, tx);
     changed |= views::studio::poll(s, tx);
     changed |= views::practise::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -1020,14 +1021,15 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         }
     };
     let grain = kit::grain();
+    let ambient = player::ambient_color(s);
     let mut shell = col()
         .w_full()
         .h_full()
         .fill(BG)
         .radial_gradient(
-            [0.86, 1.08],
-            [780.0, 520.0],
-            [(0.0, ACCENT.alpha(0.09)), (1.0, Color::TRANSPARENT)],
+            [0.82, 0.08],
+            [920.0, 560.0],
+            [(0.0, ambient.alpha(0.16)), (1.0, Color::TRANSPARENT)],
         )
         .child(
             el().absolute(0.0, 0.0)
@@ -1056,6 +1058,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .child(button("Dismiss", "dismiss-notice", &k, |s| s.notice = None)),
         );
     }
+    if let Some(expanded) = player::expanded_view(s, &k) {
+        layer.push(expanded);
+    }
     if let Some(mode) = s.set_picker {
         layer.push(
             el().absolute(0.0, 0.0)
@@ -1080,7 +1085,21 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 }
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    agent::on_key_capture(s, event, tx) || views::library::on_escape(s, event, tx)
+    if agent::on_key_capture(s, event, tx) {
+        return true;
+    }
+    if s.player.expanded && !s.agent.open && !tx.text_focused() {
+        let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
+        if plain && matches!(&event.key, rune::Key::Text(key) if key == " ") {
+            if s.player.id.is_some() {
+                s.player.toggle();
+            } else {
+                player::next_track(s);
+            }
+            return true;
+        }
+    }
+    views::library::on_escape(s, event, tx)
 }
 
 fn run_mcp() -> ExitCode {
