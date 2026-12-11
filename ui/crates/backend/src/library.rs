@@ -64,7 +64,16 @@ pub struct LibraryPlaylist {
     pub kind: PlaylistKind,
     pub parent_id: Option<Id>,
     pub count: usize,
+    pub track_ids: Vec<Id>,
+    pub last_added: Option<i64>,
     pub is_manual: bool,
+}
+
+#[derive(Clone)]
+pub struct PlaylistChange {
+    pub playlist: Option<Id>,
+    pub before: Vec<Id>,
+    pub after: Vec<Id>,
 }
 
 pub struct LibraryCounts {
@@ -245,30 +254,12 @@ impl Backend {
         let mut state = {
             let store = self.store.lock().unwrap();
             let db = &store.conn;
-            let mut query = db.prepare(
-                "SELECT p.id,p.name,p.is_manual IS 1,
-            (SELECT COUNT(*) FROM memberships m JOIN tracks t ON t.id=m.track_id
-                WHERE m.playlist_id=p.id AND t.missing=0),
-            p.kind,p.parent_id
-            FROM playlists p ORDER BY p.sort,p.name",
-            )?;
-            let playlists = query
-                .query_map([], |row| {
-                    Ok(LibraryPlaylist {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        is_manual: row.get(2)?,
-                        count: row.get(3)?,
-                        kind: row.get(4)?,
-                        parent_id: row.get(5)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut memberships: HashMap<Id, Vec<Id>> = HashMap::new();
-            let mut query = db.prepare("SELECT track_id,playlist_id FROM memberships")?;
-            for row in query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
-                let (id, playlist) = row?;
-                memberships.entry(id).or_default().push(playlist);
+            let lists = store.playlists()?;
+            for p in &lists {
+                for &id in &p.track_ids {
+                    memberships.entry(id).or_default().push(p.id);
+                }
             }
             let mut query = db.prepare("SELECT track_id FROM pending_deletes")?;
             let pending = query
@@ -301,6 +292,21 @@ impl Backend {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let available: HashSet<_> = tracks.iter().map(|t| t.id).collect();
+            let recent = db.prepare(
+                "SELECT playlist,MAX(id) FROM ops WHERE kind='add_to' AND undone=0 AND playlist IS NOT NULL GROUP BY playlist"
+            )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_,_>>>()?;
+            let playlists: Vec<_> = lists.into_iter().map(|p| LibraryPlaylist {
+                id: p.id,
+                last_added: recent.get(&p.name).copied(),
+                name: p.name,
+                kind: p.kind,
+                parent_id: p.parent_id,
+                is_manual: p.is_manual,
+                count: p.track_ids.iter().filter(|id| available.contains(id)).count(),
+                track_ids: p.track_ids,
+            }).collect();
             let duplicates = duplicates::find(db)?;
             let learn_open = db.query_row(
                 "SELECT COUNT(*) FROM learn_videos WHERE status IN ('queued','watching')",
@@ -342,11 +348,42 @@ impl Backend {
         Ok(result)
     }
 
-    pub fn order_playlists(&self, ids: &[Id]) -> Result<()> {
+    pub fn edit_playlists(&self, changes: &[PlaylistChange]) -> Result<()> {
         self.write_library(|tx| {
-            let mut query = tx.prepare("UPDATE playlists SET sort=? WHERE id=?")?;
-            for (index, id) in ids.iter().enumerate() {
-                query.execute(params![index + 1, id])?;
+            for change in changes {
+                let PlaylistChange { playlist, before, after } = change;
+                let old: HashSet<_> = before.iter().copied().collect();
+                let new: HashSet<_> = after.iter().copied().collect();
+                ensure!(new.len() == after.len(), "Duplicate playlist entry");
+                let mut read = tx.prepare(if playlist.is_some() {
+                    "SELECT track_id FROM memberships WHERE playlist_id=? ORDER BY sort,track_id"
+                } else {
+                    "SELECT id FROM playlists WHERE kind='playlist' ORDER BY sort,name"
+                })?;
+                let current = read.query_map(params_from_iter(playlist.iter()), |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<Id>>>()?;
+                ensure!(current == *before, "Playlist changed. Refresh and try again.");
+                if let Some(id) = playlist {
+                    let kind: PlaylistKind = tx.query_row("SELECT kind FROM playlists WHERE id=?", [id], |r| r.get(0))?;
+                    ensure!(kind == PlaylistKind::Playlist, "This list is read-only");
+                    let add: Vec<_> = after.iter().copied().filter(|t| !old.contains(t)).collect();
+                    let remove: Vec<_> = before.iter().copied().filter(|t| !new.contains(t)).collect();
+                    actions::change_members(tx, *id, &add, true)?;
+                    actions::change_members(tx, *id, &remove, false)?;
+                    if before.iter().filter(|t| new.contains(t)).chain(add.iter()).eq(after) {
+                        continue;
+                    }
+                    let mut write = tx.prepare("UPDATE memberships SET sort=? WHERE playlist_id=? AND track_id=?")?;
+                    for (index, track) in after.iter().enumerate() {
+                        write.execute(params![index + 1, id, track])?;
+                    }
+                } else {
+                    ensure!(old == new, "The playlists have changed");
+                    let mut write = tx.prepare("UPDATE playlists SET sort=? WHERE id=?")?;
+                    for (index, id) in after.iter().enumerate() {
+                        write.execute(params![index + 1, id])?;
+                    }
+                }
             }
             Ok(())
         })
@@ -744,4 +781,31 @@ impl Backend {
     pub fn learn_thumbnail(&self, id: &str) -> Result<Vec<u8>> {
         media::Art::new(&self.data_dir).get(id)
     }
+}
+
+#[test]
+fn moving_tracks_preserves_playlist_order_and_undo_restores_it() -> Result<()> {
+    let db = Backend::open_in_memory()?;
+    let source = db.create_playlist("Main")?;
+    let target = db.create_playlist("Late")?;
+    let a = db.register_audio_file("A.wav".as_ref())?;
+    let b = db.register_audio_file("B.wav".as_ref())?;
+    let c = db.register_audio_file("C.wav".as_ref())?;
+    db.membership(source, &[c, b, a], true)?;
+    db.membership(target, &[b], true)?;
+    let mut change = [
+        PlaylistChange { playlist: Some(source), before: vec![c, b, a], after: vec![b] },
+        PlaylistChange { playlist: Some(target), before: vec![b], after: vec![b, c, a] },
+    ];
+    db.edit_playlists(&change)?;
+    let read = || -> Result<_> {
+        Ok(db.state()?.playlists.into_iter().map(|p| p.track_ids).collect::<Vec<_>>())
+    };
+    assert_eq!(read()?, [vec![b], vec![b, c, a]]);
+    for edit in &mut change {
+        std::mem::swap(&mut edit.before, &mut edit.after);
+    }
+    db.edit_playlists(&change)?;
+    assert_eq!(read()?, [vec![c, b, a], vec![b]]);
+    Ok(())
 }

@@ -326,6 +326,20 @@ pub(crate) fn add_track(s: &mut State, track: Id) {
     insert_track(s, track, false);
 }
 
+pub(crate) fn add_tracks(s: &mut State, ids: Vec<Id>) {
+    if !can_switch(s) { return; }
+    let Some(draft) = draft(s) else { return };
+    let fresh: Vec<_> = ids.into_iter().filter(|id| !draft.track_ids.contains(id)).collect();
+    if fresh.is_empty() {
+        s.notice = Some(format!("Already in {}", draft.name));
+    } else if fresh.len() + draft.track_ids.len() > 500 {
+        s.notice = Some("Select fewer tracks. Sets hold up to 500.".into());
+    } else {
+        s.notice = Some(format!("Added {} to {}", fresh.len(), draft.name));
+        edit(s, |draft| draft.track_ids.extend(fresh));
+    }
+}
+
 pub(crate) fn contains_track(s: &State, track: Id) -> bool {
     s.set
         .draft

@@ -722,10 +722,13 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
         CrateTab::YourTakes => Vec::new(),
         CrateTab::HeadphoneCues => s.practise.headphone_cues.iter().copied()
             .filter(|id| data.tracks.iter().any(|t| t.id == *id && matches(t))).collect(),
-        tab => data.tracks.iter().filter(|t| match tab {
-            CrateTab::Playlist(pid) => t.playlists.contains(pid),
-            _ => true,
-        }).filter(|t| matches(t)).map(|t| t.id).collect(),
+        CrateTab::Playlist(pid) => {
+            let visible: HashSet<_> = data.tracks.iter()
+                .filter(|t| t.playlists.contains(pid) && matches(t)).map(|t| t.id).collect();
+            data.playlists.iter().find(|p| p.id == *pid).into_iter()
+                .flat_map(|p| p.track_ids.iter().copied()).filter(|id| visible.contains(id)).collect()
+        }
+        CrateTab::Collection => data.tracks.iter().filter(|t| matches(t)).map(|t| t.id).collect(),
     }
 }
 
