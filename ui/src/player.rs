@@ -994,17 +994,20 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
             let span = (x(phrase.end) - left).max(0.0);
             let (bg, _) = practise::phrase_palette(&phrase.label);
             let target = phrase.start;
+            let position = if target > 0.0 { time(target) } else { "0:00".into() };
+            let hint = format!("Jump to {} at {position}", phrase.label);
             let repeated = idx > 0 && a.phrases[idx - 1].label == phrase.label;
             strip = strip.child(clickable(
                 row()
                     .absolute(left, 0.0)
+                    .help(hint.clone())
                     .size(span, 22.0)
                     .center()
                     .fill(bg.alpha(0.18))
                     .hover_fill(bg.alpha(0.35))
                     .border_sides([2.0, 0.0, 0.0, 0.0], bg.alpha(0.75))
                     .children(repeated.then(|| el().absolute(0.0, 0.0).size(1.0, 6.0).fill(bg))),
-                format!("Jump to {} at {}", phrase.label, time(target)),
+                hint,
                 format!("now-phrase-{idx}"),
                 move |s| s.player.seek_seconds(target),
             ));

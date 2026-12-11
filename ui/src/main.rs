@@ -654,6 +654,16 @@ fn top(s: &State) -> El {
                 .justify_end()
                 .center_y()
                 .gap(10.0);
+            if matches!(s.tab, Tab::Library | Tab::Set) && s.player.id.is_none() && s.player.queue.is_empty() {
+                right = right.child(clickable(
+                    el().size(34.0, 34.0).center().radius(6.0).hover_fill(RAISED)
+                        .help("Open player and queue")
+                        .child(kit::icon("queue", 18.0, SECONDARY)),
+                    "Open player and queue",
+                    "preview-expand",
+                    |s| s.player.toggle_expanded(),
+                ));
+            }
             if let Some(secs) = views::practise::recording_secs(s) {
                 let total = secs.max(0.0).floor() as u64;
                 let rec_label = format!("REC {:02}:{:02}", total / 60, total % 60);

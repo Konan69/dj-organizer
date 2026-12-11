@@ -1472,7 +1472,6 @@ fn phrase_ribbon(
             strip = strip.child(el().grow(weight).min_w(0.0).h(14.0).fill(bg.alpha(0.38)));
         }
     } else {
-        if track_id.is_some_and(|id| s.facts.get(&id).is_some_and(|f| f.beat_source.is_some())) { return strip; }
         let analyzing = track_id.is_some() && s.analysis_status.active == track_id;
         let label = if analyzing {
             "ANALYZING..."
