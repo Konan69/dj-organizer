@@ -219,7 +219,7 @@ pub(crate) fn observe(s: &mut State, snap: &LiveEngineSnapshot) -> bool {
             if b.playing
                 && b.fader > 0.05
                 && snap.crossfader > 0.05
-                && (!a.playing || a.fader < 0.05 || snap.crossfader > 0.95) =>
+                && (!a.playing || a.fader <= 0.05 || snap.crossfader > 0.95) =>
         {
             Step::ListenBack
         }
@@ -268,7 +268,11 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
             "Your move",
             "Bring in deck 2 when it feels right, or try the lead-in again.",
         ),
-        Step::Finish => ("Listen to the switch", "Can you hear where the new groove takes over?"),
+        Step::Finish if !snap.decks[1].playing => ("Bring it back", "Press PLAY on the right deck to hear the new track."),
+        Step::Finish if snap.decks[1].fader <= 0.05 || snap.crossfader <= 0.05 => (
+            "Bring in the new track", "Center the crossfader and raise channel 2 so you can hear it.",
+        ),
+        Step::Finish => ("Finish the switch", "Lower channel 1 until only the new track is playing."),
         Step::ListenBack => (
             "How did that feel?",
             "Try the same move again, or let the new track play.",

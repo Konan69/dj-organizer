@@ -1964,6 +1964,10 @@ fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
     let [a, b] = current_snapshot(&s).decks;
     assert_eq!((a.position_sec, a.playing), (0.25, true));
     assert_eq!((b.position_sec, b.playing), (0.75, false));
+    assert!(matches!(s.practise.flx4.sent_leds(), [
+        midi::Flx4Led::Play { deck: Deck::One, on: true },
+        midi::Flx4Led::Play { deck: Deck::Two, on: false }
+    ]));
 }
 
 fn retry(s: &mut State) {
@@ -1976,6 +1980,7 @@ fn retry(s: &mut State) {
         let engine = ensure_engine(s);
         engine.seek(deck, position);
         engine.set_playing(deck, playing);
+        s.practise.flx4.send_led(midi::Flx4Led::Play { deck, on: playing });
     }
     publish_live_state(s);
 }
