@@ -241,7 +241,7 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
     let Some(step) = g.step else { return el() };
     let before = snap.decks[0].position_sec < g.change;
     let (title, hint) = match step {
-        Step::Listen if snap.crossfader < 0.05 || snap.crossfader > 0.95 => {
+        Step::Listen | Step::Lead if snap.crossfader <= 0.05 || snap.crossfader >= 0.95 => {
             ("Set up the mix", "Center the crossfader so you can hear both channels.")
         }
         Step::Listen => (
