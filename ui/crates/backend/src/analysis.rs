@@ -453,18 +453,14 @@ fn downsample_rgb(low: &[u8], mid: &[u8], high: &[u8], bins: usize) -> Vec<[u8; 
     if len == 0 {
         return Vec::new();
     }
-    let scale = |v: u8| ((u16::from(v) * 255) / 100).min(255) as u8;
     (0..bins)
         .map(|i| {
             let start = i * len / bins;
             let end = ((i + 1) * len / bins).max(start + 1).min(len);
-            let mut peaks = [0u8; 3];
-            for idx in start..end {
-                peaks[0] = peaks[0].max(scale(low[idx]));
-                peaks[1] = peaks[1].max(scale(mid[idx]));
-                peaks[2] = peaks[2].max(scale(high[idx]));
-            }
-            peaks
+            [low, mid, high].map(|band| {
+                let sum = band[start..end].iter().map(|&v| f32::from(v).powi(2)).sum::<f32>();
+                ((sum / (end - start) as f32).sqrt() * 2.55).round() as u8
+            })
         })
         .collect()
 }
@@ -479,9 +475,9 @@ fn downsample_mono(samples: &[u8], bins: usize) -> Vec<[u8; 3]> {
         .map(|i| {
             let start = i * len / bins;
             let end = ((i + 1) * len / bins).max(start + 1).min(len);
-            let raw = samples[start..end].iter().copied().max().unwrap_or(0);
-            let v = ((u16::from(raw) * 255) / u16::from(peak)).min(255) as u8;
-            [v / 3, (u16::from(v) * 2 / 3) as u8, v]
+            let sum = samples[start..end].iter().map(|&v| f32::from(v).powi(2)).sum::<f32>();
+            let v = ((sum / (end - start) as f32).sqrt() * 255.0 / f32::from(peak)).round() as u8;
+            [v, 0, 0]
         })
         .collect()
 }

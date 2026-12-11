@@ -17,10 +17,10 @@ use backend::prep::Rehearsal;
 use backend::{Id, PlaylistKind};
 use midi::{Deck, EqBand, Flx4Bridge, Flx4Event, Flx4Status};
 use rune::{
-    Align, Color, El, GrowthSpec, LineCap, ScrollSpec, Shape, TextStyle, Tx, canvas_with, col, el,
+    Align, Color, El, GrowthSpec, ScrollSpec, Shape, TextEdit, TextStyle, Tx, canvas_with, col, el,
     row, text,
 };
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
 
 use crate::agent::{self, DeckContext};
@@ -143,41 +143,6 @@ pub(crate) fn phrase_palette(label: &str) -> (Color, Color) {
     }
 }
 
-pub(crate) fn pioneer_rgb_color(lo: f32, md: f32, hi: f32, alpha: f32) -> (Color, Color) {
-    let sum = (lo + md + hi).max(1e-4);
-    let nl = lo / sum;
-    let nm = md / sum;
-    let nh = hi / sum;
-    let (r, g, b) = if nl >= nm && nl >= nh {
-        let warm = (nm * 1.4).clamp(0.0, 1.0);
-        let mag = (nh * 1.6).clamp(0.0, 1.0);
-        (
-            255u8,
-            (52.0 + warm * 92.0) as u8,
-            (56.0 + mag * 140.0) as u8,
-        )
-    } else if nh >= nm {
-        (
-            (48.0 + nl * 140.0).min(255.0) as u8,
-            (158.0 + nm * 72.0).min(255.0) as u8,
-            255u8,
-        )
-    } else {
-        (
-            (62.0 + nl * 175.0).min(255.0) as u8,
-            (196.0 + nm * 55.0).min(255.0) as u8,
-            (142.0 + nh * 105.0).min(255.0) as u8,
-        )
-    };
-    let cr = r.saturating_add(62);
-    let cg = g.saturating_add(62);
-    let cb = b.saturating_add(62);
-    (
-        srgb_alpha(r, g, b, alpha),
-        srgb_alpha(cr, cg, cb, alpha * 0.80),
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SessionMode {
     #[default]
@@ -231,6 +196,8 @@ pub(crate) struct PractiseState {
     restart: Option<[(f64, bool); 2]>,
     session_mode: SessionMode,
     crate_tab: CrateTab,
+    crate_search: TextEdit,
+    wave_bars: f64,
     selected_row: usize,
     headphone_cues: Vec<Id>,
     attempts: Vec<Attempt>,
@@ -271,6 +238,8 @@ impl Default for PractiseState {
             restart: None,
             session_mode: SessionMode::Drill,
             crate_tab: CrateTab::Collection,
+            crate_search: TextEdit::default(),
+            wave_bars: 2.0,
             selected_row: 0,
             headphone_cues: Vec::new(),
             attempts: Vec::new(),
@@ -725,6 +694,16 @@ pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
     }
 }
 
+pub(crate) fn open_playlist(s: &mut State, id: Id) {
+    s.player.pause();
+    learn::challenge::end(s);
+    s.practise.auto_loaded = true;
+    s.practise.crate_tab = CrateTab::Playlist(id);
+    s.practise.crate_search = TextEdit::default();
+    s.practise.selected_row = 0;
+    switch_tab(s, Tab::Practise);
+}
+
 fn crate_track_ids(s: &State) -> Vec<Id> {
     let Some(data) = &s.data else {
         return Vec::new();
@@ -735,16 +714,17 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
         }
         return data.tracks.iter().map(|t| t.id).collect();
     }
+    let query = s.practise.crate_search.text.trim().to_lowercase();
+    let matches = |t: &backend::Track| query.is_empty() || t.name().to_lowercase().contains(&query)
+        || t.artist.as_ref().is_some_and(|a| a.to_lowercase().contains(&query));
     match &s.practise.crate_tab {
-        CrateTab::Collection => data.tracks.iter().map(|t| t.id).collect(),
-        CrateTab::HeadphoneCues => s.practise.headphone_cues.clone(),
         CrateTab::YourTakes => Vec::new(),
-        CrateTab::Playlist(pid) => data
-            .tracks
-            .iter()
-            .filter(|t| t.playlists.contains(pid))
-            .map(|t| t.id)
-            .collect(),
+        CrateTab::HeadphoneCues => s.practise.headphone_cues.iter().copied()
+            .filter(|id| data.tracks.iter().any(|t| t.id == *id && matches(t))).collect(),
+        tab => data.tracks.iter().filter(|t| match tab {
+            CrateTab::Playlist(pid) => t.playlists.contains(pid),
+            _ => true,
+        }).filter(|t| matches(t)).map(|t| t.id).collect(),
     }
 }
 
@@ -1190,10 +1170,11 @@ fn zoomed_wave_lane(
     position_sec: f64,
     bpm: f64,
     height: f32,
+    bars: f64,
 ) -> El {
     let bpm = if bpm > 20.0 { bpm } else { 128.0 };
     let bar_sec = 240.0 / bpm;
-    let half_window = bar_sec;
+    let half_window = bar_sec * bars / 2.0;
     let view_start = position_sec - half_window;
     let view_end = position_sec + half_window;
     let span = (view_end - view_start).max(1.0);
@@ -1212,36 +1193,24 @@ fn zoomed_wave_lane(
         if let Some(samples) = pcm.as_deref().filter(|v| !v.is_empty()) {
             let rate = f64::from(audio::DEFAULT_SAMPLE_RATE);
             let frame = |x| ((to_t(x).max(0.0) * rate) as usize).min(samples.len());
-            let mut previous = samples[frame(0.0).saturating_sub(1)][0];
-            let low = srgb_color(42,124,242);
-            let body = srgb_color(230,73,177);
-            let high = srgb_color(255,169,64);
+            let bands = analysis.as_ref().and_then(|a| a.bands.as_ref());
             for i in 0..w.ceil() as usize {
                 let x = i as f32;
                 let slice = &samples[frame(x)..frame(x+1.0)];
                 if slice.is_empty() { continue; }
                 let mut power = 0.0;
-                let mut edge = 0.0;
                 let mut peak = 0.0f32;
                 for &[l,r] in slice {
-                    let v = (l+r)*0.5;
                     power += (l*l+r*r)*0.5;
-                    edge += (v-previous)*(v-previous);
-                    previous = v;
                     peak = peak.max(l.abs()).max(r.abs());
                 }
                 let rms = (power / slice.len() as f32).sqrt();
-                let amplitude = (0.85*rms + 0.22*peak).min(1.0)*mid;
-                if amplitude < 0.15 { continue; }
-                let bright = ((edge / power.max(1e-6)).sqrt()*2.0).min(1.0);
-                let tint = if bright < 0.5 {
-                    low.mix(body,bright*2.0)
-                } else {
-                    body.mix(high,bright*2.0-1.0)
-                };
-                let inner = amplitude * (0.24 + bright*0.44);
-                shape = shape.rect([x,mid-amplitude,1.0,amplitude*2.0],tint.alpha(0.89))
-                    .rect([x,mid-inner,1.0,inner*2.0],tint.mix(Color::WHITE,0.23+bright*0.50));
+                let amplitude = (0.78 * rms + 0.22 * peak).min(1.0) * mid * 0.875;
+                let levels = bands.and_then(|b| {
+                    let idx = (to_t(x) * b.rate) as usize;
+                    Some([*b.low.get(idx)?, *b.mid.get(idx)?, *b.high.get(idx)?])
+                }).unwrap_or([1.0, 0.0, 0.0]);
+                shape = crate::kit::wave_column(shape, x, 1.0, mid, amplitude, levels, 0.96);
             }
         }
 
@@ -1284,6 +1253,7 @@ fn zoomed_wave_lane(
     })
     .w_full()
     .h(height)
+    .shrink()
 }
 
 pub(crate) fn overview_wave(
@@ -1299,9 +1269,6 @@ pub(crate) fn overview_wave(
             return shape;
         }
         let mid = h * 0.5;
-        let bass_color = srgb_color(45,135,235);
-        let mid_color = srgb_color(246,92,165);
-        let high_color = rb_amber();
         let bands = analysis.as_ref().and_then(|a| a.bands.as_ref());
         let n = bands.map_or(0, |b| b.low.len().min(b.mid.len()).min(b.high.len()));
         for x in 0..w.ceil() as usize {
@@ -1309,7 +1276,7 @@ pub(crate) fn overview_wave(
                 let start = (x*n / w.ceil() as usize).min(n-1);
                 let end = ((x+1)*n / w.ceil() as usize).max(start+1).min(n);
                 let level = |v: &[f32]| {
-                    v[start..end].iter().sum::<f32>() / (end-start) as f32 / 100.0
+                    (v[start..end].iter().map(|v| v * v).sum::<f32>() / (end-start) as f32).sqrt() / 100.0
                 };
                 (level(&b.low),level(&b.mid),level(&b.high))
             } else if let Some(rgb) = overview.as_deref().filter(|r| !r.is_empty()) {
@@ -1319,13 +1286,15 @@ pub(crate) fn overview_wave(
                 break;
             };
             let amp = low.max(midrange).max(high).min(1.0);
-            let bright = (high+midrange*0.45)/(low+midrange+high).max(0.001);
-            let tint = bass_color.mix(mid_color, (bright*1.7).min(1.0))
-                .mix(high_color,(bright*2.0-1.0).max(0.0));
-            let top = amp*mid*0.94;
-            let inner = top*(0.25+bright*0.6);
-            shape = shape.rect([x as f32,mid-top,1.0,top*2.0],tint)
-                .rect([x as f32,mid-inner,1.0,inner*2.0],tint.mix(Color::WHITE,0.32));
+            shape = crate::kit::wave_column(shape, x as f32, 1.0, mid,
+                amp * (mid - 3.0).max(0.0), [low, midrange, high], 0.96);
+        }
+        if let Some(a) = analysis.as_ref().filter(|a| a.duration > 0.0) {
+            for cue in &a.cues {
+                let x = (cue.time / a.duration) as f32 * w;
+                shape = shape.fill([[x, 0.0], [x+6.0, 0.0], [x, 6.0]], rb_ink())
+                    .rect([x, 0.0, 1.0, h], rb_ink().alpha(0.65));
+            }
         }
         let px = (w * played_frac.clamp(0.0, 1.0)).clamp(1.0, w - 1.0);
         shape.rect([0.0,0.0,px,h],Color::BLACK.alpha(0.32)).rect([px - 0.8, 0.0, 1.6, h], Color::WHITE)
@@ -1335,36 +1304,11 @@ pub(crate) fn overview_wave(
 }
 
 fn mini_wave(overview: Option<Arc<Vec<[u8; 3]>>>) -> El {
-    canvas_with(move |[w, h], _| {
-        let mut shape = Shape::new().view_box(w, h);
-        shape = shape.rect([0.0, 0.0, w, h], rb_black());
-        let Some(rgb) = overview.as_ref().filter(|v| !v.is_empty()) else {
-            return shape.line([0.0, h * 0.5], [w, h * 0.5], 1.0, LineCap::Butt, Color::WHITE.alpha(0.14));
-        };
-        let n = rgb.len();
-        let mid = h * 0.5;
-        let step = 1.8_f32;
-        let mut x = 0.0_f32;
-        while x < w {
-            let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
-            let [r, g, b] = rgb[idx];
-            let lo = f32::from(r) / 255.0;
-            let md = f32::from(g) / 255.0;
-            let hi = f32::from(b) / 255.0;
-            let amp = lo.max(md).max(hi);
-            let bh = (amp * mid * 0.92).max(if amp > 0.03 { 1.0 } else { 0.0 });
-            if bh > 0.4 {
-                let (col, _) = pioneer_rgb_color(lo, md, hi, 0.95);
-                shape = shape.rect([x, mid - bh, 1.4, bh * 2.0], col);
-            }
-            x += step;
-        }
-        shape
-    })
-    .w(132.0)
-    .h(18.0)
-    .radius(2.0)
-    .clip_rounded(2.0)
+    let wave = match overview {
+        Some(rgb) => crate::kit::waveform_canvas(rgb, None, false),
+        None => el().center_y().child(el().h(1.0).w_full().fill(rb_line())),
+    };
+    wave.w(132.0).h(24.0).clip_rounded(2.0)
 }
 
 fn phrase_ribbon(
@@ -1550,8 +1494,9 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 publish_live_state(s);
             }));
     let played_frac = if duration > 0.0 { (elapsed / duration) as f32 } else { 0.0 };
+    let has_phrases = analysis.as_ref().is_some_and(|a| !a.phrases.is_empty());
     let overview = col().grow(1.0).min_w(0.0)
-        .child(overview_wave(analysis.clone(), overview, played_frac, 44.0)
+        .child(overview_wave(analysis.clone(), overview, played_frac, if has_phrases { 44.0 } else { 30.0 })
             .key(format!("deck-{}-seek", deck.number()))
             .on_drag(move |s: &mut State, drag, _| {
                 if !drag.cancelled() && drag.w > 0.0 && duration > 0.0 {
@@ -2135,20 +2080,9 @@ fn tree_item(
     )
 }
 
-fn crate_browser(s: &State) -> El {
+fn crate_browser(s: &State, k: &Kit) -> El {
     let total_tracks = s.data.as_ref().map_or(0, |d| d.tracks.len());
-    let playlists: Vec<(Id, String, usize)> = s
-        .data
-        .as_ref()
-        .map(|d| {
-            d.playlists
-                .iter()
-                .filter(|p| p.kind != PlaylistKind::Folder && p.count > 0)
-                .map(|p| (p.id, p.name.clone(), p.count))
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let playlists = s.data.as_ref().map_or(&[][..], |d| d.playlists.as_slice());
     let mut tree = col()
         .padding(6.0)
         .gap(2.0)
@@ -2182,18 +2116,20 @@ fn crate_browser(s: &State) -> El {
                 s.practise.selected_row = 0;
             },
         ));
-    for (pid, name, count) in &playlists {
-        let pid = *pid;
-        tree = tree.child(tree_item(
-            name,
-            *count,
-            s.practise.crate_tab == CrateTab::Playlist(pid),
-            format!("crate-tree-pl-{pid}"),
-            move |s| {
-                s.practise.crate_tab = CrateTab::Playlist(pid);
-                s.practise.selected_row = 0;
-            },
-        ));
+    for (kind, group) in [(PlaylistKind::Playlist, "Playlists"), (PlaylistKind::Smart, "Smart lists"), (PlaylistKind::History, "History")] {
+        let mut entries = playlists.iter().filter(|p| p.kind == kind && p.count > 0).peekable();
+        if entries.peek().is_none() { continue; }
+        tree = tree.child(text(group).font(TextStyle::new(11.5, 650.0)).color(rb_dim()).px(8.0).mt(12.0));
+        for playlist in entries {
+            let pid = playlist.id;
+            tree = tree.child(tree_item(
+                &playlist.name, playlist.count, s.practise.crate_tab == CrateTab::Playlist(pid),
+                format!("crate-tree-pl-{pid}"), move |s| {
+                    s.practise.crate_tab = CrateTab::Playlist(pid);
+                    s.practise.selected_row = 0;
+                },
+            ));
+        }
     }
 
     let left_pane = col()
@@ -2206,7 +2142,26 @@ fn crate_browser(s: &State) -> El {
     let right_body = if s.practise.crate_tab == CrateTab::YourTakes {
         takes_table(s)
     } else {
-        track_table(s)
+        let name = match s.practise.crate_tab {
+            CrateTab::Playlist(id) => playlists.iter().find(|p| p.id == id).map_or("Playlist", |p| p.name.as_str()),
+            CrateTab::HeadphoneCues => "Headphone cues",
+            _ => "Collection",
+        };
+        col().grow(1.0).min_h(0.0)
+            .child(row().h(40.0).px(12.0).gap(8.0).center_y().fill(rb_panel())
+                .child(text(name).font(TextStyle::new(14.0, 650.0)).color(rb_ink()).truncate().grow(1.0))
+                .child(TextInput::new(&s.practise.crate_search)
+                    .label("Search this crate").placeholder("Search title or artist").height(28.0)
+                    .on_edit(|s: &mut State| &mut s.practise.crate_search)
+                    .on_change(|s: &mut State, _| s.practise.selected_row = 0)
+                    .build(k).key("crate-search").w(224.0))
+                .children((!s.practise.crate_search.text.is_empty()).then(|| clickable(
+                    el().size(24.0,24.0).center().child(icon("x",14.0,rb_sec())),
+                    "Clear search", "clear-crate-search", |s| {
+                        s.practise.crate_search = TextEdit::default();
+                        s.practise.selected_row = 0;
+                    }))))
+            .child(track_table(s))
     };
 
     let right_pane = col()
@@ -2346,7 +2301,7 @@ fn takes_table(s: &State) -> El {
                                 format!("take-retry-{attempt_id}"),
                                 move |s| {
                                     s.request(move |db| db.get_attempt(attempt_id), |s, result| match result {
-                                        Ok(Some((take, events))) => sequence::replay(s, &take, &events),
+                                        Ok(Some((take, events))) => sequence::replay(s, &take, &events, false),
                                         Ok(None) => s.notice = Some("Take unavailable".into()),
                                         Err(err) => s.notice = Some(err),
                                     });
@@ -2386,7 +2341,9 @@ fn track_table(s: &State) -> El {
     let ids = Arc::new(crate_track_ids(s));
     let count = ids.len();
     let body = if count == 0 {
-        let msg = if s.practise.crate_tab == CrateTab::HeadphoneCues {
+        let msg = if !perform && !s.practise.crate_search.text.is_empty() {
+            "No tracks match"
+        } else if s.practise.crate_tab == CrateTab::HeadphoneCues {
             "No headphone cues yet. Click CUE on any track to queue it."
         } else {
             "No tracks in this crate."
@@ -2561,7 +2518,7 @@ fn track_table(s: &State) -> El {
         .child(body)
 }
 
-pub(crate) fn view(s: &State, _: &Kit) -> El {
+pub(crate) fn view(s: &State, k: &Kit) -> El {
     let snap = current_snapshot(s);
     let lane = |deck: Deck| {
         let d = &snap.decks[deck.index()];
@@ -2569,9 +2526,17 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         let analysis = id.and_then(|i| s.practise.deck_analyses.get(&i).cloned());
         let pcm = s.practise.engine.as_ref().map(|e| e.deck_pcm(deck));
         let bpm = id.and_then(|i| s.facts.get(&i)?.bpm).unwrap_or(d.bpm);
-        zoomed_wave_lane(analysis, pcm, d.position_sec, bpm, 96.0)
+        zoomed_wave_lane(analysis, pcm, d.position_sec, bpm, 96.0, s.practise.wave_bars)
     };
     let wave_well = col().w_full().fill(rb_black())
+        .shrink().min_h(49.0)
+        .key("deck-waves")
+        .help("Scroll to zoom both decks. Double-click to reset.")
+        .on_wheel(move |s: &mut State, e, _| {
+            s.practise.wave_bars = (s.practise.wave_bars * (f64::from(e.dy) * 0.005).exp()).clamp(1.0, 8.0);
+            true
+        })
+        .on_double_press(|s: &mut State| s.practise.wave_bars = 2.0)
         .child(lane(Deck::One))
         .child(el().w_full().h(1.0).fill(rb_hi()))
         .child(lane(Deck::Two));
@@ -2588,6 +2553,7 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .key("practice-view")
         .grow(1.0)
         .min_h(0.0)
+        .scroll(ScrollSpec::default())
         .fill(rb_black())
         .child(coach_strip(s, &snap))
         .children(s.practise.run.as_ref().filter(|_| s.tab == Tab::Practise).map(|run| run.strip(s)))
@@ -2596,8 +2562,8 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .child(if learn::challenge::guided(s) {
             learn::challenge::guide(s, &snap)
         } else if s.tab == Tab::Perform {
-            track_table(s)
+            track_table(s).min_h(86.0)
         } else {
-            crate_browser(s)
+            crate_browser(s, k).min_h(108.0)
         })
 }

@@ -71,7 +71,7 @@ impl Run {
         }
     }
 
-    pub(crate) fn load(self, s: &mut State) {
+    pub(crate) fn load(self, s: &mut State, resume: Option<[f64; 2]>) {
         if recording_secs(s).is_some() || current_snapshot(s).decks.iter().any(|d| d.playing) {
             s.notice = Some("Pause both decks and finish recording before changing pairs.".into());
             return;
@@ -96,6 +96,13 @@ impl Run {
             pair.cues.map(Some),
         );
         if current_snapshot(s).decks.map(|d| d.track_id) == [Some(a), Some(b)] {
+            if let Some(positions) = resume {
+                for deck in [Deck::One, Deck::Two] {
+                    ensure_engine(s).seek(deck, positions[deck.index()]);
+                }
+                s.practise.restart = Some(positions.map(|p| (p, false)));
+                publish_live_state(s);
+            }
             s.practise.run = Some(self);
         }
     }
@@ -160,7 +167,7 @@ impl Run {
             bar = bar.child(control("Previous", "skipBack", false, "sequence-prev", |s| {
                 if let Some(mut run) = s.practise.run.clone() {
                     run.current -= 1;
-                    run.load(s);
+                    run.load(s, None);
                 }
             }));
         }
@@ -168,7 +175,7 @@ impl Run {
             bar = bar.child(control("Next pair", "skipFwd", true, "sequence-next", |s| {
                 if let Some(mut run) = s.practise.run.clone() {
                     run.current += 1;
-                    run.load(s);
+                    run.load(s, None);
                 }
             }));
         }
@@ -176,23 +183,15 @@ impl Run {
     }
 }
 
-pub(crate) fn replay(s: &mut State, take: &Attempt, events: &[AttemptEvent]) {
-    let cues = [1, 2].map(|deck| {
-        events
-            .iter()
-            .find(|e| e.deck == deck && e.kind == "position")
-            .map(|e| e.value)
-    });
-    if let Some(mut run) = Run::recorded(events) {
-        let pair = &mut run.pairs[run.current];
-        for (cue, position) in pair.cues.iter_mut().zip(cues) {
-            if let Some(position) = position {
-                *cue = position;
-            }
-        }
-        run.load(s);
+pub(crate) fn replay(s: &mut State, take: &Attempt, events: &[AttemptEvent], from_learn: bool) {
+    let positions = [1, 2].map(|deck| events.iter()
+        .find(|e| e.deck == deck && e.kind == "position").map(|e| e.value));
+    if let Some(run) = Run::recorded(events) {
+        let resume = positions[0].zip(positions[1]).map(|(a, b)| [a, b]);
+        run.load(s, resume);
     } else if let Some(a) = take.from_track_id {
-        open_pair_on_flx4(s, a, take.to_track_id, None, 16, cues);
+        let (bars, cues) = if from_learn { (16, positions) } else { (s.practise.active_bars, [None; 2]) };
+        open_pair_on_flx4(s, a, take.to_track_id, None, bars, cues);
     }
 }
 

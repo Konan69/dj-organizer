@@ -27,7 +27,7 @@ pub(crate) struct StudioState {
     timeline: Arc<Timeline>,
     drawing: u64,
     selected: Option<String>,
-    pub(super) requested_sequence: Option<backend::prep::Sequence>,
+    pub(super) requested_sequence: Option<usize>,
     sequence: Option<usize>,
     notes: TextEdit,
     loading: bool,
@@ -150,13 +150,13 @@ fn complete_load(s: &mut State) {
     s.studio.loading = false;
     rebuild(s);
     let d = &mut s.studio;
-    if let Some(sequence) = d.requested_sequence.take()
+    if let Some(index) = d.requested_sequence.take()
+        && let Some(sequence) = d.draft.as_ref().and_then(|draft| draft.sequences.get(index))
         && let Some(first) = d.timeline.clips.windows(sequence.track_ids.len())
             .position(|clips| clips.iter().map(|c| c.id).eq(sequence.track_ids.iter().copied()))
     {
         let ids = &sequence.track_ids;
-        d.sequence = d.draft.as_ref().and_then(|draft| draft.sequences.iter()
-            .position(|seq| seq.name == sequence.name && seq.track_ids == *ids));
+        d.sequence = Some(index);
         let incoming = &d.timeline.transitions[first];
         let outgoing = &d.timeline.transitions[first + ids.len() - 2];
         let from = (incoming.start - 16.0 * incoming.beat).max(0.0);
@@ -686,7 +686,7 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
                     let sequence = d.sequence.and_then(|n| draft.sequences.get(n));
                     let run = super::practise::sequence::Run::from_studio(draft, &d.timeline, sequence, i);
                     d.audition.pause();
-                    run.load(s);
+                    run.load(s, None);
                 })
                 .build(k).key("studio-practice").fill(ACCENT),
         );

@@ -338,33 +338,12 @@ fn waveform(
                     .max(from + 1)
                     .min(len);
                 if from < to {
-                    let peak = |samples: &[f32]| {
-                        (samples[from..to]
-                            .iter()
-                            .copied()
-                            .fold(0.0_f32, f32::max)
-                            / 100.0)
-                            .min(1.0)
-                    };
-                    let lo = peak(&b.low);
-                    let md = peak(&b.mid);
-                    let hi = peak(&b.high);
-                    let amp = lo.max(md).max(hi);
-                    let y = amp * half * 0.94;
-                    if y > 0.3 {
-                        let w = (next - x - 0.35).max(0.8);
-                        shape = shape.rect(
-                            [x, mid - y, w, 2.0 * y],
-                            kit::rgb_wave_color(lo, md, hi, 0.92),
-                        );
-                        if y > 3.0 {
-                            let core = y * 0.42;
-                            shape = shape.rect(
-                                [x, mid - core, w, 2.0 * core],
-                                kit::rgb_wave_core(lo, md, hi, 0.8),
-                            );
-                        }
-                    }
+                    let bands = [&b.low, &b.mid, &b.high].map(|samples| {
+                        let power = samples[from..to].iter().map(|v| v * v).sum::<f32>();
+                        (power / (to - from) as f32).sqrt() / 100.0
+                    });
+                    let amp = bands[0].max(bands[1]).max(bands[2]).min(1.0);
+                    shape = kit::wave_column(shape, x, next-x, mid, amp * (half-4.0).max(0.0), bands, 0.95);
                 }
                 px += step;
             }

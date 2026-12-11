@@ -1224,7 +1224,7 @@ fn take_study_pane(s: &State, attempt: &Attempt, k: &Kit) -> El {
                 if let Some(take) = s.learn.attempts.iter().find(|a| a.id == id).cloned()
                     && let Some(events) = s.learn.attempt_events.get(&id).cloned()
                 {
-                    practise::sequence::replay(s, &take, &events);
+                    practise::sequence::replay(s, &take, &events, true);
                 }
             }));
     let mut study_hdr = col().px(24.0).py(18.0).gap(16.0).fill(crate::SURFACE)

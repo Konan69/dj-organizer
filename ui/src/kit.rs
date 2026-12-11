@@ -7,7 +7,7 @@ use rune::{
     canvas_with, el, oklch, row, text,
 };
 
-use crate::{ACCENT, CONTROL, MUTED, SECONDARY, SURFACE, State, WARN, keys};
+use crate::{ACCENT, CONTROL, INK, MUTED, SECONDARY, SURFACE, State, WARN, keys};
 use backend::Id;
 
 #[derive(Default)]
@@ -161,48 +161,28 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-pub(crate) fn rgb_wave_color(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
-    let sum = (lo + md + hi).max(1e-4);
-    let nl = lo / sum;
-    let nm = md / sum;
-    let nh = hi / sum;
-    let (r, g, b) = if nl >= nm && nl >= nh {
-        let warm = (nm * 1.4).clamp(0.0, 1.0);
-        let mag = (nh * 1.6).clamp(0.0, 1.0);
-        (
-            1.0,
-            (52.0 + warm * 92.0) / 255.0,
-            (56.0 + mag * 140.0) / 255.0,
-        )
-    } else if nh >= nm {
-        (
-            ((48.0 + nl * 140.0).min(255.0)) / 255.0,
-            (158.0 + nm * 72.0) / 255.0,
-            1.0,
-        )
-    } else {
-        (
-            (62.0 + nl * 175.0) / 255.0,
-            (196.0 + nm * 55.0) / 255.0,
-            (142.0 + nh * 105.0) / 255.0,
-        )
-    };
-    Color {
-        r: srgb_to_linear(r),
-        g: srgb_to_linear(g),
-        b: srgb_to_linear(b),
-        a: alpha,
+pub(crate) fn wave_column(
+    mut shape: Shape, x: f32, width: f32, mid: f32, height: f32,
+    bands: [f32; 3], alpha: f32,
+) -> Shape {
+    let [bass, mids, highs] = bands.map(|v| v * v);
+    let total = bass + mids + highs;
+    if height < 0.25 || total <= 0.0 {
+        return shape;
     }
-}
-
-pub(crate) fn rgb_wave_core(lo: f32, md: f32, hi: f32, alpha: f32) -> Color {
-    let base = rgb_wave_color(lo, md, hi, alpha);
-    Color {
-        r: (base.r + 0.22).min(1.0),
-        g: (base.g + 0.22).min(1.0),
-        b: (base.b + 0.22).min(1.0),
-        a: alpha,
+    let blue = Color { r: 0.04, g: 0.29, b: 0.92, a: alpha };
+    let amber = Color { r: 1.0, g: 0.42, b: 0.065, a: alpha };
+    for (fraction, color) in [
+        (1.0, blue),
+        ((mids + highs) / total, amber),
+        (highs / total, INK.alpha(alpha)),
+    ] {
+        let half = height * fraction;
+        if half >= 0.25 {
+            shape = shape.rect([x, mid - half, width, half * 2.0], color);
+        }
     }
+    shape
 }
 
 pub(crate) fn waveform_canvas(
@@ -218,33 +198,14 @@ pub(crate) fn waveform_canvas(
         }
         shape = shape.rect([0.0, 0.0, w, h], Color::BLACK);
         let mid = h * 0.5;
-        let step: f32 = if big { 1.0 } else { 1.25 };
-        let bar_w = if big { 1.0 } else { 1.15 };
-        let mut x = 0.0_f32;
-        while x < w {
-            let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
-            let [r, g, b] = rgb[idx];
-            let lo = f32::from(r) / 255.0;
-            let md = f32::from(g) / 255.0;
-            let hi = f32::from(b) / 255.0;
-            let amp = lo.max(md).max(hi);
-            let bar_h = (amp * mid * 0.94).max(if amp > 0.02 { 1.0 } else { 0.0 });
-            if bar_h > 0.4 {
-                let frac = x / w;
-                let dim = match played {
-                    Some(p) if frac < p => 0.30,
-                    Some(_) => 0.76,
-                    _ => 0.98,
-                };
-                let color = rgb_wave_color(lo, md, hi, dim);
-                shape = shape.rect([x, mid - bar_h, bar_w, bar_h * 2.0], color);
-                if bar_h > 3.5 {
-                    let core_h = bar_h * if big { 0.42 } else { 0.34 };
-                    let core = rgb_wave_core(lo, md, hi, dim * 0.85);
-                    shape = shape.rect([x, mid - core_h, bar_w, core_h * 2.0], core);
-                }
-            }
-            x += step;
+        let room = (mid - if big { 4.0 } else { 2.0 }).max(0.0);
+        for i in 0..w.floor() as usize {
+            let x = i as f32;
+            let idx = ((x / w * n as f32) as usize).min(n - 1);
+            let bands = rgb[idx].map(|v| f32::from(v) / 255.0);
+            let level = bands[0].max(bands[1]).max(bands[2]);
+            let alpha = if played.is_some_and(|p| x / w < p) { 0.36 } else { 0.95 };
+            shape = wave_column(shape, x, 1.0, mid, room * level, bands, alpha);
         }
         if let Some(p) = played {
             let px = (w * p.clamp(0.0, 1.0)).clamp(1.0, w - 1.0);

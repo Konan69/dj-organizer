@@ -76,6 +76,8 @@ struct Filters {
 pub struct Library {
     collection: Collection,
     search: TextEdit,
+    playlist_query: TextEdit,
+    destination: TextEdit,
     table: TableState,
     mode: Mode,
     grid_columns: usize,
@@ -98,6 +100,8 @@ impl Default for Library {
         Self {
             collection: Collection::All,
             search: TextEdit::default(),
+            playlist_query: TextEdit::default(),
+            destination: TextEdit::default(),
             table,
             mode: Mode::List,
             grid_columns: 5,
@@ -334,6 +338,7 @@ impl Library {
 
     fn pick(&mut self, mode: Picker) {
         self.picker = Some(mode);
+        self.destination = TextEdit::default();
         self.targets.clear();
     }
 }
@@ -420,7 +425,7 @@ fn apply_picker(s: &mut State) {
     let selected: HashSet<_> = s.library.selected().into_iter().collect();
     let mut edits = Vec::new();
     for p in &data.playlists {
-        if s.library.targets.contains(&p.id) {
+        if p.kind == PlaylistKind::Playlist && s.library.targets.contains(&p.id) {
             let ids: Vec<_> = data
                 .tracks
                 .iter()
@@ -1036,6 +1041,55 @@ fn library_scrollbar(k: &Kit) -> ScrollBarStyle {
         .thumb(rune::oklch(0.415, 0.004, 100.0))
 }
 
+fn playlist_search(s: &State, k: &Kit, data: &LibraryState, picking: bool) -> El {
+    let field = if picking { &s.library.destination } else { &s.library.playlist_query };
+    let name = field.text.trim().to_owned();
+    let mut search = col().gap(6.0).child(row().gap(4.0).center_y().child(
+        TextInput::new(field).label("Find or create a playlist").placeholder("Find or create playlist")
+            .width(None).height(32.0).read_only(s.library.busy)
+            .on_edit(move |s: &mut State| if picking { &mut s.library.destination } else { &mut s.library.playlist_query })
+            .build(k).grow(1.0).min_w(0.0).key(if picking { "destination-search" } else { "playlist-search" }),
+    ).children((!field.text.is_empty()).then(|| clickable(
+        el().size(24.0,24.0).center().child(kit::icon("x",14.0,SECONDARY)),
+        "Clear search", if picking { "clear-destination" } else { "clear-playlist-search" }, move |s| {
+            if picking { s.library.destination = TextEdit::default(); }
+            else { s.library.playlist_query = TextEdit::default(); }
+        },
+    ))));
+    if !name.is_empty() && !data.playlists.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+        search = search.child(clickable(
+            row().center_y().h(30.0).gap(6.0).px(6.0).radius(6.0).hover_fill(CONTROL)
+                .child(kit::icon("plus", 14.0, ACCENT))
+                .child(text(format!("Create “{name}”")).font(k.ty.text_small).color(INK).truncate()),
+            "Create playlist", if picking { "create-destination" } else { "create-playlist" },
+            move |s| {
+                if s.library.busy { return; }
+                s.library.busy = true;
+                let name = name.clone();
+                s.request(move |db| Ok((db.create_playlist(&name)?, db.state()?)), move |s, result| {
+                    s.library.busy = false;
+                    match result {
+                        Ok((id, data)) => {
+                            if picking {
+                                s.library.targets.insert(id);
+                            } else {
+                                s.library.collection = Collection::Playlist(id);
+                                s.library.picker = None;
+                                s.library.table.clear_selection();
+                                s.library.search = TextEdit::default();
+                                s.library.filters = Filters::default();
+                            }
+                            s.install(data);
+                        }
+                        Err(err) => s.notice = Some(err),
+                    }
+                });
+            },
+        ));
+    }
+    search
+}
+
 fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     let n = &data.counts;
     let group = |label| {
@@ -1083,11 +1137,13 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     ] {
         nav = nav.child(rail_item(s, k, dest, key, icon, title, count));
     }
-    nav = nav.child(group("Playlists").mt(18.0));
+    let query = s.library.playlist_query.text.trim().to_lowercase();
+    nav = nav.child(group("Playlists").mt(12.0))
+        .child(playlist_search(s, k, data, false).mb(6.0));
     for p in data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::Playlist)
+        .filter(|p| p.kind == PlaylistKind::Playlist && p.name.to_lowercase().contains(&query))
     {
         nav = nav.child(rail_item(
             s,
@@ -1102,7 +1158,7 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     let smarts: Vec<_> = data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::Smart)
+        .filter(|p| p.kind == PlaylistKind::Smart && p.name.to_lowercase().contains(&query))
         .collect();
     if !smarts.is_empty() {
         nav = nav.child(group("Smart lists").mt(18.0));
@@ -1121,11 +1177,11 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     let histories: Vec<_> = data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::History && p.count > 0)
+        .filter(|p| p.kind == PlaylistKind::History && p.count > 0 && p.name.to_lowercase().contains(&query))
         .collect();
     if !histories.is_empty() {
         nav = nav.child(group("History").mt(18.0));
-        for p in histories.into_iter().take(12) {
+        for p in histories {
             nav = nav.child(rail_item(
                 s,
                 k,
@@ -1148,21 +1204,30 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
 }
 
 fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
-    let mut items = col().gap(4.0);
-    for p in &data.playlists {
-        if mode == Picker::Move && s.library.collection == Collection::Playlist(p.id) {
+    let query = s.library.destination.text.trim().to_lowercase();
+    let selected: HashSet<_> = s.library.selected().into_iter().collect();
+    let tracks: Vec<_> = data.tracks.iter().filter(|t| selected.contains(&t.id)).collect();
+    let mut items = col().gap(2.0);
+    for p in data.playlists.iter().filter(|p| p.kind == PlaylistKind::Playlist) {
+        let id = p.id;
+        let checked = s.library.targets.contains(&id);
+        if s.library.collection == Collection::Playlist(id) || (!checked && !p.name.to_lowercase().contains(&query)) {
             continue;
         }
-        let id = p.id;
-        let selected = s.library.targets.contains(&id);
-        items = items.child(button(
-            format!("{} {}", if selected { "✓" } else { "□" }, p.name),
-            format!("target-{id}"),
-            k,
-            move |s| {
-                if !s.library.targets.remove(&id) {
-                    s.library.targets.insert(id);
-                }
+        let have = tracks.iter().filter(|t| t.playlists.contains(&id)).count();
+        let detail = if have == 0 && p.count == 1 { "1 track".into() }
+            else if have == 0 { format!("{} tracks", p.count) }
+            else if have == tracks.len() { "Already in playlist".into() }
+            else { format!("{have} of {} already in playlist", tracks.len()) };
+        items = items.child(clickable(
+            row().center_y().h(32.0).px(8.0).gap(10.0).radius(6.0)
+                .fill(if checked { ACCENT.alpha(0.12) } else { Color::TRANSPARENT }).hover_fill(CONTROL)
+                .child(el().size(16.0,16.0).center().radius(4.0).border(1.0, if checked { ACCENT } else { MUTED })
+                    .children(checked.then(|| kit::icon("check", 14.0, ACCENT))))
+                .child(text(&p.name).grow(1.0).truncate().color(INK))
+                .child(text(detail).font(k.ty.text_small).color(SECONDARY)),
+            &p.name, format!("target-{id}"), move |s| {
+                if !s.library.targets.remove(&id) { s.library.targets.insert(id); }
             },
         ));
     }
@@ -1171,20 +1236,27 @@ fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
         Picker::Copy => "Copy",
         Picker::Move => "Move",
     };
+    let label = match s.library.targets.len() {
+        0 => action.into(),
+        1 => format!("{action} to 1 playlist"),
+        n => format!("{action} to {n} playlists"),
+    };
     col()
         .key("playlist-picker")
+        .mx(24.0).mb(12.0).radius(8.0)
         .fill(RAISED)
         .padding(12.0)
         .gap(8.0)
-        .child(text(format!("{action} to playlist")).color(INK))
-        .child(col().h(152.0).scroll(ScrollSpec::default()).child(items))
+        .child(playlist_search(s, k, data, true))
+        .child(col().max_h(152.0).scroll(ScrollSpec::default()).child(items))
         .child(
             row()
                 .gap(8.0)
                 .child(button("Cancel", "cancel-picker", k, |s| {
                     s.library.picker = None
                 }))
-                .child(button(action, "apply-playlist-picker", k, apply_picker)),
+                .child(button(label, "apply-playlist-picker", k, apply_picker)
+                    .disabled(s.library.targets.is_empty() || s.library.busy)),
         )
 }
 
@@ -1238,6 +1310,11 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         .child(text("/").font(TextStyle::new(11.0, 500.0)).color(MUTED)),
                 ),
         );
+        if let Collection::Playlist(id) = s.library.collection && !s.library.rows.is_empty() {
+            tools = tools.child(button("Open in Decks", "playlist-decks", k, move |s| {
+                crate::views::practise::open_playlist(s, id);
+            }).h(36.0));
+        }
         let headroom_count = data
             .tracks
             .iter()
@@ -1498,11 +1575,10 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             ));
     } else {
         tools = tools
-            .child(text(format!("{} selected", selected.len())).color(MUTED))
-            .child(button("Add to playlist…", "add-to-playlist", k, |s| {
-                s.library.pick(Picker::Add)
-            }));
-        if let Collection::Playlist(playlist) = s.library.collection {
+            .child(text(format!("{} selected", selected.len())).color(MUTED));
+        if let Collection::Playlist(playlist) = s.library.collection
+            && data.playlists.iter().any(|p| p.id == playlist && p.kind == PlaylistKind::Playlist)
+        {
             let remove_ids = selected.clone();
             tools = tools
                 .child(button("Copy to playlist…", "copy-to-playlist", k, |s| {
@@ -1511,7 +1587,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 .child(button("Move to playlist…", "move-to-playlist", k, |s| {
                     s.library.pick(Picker::Move)
                 }))
-                .child(button("Remove", "remove-from-playlist", k, move |s| {
+                .child(button("Remove from playlist", "remove-from-playlist", k, move |s| {
                     membership(
                         s,
                         vec![Membership {
@@ -1522,6 +1598,10 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         false,
                     );
                 }));
+        } else {
+            tools = tools.child(button("Add to playlist…", "add-to-playlist", k, |s| {
+                s.library.pick(Picker::Add)
+            }));
         }
         let queue_ids = selected.clone();
         tools = tools.child(button("Add to queue", "queue-selected", k, move |s| {
@@ -1549,12 +1629,13 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
         }));
         let restore = s.library.collection == Collection::Pending;
         tools = tools.child(button(
-            if restore { "Restore" } else { "Delete" },
+            if restore { "Restore" } else { "Stage deletion" },
             "stage-delete",
             k,
             move |s| stage(s, restore),
         ));
         tools = tools.child(button("Clear", "clear-selection", k, |s| {
+            s.library.picker = None;
             s.library.table.clear_selection()
         }));
     }
@@ -1586,7 +1667,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
         .iter()
         .filter_map(|(i, _)| data.tracks[*i].duration)
         .sum::<f64>();
-    let count = if shown == total {
+    let count = if shown == 1 && total == 1 {
+        "1 track".into()
+    } else if shown == total {
         format!("{total} tracks")
     } else {
         format!("{shown} of {total} tracks")
@@ -1744,7 +1827,7 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.modal.is_some()
         || s.agent.open
         || s.library.picker.is_some()
-        || s.library.search.focused
+        || tx.text_focused()
     {
         return false;
     }
