@@ -169,6 +169,8 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
             json!({"attempt_id": 1, "rating": "landed", "notes": "Good"}),
         ),
         ("list_learn_videos", json!({})),
+        ("list_lessons", json!({})),
+        ("generate_lesson", json!({"video_id": "abcdefghijk","moment": 12, "exercise": "cut", "pair": [1,2], "listen_for": "Listen for the first kick."})),
         (
             "save_learn_video",
             json!({"url": "https://youtu.be/abcdefghijk", "kind": "set", "topic": "house", "title": "Mix", "notes": "First track", "chapters": [{"start": 0, "title": "Opening"}]}),

@@ -588,3 +588,27 @@ fn preserves_rekordbox_layers_and_makes_loudness_upgrade_optional() {
     assert_eq!(beat_this_payload.curves.len(), 1);
     assert_eq!(beat_this_payload.curves[0].kind, "energy");
 }
+
+#[test]
+fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Result<()> {
+    use backend::{LearnChapter, LearnKind};
+    let fixture = Fixture::new();
+    let b = Backend::open_in(fixture.0.clone())?;
+    let a = b.register_audio_file(&fixture.wav("La Noche.wav", 2, 1, kick))?;
+    let c = b.register_audio_file(&fixture.wav("Click.wav", 2, 1, kick))?;
+    let chapters = [(0,"Artist - La Noche"),(164,"Other - Click"),(245,"Third - Unknown")]
+        .map(|(start,title)|LearnChapter {start,title:title.into()});
+    b.learn_add_manual("saved_mix","Set",None,Some(300),LearnKind::Set,"",&chapters)?;
+    let passage = fixture.wav("transition.wav", 3, 2, |t| {
+        if (1.0..2.0).contains(&t) { 0.0 } else { (TAU * 440.0 * t).sin() * 0.5 }
+    });
+    let lesson=lesson::build_lesson(&b,"saved_mix",170,None,None,None,Some((passage,164)))?;
+    assert_eq!(lesson.break_at, Some(165));
+    assert_eq!(lesson.matches,[Some(a),Some(c)]);
+    assert_eq!(lesson.pair,Some([a,c]));
+    assert_eq!(lesson.source,"La Noche → Click");
+    drop(b);
+    let b=Backend::open_in(fixture.0.clone())?;
+    assert_eq!(b.lessons()?[0].moment,170);
+    Ok(())
+}

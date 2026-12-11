@@ -1,0 +1,245 @@
+use anyhow::{Context, Result, ensure};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::{
+    Backend, Id,
+    store::{media, now},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Exercise {
+    #[default]
+    Cue,
+    Loop,
+    Cut,
+    Blend,
+    Bass,
+    Echo,
+}
+
+impl Exercise {
+    pub const PATH: [Self; 6] = [Self::Cue, Self::Loop, Self::Cut, Self::Blend, Self::Bass, Self::Echo];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cue => "cue",
+            Self::Loop => "loop",
+            Self::Cut => "cut",
+            Self::Blend => "blend",
+            Self::Bass => "bass",
+            Self::Echo => "echo",
+        }
+    }
+
+    pub fn for_text(text: &str) -> Option<Self> {
+        let text = text.to_lowercase();
+        [
+            (Self::Bass, &["bass swap", "swap the bass", "low eq", "bass exchange"][..]),
+            (Self::Echo, &["echo out", "echo-out", "echo effect", "tempo jump", "bpm jump"]),
+            (Self::Loop, &["loop", "reloop"]),
+            (Self::Cut, &["drop mix", "drop swap", "cutting", "hard cut", "switch drops"]),
+            (Self::Blend, &["blend", "phrasing", "beatmatch", "vocal", "crossfade", "mix in phrase"]),
+            (Self::Cue, &["hot cue", "cue point", "cue button", "first kick"]),
+        ]
+        .into_iter()
+        .find(|(_, words)| words.iter().any(|word| text.contains(word)))
+        .map(|(skill, _)| skill)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lesson {
+    pub key: String,
+    pub video_id: Option<String>,
+    pub moment: u64,
+    pub exercise: Exercise,
+    pub source: String,
+    pub evidence: String,
+    pub listen_for: Option<String>,
+    pub break_at: Option<u64>,
+    pub matches: [Option<Id>; 2],
+    pub pair: Option<[Id; 2]>,
+    pub offsets: [Option<f64>; 2],
+    pub completed: bool,
+}
+
+impl Lesson {
+    pub fn course(exercise: Exercise) -> Self {
+        Self {
+            key: exercise.key().into(),
+            video_id: None,
+            moment: 0,
+            exercise,
+            source: String::new(),
+            evidence: String::new(),
+            listen_for: None,
+            break_at: None,
+            matches: [None; 2],
+            pair: None,
+            offsets: [None; 2],
+            completed: false,
+        }
+    }
+}
+
+impl Backend {
+    pub fn lessons(&self) -> Result<Vec<Lesson>> {
+        let store = self.store.lock().unwrap();
+        let mut q = store.conn.prepare("SELECT payload FROM lessons ORDER BY updated DESC, rowid DESC")?;
+        q.query_map([], |r| r.get::<_, String>(0))?.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub fn save_lesson(&self, lesson: &Lesson) -> Result<()> {
+        let store = self.store.lock().unwrap();
+        store.conn.execute(
+            "INSERT INTO lessons(id,video_id,payload,updated) VALUES(?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated",
+            params![lesson.key, lesson.video_id, serde_json::to_string(lesson)?, now()],
+        )?;
+        Ok(())
+    }
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("headroom-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn youtube(&self, id: &str) -> Result<Command> {
+        ensure!(media::video_id(id)? == id, "Invalid YouTube ID");
+        let mut cmd = Command::new(std::env::var_os("DJ_YTDLP").unwrap_or_else(|| "yt-dlp".into()));
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+        cmd.current_dir(&self.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "--ignore-config",
+                "--no-playlist",
+                "--socket-timeout",
+                "10",
+                "--retries",
+                "1",
+                "-o",
+                "source.%(ext)s",
+            ])
+            .arg(format!("https://www.youtube.com/watch?v={id}"));
+        Ok(cmd)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn caption_context(id: &str, moment: u64) -> Result<String> {
+    let dir = Scratch::new()?;
+    let status = dir
+        .youtube(id)?
+        .args(["--skip-download", "--write-subs", "--write-auto-subs", "--sub-langs", "en", "--sub-format", "json3"])
+        .status()?;
+    ensure!(status.success(), "No captions");
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join("source.en.json3"))?)?;
+    let mut text = String::new();
+    for event in raw["events"].as_array().context("No caption events")? {
+        if event["tStartMs"].as_u64().is_none_or(|t| (t / 1000).abs_diff(moment) > 24) {
+            continue;
+        }
+        for seg in event["segs"].as_array().into_iter().flatten() {
+            if let Some(word) = seg["utf8"].as_str() {
+                text.push_str(word);
+            }
+        }
+    }
+    Ok(text)
+}
+
+pub struct VideoClip {
+    pub frames: File,
+    pub count: u64,
+    pub start: u64,
+    dir: Scratch,
+}
+
+impl VideoClip {
+    pub const WIDTH: u32 = 512;
+    pub const HEIGHT: u32 = 288;
+    pub const FPS: u64 = 15;
+    pub const BYTES: u64 = Self::WIDTH as u64 * Self::HEIGHT as u64 * 4;
+
+    pub fn audio(&self) -> PathBuf {
+        self.dir.0.join("audio.wav")
+    }
+
+    pub fn fetch(id: &str, moment: u64) -> Result<Self> {
+        let dir = Scratch::new()?;
+        let start = moment.saturating_sub(8);
+        let end = start.checked_add(24).context("Invalid playback time")?;
+        let status = dir
+            .youtube(id)?
+            .args([
+                "--download-sections",
+                &format!("*{start}-{end}"),
+                "-f",
+                "bv[height<=480][vcodec^=avc1]+ba[ext=m4a]/b[height<=480]",
+                "--merge-output-format",
+                "mp4",
+            ])
+            .status()
+            .context("Install yt-dlp and FFmpeg to play clips")?;
+        ensure!(status.success(), "Clip unavailable. Open the full video on YouTube.");
+        Self::decode(dir, start)
+    }
+
+    fn decode(dir: Scratch, start: u64) -> Result<Self> {
+        let mut ffmpeg = Command::new("ffmpeg");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut ffmpeg, 0x08000000);
+        let status = ffmpeg
+            .current_dir(&dir.0)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                "source.mp4",
+                "-map",
+                "0:a:0",
+                "-t",
+                "24",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "audio.wav",
+                "-map",
+                "0:v:0",
+                "-t",
+                "24",
+                "-vf",
+                "fps=15,scale=512:288:force_original_aspect_ratio=decrease,pad=512:288:(ow-iw)/2:(oh-ih)/2",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "frames",
+            ])
+            .status()?;
+        ensure!(status.success(), "Could not decode the clip. Open the full video on YouTube.");
+        let frames = File::open(dir.0.join("frames"))?;
+        let count = frames.metadata()?.len() / Self::BYTES;
+        ensure!(count > 0, "This clip has no frames");
+        Ok(Self { frames, count, start, dir })
+    }
+}

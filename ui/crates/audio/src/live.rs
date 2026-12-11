@@ -719,6 +719,10 @@ impl LiveDeckEngine {
         self.capture.stop_to_wav(path)
     }
 
+    pub fn beat_fx(&self) -> Option<f32> {
+        self.controls.beat_fx.then_some(self.controls.beat_fx_level)
+    }
+
     pub fn deck_pcm(&self, deck: Deck) -> Arc<Vec<[f32; 2]>> {
         Arc::clone(&self.controls.decks[deck.index()].pcm)
     }

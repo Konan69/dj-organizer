@@ -374,7 +374,11 @@ fn ensure_engine(s: &mut State) -> &mut LiveDeckEngine {
     s.practise.engine.get_or_insert_with(LiveDeckEngine::new)
 }
 
-fn current_snapshot(s: &State) -> LiveEngineSnapshot {
+pub(crate) fn beat_fx(s: &State) -> Option<f32> {
+    s.practise.engine.as_ref()?.beat_fx()
+}
+
+pub(crate) fn current_snapshot(s: &State) -> LiveEngineSnapshot {
     s.practise
         .engine
         .as_ref()
@@ -1023,6 +1027,7 @@ fn stop_take(s: &mut State) {
         move |s, result| {
             match result {
                 Ok(saved) => {
+                    learn::challenge::saved_take(s, &saved);
                     if studio_take && s.practise.active_attempt.is_none()
                         && s.practise.run.as_ref().map(|r| &r.set_id) == saved.set_id.as_ref()
                         && s.practise.deck_tracks == [saved.from_track_id, saved.to_track_id]
@@ -1067,6 +1072,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                     }
                     let snap = current_snapshot(s);
                     record_flx4_event(s, event, &snap);
+                    learn::challenge::on_control(s, event, &snap);
                 }
             }
         }
@@ -2000,6 +2006,13 @@ fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
 
 fn retry(s: &mut State) {
     learn::challenge::restart(s);
+    if learn::challenge::guided(s) {
+        let active = current_snapshot(s).decks[0];
+        if active.loop_active {
+            ensure_engine(s).set_loop_bars(Deck::One, active.loop_bars, false);
+            s.practise.flx4.send_led(midi::Flx4Led::LoopActive { deck: Deck::One, on: false });
+        }
+    }
     let targets = s.practise.restart.unwrap_or_else(|| {
         current_snapshot(s).decks.map(|d| ((d.position_sec - 8.0 * 240.0 / d.bpm).max(0.0), d.playing))
     });
@@ -2030,7 +2043,11 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
         .child(row().gap(2.0)
             .child(control("Practice", "practise", !perform, "mode-drill", |s| switch_tab(s, Tab::Practise)))
             .child(control("Perform", "perform", perform, "mode-run", |s| switch_tab(s, Tab::Perform))));
-    if perform {
+    if learn::challenge::guided(s) {
+        bar = bar.child(el().grow(1.0))
+            .child(control("Retry","undo",false,"coach-rew8",retry))
+            .child(control("Free play","x",false,"end-guide",learn::challenge::end));
+    } else if perform {
         bar = bar.child(perform::running_order(s, snap))
             .child(control("Run sheet", "export", false, "perform-export", set::export_run_sheet));
     } else {
@@ -2576,6 +2593,11 @@ pub(crate) fn view(s: &State, _: &Kit) -> El {
         .children(s.practise.run.as_ref().filter(|_| s.tab == Tab::Practise).map(|run| run.strip(s)))
         .child(wave_well)
         .child(decks)
-        .children(learn::challenge::guided(s).then(|| learn::challenge::guide(s, &snap)))
-        .child(if s.tab == Tab::Perform { track_table(s) } else { crate_browser(s) })
+        .child(if learn::challenge::guided(s) {
+            learn::challenge::guide(s, &snap)
+        } else if s.tab == Tab::Perform {
+            track_table(s)
+        } else {
+            crate_browser(s)
+        })
 }

@@ -313,6 +313,7 @@ impl State {
             s.facts_loading = false;
             if let Ok(facts) = result {
                 s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
+                views::learn::challenge::refresh_grid(s);
                 s.refresh_rows();
             }
             if s.facts_dirty {
@@ -462,11 +463,11 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = player::poll_state(s, tx);
     changed |= views::studio::poll(s, tx);
     changed |= views::practise::poll(s, tx);
-    changed |= views::learn::challenge::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
     }
+    changed |= views::learn::challenge::poll(s, tx);
     changed
 }
 
@@ -975,7 +976,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Tab::Set => views::set::view(s, &k, &mut layer),
             Tab::Studio => views::studio::view(s, &k),
             Tab::Practise | Tab::Perform => views::practise::view(s, &k),
-            Tab::Learn => views::learn::view(s, &k),
+            Tab::Learn => views::learn::view(s, &k, cx.window_size().0),
         }
     };
     let mut shell = col().w_full().h_full().fill(BG).child(top(s));

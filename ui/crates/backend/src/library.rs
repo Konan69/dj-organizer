@@ -533,15 +533,15 @@ impl Backend {
             topic.is_none_or(|s| s.encode_utf16().count() <= 80),
             "invalid topic length"
         );
-        let store = self.store.lock().unwrap();
         let id = &media::video_id(url)?;
-        if let Some(video) = Self::learn_details(&store.conn, id)? {
+        if let Some(video) = Self::learn_details(&self.store.lock().unwrap().conn, id)? {
             return Ok(AddedVideo {
                 video,
                 already_had: true,
             });
         }
         let details = media::probe(id)?;
+        let store = self.store.lock().unwrap();
         store.conn.execute("INSERT INTO learn_videos(video_id,title,channel,duration,kind,topic,chapters,sort,added_at)
             VALUES(?,?,?,?,?,?,?,(SELECT COALESCE(MAX(sort),0)+1 FROM learn_videos),?)",
             params![id,details.title,details.channel,details.duration,kind.value(),topic,details.chapters,now()])?;
@@ -619,7 +619,9 @@ impl Backend {
             Self::learn_details(&store.conn, id)?.is_some(),
             "Not in the watchlist: {id}"
         );
+        drop(store);
         let details = media::probe(id)?;
+        let store = self.store.lock().unwrap();
         store.conn.execute(
             "UPDATE learn_videos SET title=?,channel=?,duration=?,chapters=? WHERE video_id=?",
             params![

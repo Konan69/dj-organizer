@@ -174,6 +174,17 @@ pub enum Action {
     },
     #[schemars(description = "List saved mixes and tutorial videos in Learn.")]
     ListLearnVideos,
+    #[schemars(description = "Generate and save an FLX4 lesson for a saved video moment. Exercise can be cue, loop, cut, blend, bass, or echo. Omit to choose from the source. Pair accepts two preferred library IDs.")]
+    GenerateLesson {
+        video_id: String,
+        moment: u64,
+        exercise: Option<String>,
+        pair: Option<[TrackId; 2]>,
+        #[schemars(description = "One concrete listening prompt for this moment, up to 220 characters. Never claim an unverified technique.")]
+        listen_for: Option<String>,
+    },
+    #[schemars(description = "Read the lesson path, saved video drills, source evidence and progress.")]
+    ListLessons,
     #[schemars(description = "Save a YouTube mix or tutorial video into Learn.")]
     SaveLearnVideo {
         url: String,
@@ -891,6 +902,13 @@ impl Dispatcher {
                 json!(updated)
             }
             Action::ListLearnVideos => json!(backend.learn_queue()?.videos),
+            Action::GenerateLesson { video_id, moment, exercise, pair, listen_for } => {
+                let skill = exercise.map(|name|serde_json::from_value(json!(name))).transpose()?;
+                let lesson = analyze::lesson::build_lesson(backend,&video_id,moment,skill,pair,listen_for,None)?;
+                invalidation.push(Invalidation::Learn);
+                json!(lesson)
+            }
+            Action::ListLessons => json!({"path":backend::lessons::Exercise::PATH, "lessons":backend.lessons()?}),
             Action::SaveLearnVideo {
                 url,
                 kind,

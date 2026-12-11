@@ -69,10 +69,10 @@ impl LiveMixer {
                 } else {
                     0.0
                 };
-                let echo = render.echo.process(dry, send);
+                let echo = render.echo.process(dry.map(|v| v * params.fader), send);
                 render.progress.peak = render.progress.peak.max(dry[0].abs().max(dry[1].abs()));
                 for ch in 0..2 {
-                    master[ch] += (dry[ch] + echo[ch]) * params.fader;
+                    master[ch] += dry[ch] * params.fader + echo[ch];
                     if CHANNELS == 4 && deck.headphone_cue {
                         cue[ch] += dry[ch];
                     }

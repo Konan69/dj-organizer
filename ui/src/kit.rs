@@ -12,7 +12,7 @@ use backend::Id;
 
 #[derive(Default)]
 pub(crate) struct Covers {
-    cache: Option<Arc<ImageCache>>,
+    pub(crate) cache: Option<Arc<ImageCache>>,
     wake: Option<Waker>,
     queued: RefCell<HashSet<Id>>,
     loaded: HashMap<Id, Option<Image>>,

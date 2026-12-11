@@ -5,6 +5,7 @@ use store::Store;
 
 pub mod analysis;
 pub mod analysis_write;
+pub mod lessons;
 mod library;
 pub mod loudness_gain;
 mod model;

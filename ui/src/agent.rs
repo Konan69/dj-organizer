@@ -70,6 +70,7 @@ pub(crate) enum LearnContext {
         video_id: String,
         title: String,
         channel: String,
+        moment: u64,
         segments: usize,
     },
     Take {
@@ -501,6 +502,8 @@ fn build_prompt_with_context(
             "the library, decks, sets, takes, and mixes and perform requested actions. ",
             "Never invent track IDs, BPMs, keys, or take results. Verify missing facts with Headroom MCP tools. ",
             "Use DJ terms like phrasing, bars, energy, Camelot key, and low-end swap. ",
+            "When asked to teach a saved video moment, use generate_lesson with the selected video ID and second, ",
+            "and write a listening prompt grounded in the tracklist or captions. Distinguish a suggested drill from what the DJ actually did. ",
             "Keep replies short, scannable, and actionable.\n\n"
         ));
     }
@@ -546,6 +549,7 @@ fn build_prompt_with_context(
                 video_id,
                 title,
                 channel,
+                moment,
                 segments,
             } => {
                 let mut description = format!("{} ({video_id})", one_line(title));
@@ -553,7 +557,7 @@ fn build_prompt_with_context(
                 if !channel.is_empty() {
                     let _ = write!(description, " · {channel}");
                 }
-                let _ = write!(description, " · {segments} segments");
+                let _ = write!(description, " · {segments} segments · {moment}s");
                 description
             }
             LearnContext::Take {
@@ -1353,6 +1357,7 @@ mod tests {
                 video_id: "mix_23".into(),
                 title: "Night Mix".into(),
                 channel: "Nova Radio".into(),
+                moment: 170,
                 segments: 6,
             }),
         }
@@ -1376,7 +1381,7 @@ mod tests {
              Deck 1: Orbit (#11) · Nova · 124.50 BPM · 8A · playing\n\
              Deck 2: Drift (#12) · Delta · 125.00 BPM · 9A · paused\n\
              Latest take: #42 Orbit (#11) -> Drift (#12) (needs work) · Lows overlapped for one bar\n\
-             Selected Learn item: Night Mix (mix_23) · Nova Radio · 6 segments\n\n\
+             Selected Learn item: Night Mix (mix_23) · Nova Radio · 6 segments · 170s\n\n\
              User request:\nWhich pair should I drill?"
         );
     }
