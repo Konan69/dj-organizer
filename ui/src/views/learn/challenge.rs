@@ -567,6 +567,7 @@ fn cut_requires_the_incoming_cue_at_the_change() {
     }).into();
     s.learn.game.lesson = Some(lesson);
     s.learn.game.change = 16.0;
+    s.learn.game.step = Some(s.learn.game.start());
     for (out, incoming, delayed, expected) in [
         (8.0, 4.0, false, false), (16.0, 7.0, false, false),
         (16.0, 4.0, true, false), (16.0, 4.0, false, true),
@@ -577,7 +578,7 @@ fn cut_requires_the_incoming_cue_at_the_change() {
         mix.decks[0].bpm = 120.0;
         mix.decks[0].position_sec = out;
         mix.decks[0].peak_level = 0.5;
-        observe(&mut s, &mix);
+        assert!(observe(&mut s, &mix));
         mix.decks[1].playing = true;
         mix.decks[1].cue_sec = 4.0;
         mix.decks[1].position_sec = incoming;
