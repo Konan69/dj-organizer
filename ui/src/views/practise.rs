@@ -1106,6 +1106,7 @@ fn track_meta(s: &State, id: Option<Id>) -> (String, String, Option<f64>, Option
 }
 
 fn phrase_meter(analysis: &Analysis, position: f64) -> El {
+    let position = position + 0.5 / f64::from(audio::DEFAULT_SAMPLE_RATE);
     let mut meter = col().w(104.0).h(50.0).center().gap(1.0).fill(rb_well());
     if let Some(p) = analysis.phrases.iter().find(|p| p.start <= position && position < p.end) {
         let (color, _) = phrase_palette(&p.label);

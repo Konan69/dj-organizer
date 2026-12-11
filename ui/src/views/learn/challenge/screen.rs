@@ -176,7 +176,8 @@ fn reference(s: &State, lesson: &Lesson) -> Option<(String, u64)> {
     Some((selected.video_id.clone(), at))
 }
 
-fn demonstration(skill: Exercise, engine: &StudioEngine) -> (LiveEngineSnapshot, Target, &'static str) {
+fn demonstration(lesson: &Lesson, engine: &StudioEngine) -> (LiveEngineSnapshot, Target, &'static str) {
+    let skill = lesson.exercise;
     let mut snap = LiveEngineSnapshot::default();
     let time = engine.position();
     let plan = engine.plan();
@@ -198,6 +199,14 @@ fn demonstration(skill: Exercise, engine: &StudioEngine) -> (LiveEngineSnapshot,
         for (i, deck) in snap.decks.iter_mut().enumerate() {
             deck.fader = tr.eq.volume.gain(progress, i == 1);
             deck.eq[0] = tr.eq.bass.gain(progress, i == 1) * 0.5;
+        }
+    }
+    if skill == Exercise::Cut && lesson.guide.iter().flat_map(|s| &s.until)
+        .any(|signal| matches!(signal, Signal::CrossRight))
+    {
+        snap.crossfader = if snap.decks[1].playing { 1.0 } else { 0.0 };
+        for deck in &mut snap.decks {
+            deck.fader = 1.0;
         }
     }
     let [a, b] = snap.decks;
@@ -329,7 +338,7 @@ pub(crate) fn view(s: &State) -> El {
         };
         stage = stage.child(text(caption).font(TextStyle::new(16.0, 650.0)).color(INK));
         let mut tracks = row().gap(20.0);
-        let demo = s.learn.playback.as_ref().map(|engine| demonstration(skill, engine));
+        let demo = s.learn.playback.as_ref().map(|engine| demonstration(lesson, engine));
         for (i, id) in pair.into_iter().enumerate() {
             if (skill == Exercise::Cue && i == 0) || (skill == Exercise::Loop && i == 1) {
                 continue;
