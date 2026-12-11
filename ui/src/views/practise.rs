@@ -1463,23 +1463,23 @@ fn phrase_ribbon(
     analysis: Option<&Analysis>,
     duration: f64,
 ) -> El {
-    let mut strip = row().w_full().h(15.0).gap(1.0).fill(rb_black()).pt(1.0);
+    let mut strip = row().w_full().h(15.0).fill(rb_black()).pt(1.0);
     if let Some(a) = analysis.filter(|a| !a.phrases.is_empty()) {
-        strip = strip.h(4.0);
         let total = duration.max(a.duration).max(1.0);
         for p in &a.phrases {
-            let weight = ((p.end - p.start) / total).max(0.03) as f32;
+            let weight = ((p.end - p.start) / total).max(0.0) as f32;
             let (bg, _) = phrase_palette(&p.label);
-            strip = strip.child(el().grow(weight).min_w(0.0).h(3.0).fill(bg.alpha(0.68)));
+            strip = strip.child(el().grow(weight).min_w(0.0).h(14.0).fill(bg.alpha(0.38)));
         }
     } else {
+        if track_id.is_some_and(|id| s.facts.get(&id).is_some_and(|f| f.beat_source.is_some())) { return strip; }
         let analyzing = track_id.is_some() && s.analysis_status.active == track_id;
         let label = if analyzing {
             "ANALYZING..."
         } else if track_id.is_some() {
-            "UNANALYZED · CLICK TO ANALYZE"
+            "Analyze track"
         } else {
-            "UNANALYZED"
+            ""
         };
         let empty = row()
             .grow(1.0)
@@ -1652,11 +1652,11 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             }))
         .child(phrase_ribbon(s, track_id, analysis.as_deref(), duration));
 
-    let stems_spec: [(&str, Color, Color); 4] = [
-        ("VOCAL", srgb_color(0x29, 0x9e, 0x5e), srgb_color(0x54, 0xe0, 0x95)),
-        ("INST", srgb_color(0xb5, 0x84, 0x2a), srgb_color(0xf2, 0xbe, 0x5c)),
-        ("BASS", srgb_color(0xb5, 0x3a, 0x54), srgb_color(0xff, 0x70, 0x8c)),
-        ("DRUMS", srgb_color(0x2b, 0x6c, 0xc4), srgb_color(0x6b, 0xb4, 0xff)),
+    let stems_spec: [(&str, Color); 4] = [
+        ("Vocal", srgb_color(0x29, 0x9e, 0x5e)),
+        ("Inst", srgb_color(0xb5, 0x84, 0x2a)),
+        ("Bass", srgb_color(0xb5, 0x3a, 0x54)),
+        ("Drums", srgb_color(0x2b, 0x6c, 0xc4)),
     ];
     let mut stems = row()
         .h(28.0)
@@ -1670,7 +1670,7 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             .font(TextStyle::new(9.5, 700.0))
             .color(rb_dim()),
     );
-    for (stem_idx, (label, border_col, fg_col)) in stems_spec.into_iter().enumerate() {
+    for (stem_idx, (label, border_col)) in stems_spec.into_iter().enumerate() {
         let muted = snap.stem_mutes[stem_idx];
         stems = stems.child(clickable(
             el().h(24.0)
@@ -1678,11 +1678,11 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 .center()
                 .radius(3.0)
                 .fill(if muted { border_col } else { rb_ctrl() })
-                .border(1.0, if muted { border_col } else { rb_line() })
+                .hover_fill(if muted { border_col } else { rb_hdr() })
                 .child(
                     text(label)
                         .font(TextStyle::new(10.0, 650.0))
-                        .color(if muted { rb_ink() } else { fg_col }),
+                        .color(if muted { rb_ink() } else { rb_sec() }),
                 ),
             format!("Mute {label}"),
             format!("deck-{}-stem-{stem_idx}", deck.number()),
@@ -2094,7 +2094,7 @@ fn retry(s: &mut State) {
 pub(crate) fn control(label: &str, glyph: &str, active: bool, key: &str, action: impl Fn(&mut State) + 'static) -> El {
     let ink = if active { rb_black() } else { rb_ink() };
     clickable(row().h(30.0).px(11.0).center_y().gap(7.0).radius(5.0)
-        .fill(if active { crate::ACCENT } else { rb_ctrl() })
+        .fill(if active { crate::ACCENT } else { Color::TRANSPARENT })
         .hover_fill(if active { srgb_color(255, 135, 98) } else { crate::CONTROL })
         .child(icon(glyph, 15.0, ink))
         .child(text(label).font(TextStyle::new(12.0, 650.0)).color(ink)), label, key, action)
@@ -2105,7 +2105,7 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
     let rec = recording_secs(s);
     let mut bar = row().h(50.0).px(14.0).gap(8.0).center_y().fill(rb_panel())
         .border_sides([1.0, 0.0, 1.0, 0.0], rb_line())
-        .child(row().gap(2.0).padding(3.0).radius(7.0).fill(rb_black())
+        .child(row().gap(2.0)
             .child(control("Practice", "practise", !perform, "mode-drill", |s| switch_tab(s, Tab::Practise)))
             .child(control("Perform", "perform", perform, "mode-run", |s| switch_tab(s, Tab::Perform))));
     if perform {
@@ -2118,7 +2118,7 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
                 AttemptRating::Landed => rb_green(),
                 _ => rb_sec(),
             }),
-            None => (if s.practise.active_preset.is_empty() { "Open practice".into() } else {
+            None => (if s.practise.active_preset.is_empty() { String::new() } else {
                 format!("{}   /   {} bars", s.practise.active_preset, s.practise.active_bars)
             }, rb_sec()),
         };
@@ -2263,76 +2263,6 @@ fn crate_browser(s: &State) -> El {
         .scroll(ScrollSpec::default())
         .child(tree);
 
-    let mut tab_bar = row()
-        .h(30.0)
-        .fill(srgb_color(0x14, 0x14, 0x18))
-        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line());
-    let add_tab = |bar: El, label: &str, active: bool, key: String, action: Box<dyn Fn(&mut State)>| {
-        bar.child(clickable(
-            row()
-                .h(30.0)
-                .px(14.0)
-                .center_y()
-                .fill(if active { rb_ctrl() } else { Color::TRANSPARENT })
-                .border_sides([0.0, 1.0, 0.0, 0.0], rb_line())
-                .child(
-                    text(label)
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(if active { rb_ink() } else { rb_dim() }),
-                ),
-            label,
-            key,
-            move |s| action(s),
-        ))
-    };
-
-    if playlists.is_empty() {
-        tab_bar = add_tab(
-            tab_bar,
-            "Collection",
-            s.practise.crate_tab == CrateTab::Collection,
-            "crate-tab-col".into(),
-            Box::new(|s| {
-                s.practise.crate_tab = CrateTab::Collection;
-                s.practise.selected_row = 0;
-            }),
-        );
-    } else {
-        for (pid, name, _) in playlists.iter().take(3) {
-            let pid = *pid;
-            tab_bar = add_tab(
-                tab_bar,
-                name,
-                s.practise.crate_tab == CrateTab::Playlist(pid),
-                format!("crate-tab-pl-{pid}"),
-                Box::new(move |s| {
-                    s.practise.crate_tab = CrateTab::Playlist(pid);
-                    s.practise.selected_row = 0;
-                }),
-            );
-        }
-    }
-    tab_bar = add_tab(
-        tab_bar,
-        "Headphone cues",
-        s.practise.crate_tab == CrateTab::HeadphoneCues,
-        "crate-tab-cues".into(),
-        Box::new(|s| {
-            s.practise.crate_tab = CrateTab::HeadphoneCues;
-            s.practise.selected_row = 0;
-        }),
-    );
-    tab_bar = add_tab(
-        tab_bar,
-        "Your takes",
-        s.practise.crate_tab == CrateTab::YourTakes,
-        "crate-tab-takes".into(),
-        Box::new(|s| {
-            s.practise.crate_tab = CrateTab::YourTakes;
-            s.practise.selected_row = 0;
-        }),
-    );
-
     let right_body = if s.practise.crate_tab == CrateTab::YourTakes {
         takes_table(s)
     } else {
@@ -2344,7 +2274,6 @@ fn crate_browser(s: &State) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(rb_bg())
-        .child(tab_bar)
         .child(right_body);
 
     row()
@@ -2497,7 +2426,7 @@ fn takes_table(s: &State) -> El {
 
 fn track_table(s: &State) -> El {
     let perform = s.tab == Tab::Perform;
-    let height = if perform { 58.0 } else { 35.0 };
+    let height = if perform { 58.0 } else { 40.0 };
     let header = row()
         .h(28.0)
         .px(12.0)

@@ -16,6 +16,10 @@ pub use LibraryPlaylist as Playlist;
 pub use LibraryTrack as Track;
 pub use actions::EditedTrack;
 use anyhow::{Context, Result, ensure};
+use lofty::config::ParseOptions;
+use lofty::file::TaggedFileExt;
+use lofty::picture::PictureType;
+use lofty::probe::Probe;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -709,14 +713,18 @@ impl Backend {
     }
 
     pub fn art(&self, id: Id) -> Result<Vec<u8>> {
-        let id = self
-            .store
-            .lock()
-            .unwrap()
-            .track(id)?
-            .and_then(|track| track.video_id)
-            .context("no art")?;
-        self.learn_thumbnail(&id)
+        let track = self.store.lock().unwrap().track(id)?.context("no track")?;
+        if let Ok(file) = Probe::open(local_path(&track.path)).and_then(|probe| {
+            probe
+                .options(ParseOptions::new().read_properties(false))
+                .read()
+        }) && let Some(art) = file.tags().iter().find_map(|tag| {
+            tag.get_picture_type(PictureType::CoverFront)
+                .or_else(|| tag.pictures().first())
+        }) {
+            return Ok(art.data().to_vec());
+        }
+        self.learn_thumbnail(track.video_id.as_deref().context("no art")?)
     }
 
     pub fn art_stats(&self) -> Result<ArtStats> {

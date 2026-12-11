@@ -12,7 +12,7 @@ use rune_kit::{
 
 use crate::views::{modals, set};
 use crate::{
-    ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
+    ACCENT, BG, CONTROL, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
     WARN, button, clickable, keys, kit, player,
 };
 use backend::{Id, LibraryState, PlaylistKind, Track, analysis::Source, prep::TrackFacts};
@@ -81,6 +81,7 @@ pub struct Library {
     grid_columns: usize,
     sort_open: bool,
     quality_open: bool,
+    filters_open: bool,
     rows: Vec<(usize, String)>,
     playlist_names: HashMap<Id, String>,
     filters: Filters,
@@ -102,6 +103,7 @@ impl Default for Library {
             grid_columns: 5,
             sort_open: false,
             quality_open: false,
+            filters_open: false,
             rows: Vec::new(),
             playlist_names: HashMap::new(),
             filters: Filters::default(),
@@ -557,14 +559,6 @@ fn track_add(s: &State, track: &Track) -> El {
         .size(32.0, 32.0)
         .center()
         .radius(8.0)
-        .border(
-            1.0,
-            if added {
-                ACCENT.alpha(0.6)
-            } else {
-                Color::WHITE.alpha(0.15)
-            },
-        )
         .fill(if added {
             ACCENT.alpha(0.16)
         } else {
@@ -743,7 +737,7 @@ fn table(s: &State, k: &Kit) -> El {
                 .sortable()
                 .resizable(false),
         )
-        .column(TableColumn::new("add", " ").width(126.0).resizable(false))
+        .column(TableColumn::new("add", " ").width(48.0).resizable(false))
         .cell(move |s: &State, i, column| {
             let track = track_at(s, i);
             let facts = s.facts.get(&track.id);
@@ -766,26 +760,26 @@ fn table(s: &State, k: &Kit) -> El {
                     if compact {
                         Cell::el(
                             row()
-                                .min_w(0.0)
+                                .grow(1.0).min_w(0.0)
                                 .center_y()
                                 .gap(12.0)
                                 .child(title)
                                 .children(artist),
                         )
                     } else {
-                        Cell::el(col().min_w(0.0).gap(2.0).child(title).children(artist))
+                        Cell::el(col().grow(1.0).min_w(0.0).gap(2.0).child(title).children(artist))
                     }
                 }
                 "shape" => match s.overviews.get(&track.id).cloned() {
                     Some(rgb) => Cell::el(
-                        el().w(136.0)
+                        el().w_full()
                             .h(26.0)
                             .radius(3.0)
                             .clip_rounded(3.0)
                             .child(kit::waveform_canvas(rgb, None, false).w_full().h_full()),
                     ),
                     None => Cell::el(
-                        el().w(136.0)
+                        el().w_full()
                             .h(2.0)
                             .radius(2.0)
                             .fill(CONTROL),
@@ -1010,11 +1004,6 @@ fn rail_item(
             .center_y()
             .radius(8.0)
             .fill(if active { CONTROL } else { Color::TRANSPARENT })
-            .border_gradient(
-                if active { 1.0 } else { 0.0 },
-                HIGHLIGHT,
-                Color::TRANSPARENT,
-            )
             .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
             .child(
                 text(label)
@@ -1061,8 +1050,7 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
         .pr(22.0)
         .pt(12.0)
         .pb(24.0)
-        .gap(2.0)
-        .child(group("Collections"));
+        .gap(2.0);
     for (dest, key, icon, title, count) in [
         (
             Collection::All,
@@ -1151,7 +1139,6 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     }
     col()
         .key("playlist-sidebar")
-        .w(260.0)
         .min_h(0.0)
         .fill(SURFACE)
         .border_sides([0.0, 1.0, 0.0, 0.0], LINE)
@@ -1204,10 +1191,10 @@ fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
 fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &mut Vec<El>) -> El {
     let mut tools = row()
         .key("library-tools-row")
-        .px(24.0)
-        .pb(16.0)
+        .flex_wrap()
         .center_y()
         .gap(8.0);
+    let mut filters = None;
     if selected.is_empty() {
         let search = TextInput::new(&s.library.search)
             .placeholder("Search")
@@ -1232,9 +1219,8 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             .min_w(0.0);
         tools = tools.child(
             row()
-                .w(200.0)
-                .min_w(120.0)
-                .shrink()
+                .grow(1.0)
+                .min_w(150.0)
                 .h(36.0)
                 .center_y()
                 .gap(8.0)
@@ -1282,7 +1268,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             })
             .count();
         let f = &s.library.filters;
-        let mut pills = row().gap(6.0).center_y().mx(4.0);
+        let mut pills = row().gap(6.0).center_y().flex_wrap();
         let mut pill_specs: Vec<(&str, &str, usize, bool, fn(&mut Filters))> = vec![
             (
                 "Duplicates",
@@ -1394,9 +1380,9 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             Some(true) => QUALITY[1],
             Some(false) => QUALITY[2],
         };
-        tools = tools
-            .child(pills)
-            .child(
+        let active = f.duplicates || f.shared || f.staged || f.headroom || f.unanalyzed || f.no_loudness || f.quality.is_some();
+        if s.library.filters_open {
+            filters = Some(pills.child(
                 Select::new("filter-quality", &QUALITY)
                     .current(Some(quality))
                     .label("Quality")
@@ -1419,16 +1405,24 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .h(30.0)
                     .fill(RAISED)
                     .border(1.0, LINE),
-            )
+            ));
+        }
+        tools = tools
+            .child(clickable(
+                row().h(36.0).px(12.0).gap(8.0).center_y().radius(8.0)
+                    .fill(if active { ACCENT.alpha(0.16) } else { RAISED })
+                    .hover_fill(CONTROL)
+                    .child(text("Filters").font(TextStyle::new(13.0, 550.0)).color(if active { ACCENT } else { INK }))
+                    .child(kit::icon(if s.library.filters_open { "collapse" } else { "chevronRight" }, 14.0, SECONDARY)),
+                "Show or hide filters",
+                "library-filters",
+                |s| {
+                    s.library.filters_open = !s.library.filters_open;
+                    s.library.quality_open = false;
+                },
+            ))
             .children(
-                (f.duplicates
-                    || f.shared
-                    || f.staged
-                    || f.headroom
-                    || f.unanalyzed
-                    || f.no_loudness
-                    || f.quality.is_some())
-                .then(|| {
+                active.then(|| {
                     clickable(
                         row()
                             .h(30.0)
@@ -1445,7 +1439,6 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     )
                 }),
             )
-            .child(el().grow(1.0))
             .child(
                 Select::new("library-sort", &options)
                     .current(Some(sort))
@@ -1466,7 +1459,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         s.library.sort_open = false;
                     })
                     .build(k, layer)
-                    .h(30.0)
+                    .h(36.0)
                     .fill(RAISED)
                     .border(1.0, LINE),
             )
@@ -1570,10 +1563,10 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             .child(el().grow(1.0))
             .child(button("Undo", "undo-membership", k, undo));
     }
-    tools
+    col().px(24.0).pb(12.0).gap(12.0).child(tools).children(filters)
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     let data = s.data.as_ref().expect("library loaded");
     let (title, total) = match s.library.collection {
         Collection::All => ("All tracks", data.counts.tracks),
@@ -1620,18 +1613,13 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         modes = modes.child(clickable(
             row()
                 .h(30.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
+                .w(36.0)
+                .center()
+                .help(label)
                 .radius(6.0)
-                .fill(if active {
-                    rune::oklch(0.415, 0.004, 100.0)
-                } else {
-                    Color::TRANSPARENT
-                })
+                .fill(if active { CONTROL } else { Color::TRANSPARENT })
                 .border(if active { 1.0 } else { 0.0 }, Color::WHITE.alpha(0.15))
-                .child(kit::icon(icon, 16.0, fg))
-                .child(text(label).font(TextStyle::new(13.0, 550.0)).color(fg)),
+                .child(kit::icon(icon, 16.0, fg)),
             label,
             format!("library-mode-{label}"),
             move |s| s.library.mode = mode,
@@ -1725,8 +1713,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     row()
         .key("library")
         .min_h(0.0)
-        .child(rail(s, k, data))
-        .child(main.child(content.grow(1.0).min_h(0.0).ml(16.0).mr(18.0)))
+        .child(rail(s, k, data).w(if width < 1140.0 { 196.0 } else { 260.0 }))
+        .child(main.child(
+            col().grow(1.0).min_h(0.0).px(16.0)
+                .child(content.grow(1.0).min_h(0.0)),
+        ))
 }
 
 pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {

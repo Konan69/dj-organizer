@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use midi::Deck;
-use backend::analysis::{Analysis, Cue, CueKind, Source};
+use backend::analysis::{Analysis, Cue, CueKind};
 use backend::{Backend, Id, loudness_gain::AutoGain};
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, Waker, col, el, row, text};
 use rune_kit::{Button, ControlSize, Kit, Slider};
@@ -10,7 +10,7 @@ use rune_media::{Player, PlayerState};
 
 use crate::views::{practise, set};
 use crate::{
-    ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, PANEL_BOT, PANEL_TOP, RAISED, SECONDARY,
+    ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY,
     SURFACE, State, button, clickable, keys, kit,
 };
 
@@ -397,18 +397,6 @@ pub fn prev_track(s: &mut State) {
     }
 }
 
-pub fn ambient_color(s: &State) -> Color {
-    if let Some(id) = s.player.id {
-        return kit::track_accent(s, id);
-    }
-    Color {
-        r: 0.14,
-        g: 0.22,
-        b: 0.62,
-        a: 1.0,
-    }
-}
-
 pub fn time(seconds: f64) -> String {
     if seconds > 0.0 {
         let seconds = seconds as u64;
@@ -459,13 +447,10 @@ fn high_res_wave(analysis: &Analysis, bins: usize) -> Option<Arc<Vec<[u8; 3]>>> 
         .map(|i| {
             let start = i * len / bins;
             let end = ((i + 1) * len / bins).max(start + 1).min(len);
-            let mut peaks = [0u8; 3];
-            for idx in start..end {
-                peaks[0] = peaks[0].max(scale(bands.low[idx]));
-                peaks[1] = peaks[1].max(scale(bands.mid[idx]));
-                peaks[2] = peaks[2].max(scale(bands.high[idx]));
-            }
-            peaks
+            [&bands.low, &bands.mid, &bands.high].map(|band| {
+                let sum = band[start..end].iter().map(|v| v * v).sum::<f32>();
+                scale((sum / (end - start) as f32).sqrt())
+            })
         })
         .collect();
     Some(Arc::new(rgb))
@@ -480,7 +465,7 @@ fn cue_slot_label(cue: &Cue, fallback_idx: usize) -> String {
         _ => format!("{}", fallback_idx + 1),
     };
     let name = cue.label.trim();
-    if name.is_empty() {
+    if name.is_empty() || name == "CUE(Auto)" {
         format!("{prefix} · {}", time(cue.time))
     } else {
         format!("{prefix} · {name} · {}", time(cue.time))
@@ -497,7 +482,6 @@ pub fn view(s: &State, k: &Kit) -> El {
     let playing = p.id.is_some_and(|id| p.is_playing(id));
     let idle = p.id.is_none();
     let facts = p.id.and_then(|id| s.facts.get(&id));
-    let ambient = ambient_color(s);
     let duration = if p.duration > 0.0 {
         p.duration
     } else {
@@ -534,7 +518,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         row()
             .center_y()
             .gap(12.0)
-            .w(248.0)
+            .w(248.0).shrink()
             .min_w(0.0)
             .py(4.0)
             .px(4.0)
@@ -545,7 +529,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                     el().size(48.0, 48.0)
                         .radius(7.0)
                         .fill(CONTROL)
-                        .border_gradient(1.0, HIGHLIGHT, LINE)
+                        .center().child(kit::icon("logo", 20.0, MUTED))
                 },
                 |t| {
                     el().size(48.0, 48.0)
@@ -579,16 +563,13 @@ pub fn view(s: &State, k: &Kit) -> El {
             .child(kit::icon(play_icon, 17.0, MUTED))
     } else {
         Button::new(toggle_label)
-            .label_with(move |_, _| kit::icon(play_icon, 17.0, INK))
+            .label_with(move |_, _| kit::icon(play_icon, 19.0, BG))
             .on_press(|s: &mut State| s.player.toggle())
             .build(k)
             .key("preview-toggle")
             .size(44.0, 44.0)
             .radius(22.0)
-            .fill(CONTROL)
-            .gradient(ambient.alpha(0.45), RAISED)
-            .border(1.0, ambient.alpha(0.55))
-            .shadow(4.0, 12.0, Color::BLACK.alpha(0.55))
+            .fill(INK)
             .press_scale(0.95)
     };
 
@@ -619,6 +600,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         .gap(12.0)
         .child(
             col()
+                .items_center()
                 .gap(1.0)
                 .child(
                     text(bpm_text)
@@ -629,6 +611,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             col()
+                .items_center()
                 .gap(2.0)
                 .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), true))
                 .child(text("KEY").font(TextStyle::new(10.0, 600.0)).color(MUTED)),
@@ -669,8 +652,8 @@ pub fn view(s: &State, k: &Kit) -> El {
         .min_w(0.0)
         .h(50.0)
         .radius(8.0)
-        .fill(Color::BLACK)
-        .border(1.0, LINE)
+        .fill(if idle { SURFACE } else { Color::BLACK })
+        .border(1.0, if idle { Color::TRANSPARENT } else { LINE })
         .clip_rounded(8.0)
         .px(4.0)
         .py(3.0)
@@ -682,7 +665,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         });
 
     let mut volume_style = k.clone();
-    volume_style.c.knob = ACCENT;
+    volume_style.c.knob = INK;
     volume_style.c.layer_03 = CONTROL;
     let volume = Slider::new("preview-volume", p.volume)
         .label("Preview volume")
@@ -726,19 +709,8 @@ pub fn view(s: &State, k: &Kit) -> El {
             .gap(5.0)
             .center_y()
             .radius(8.0)
-            .fill(if p.expanded {
-                ambient.alpha(0.22)
-            } else {
-                CONTROL.alpha(0.75)
-            })
-            .border(
-                1.0,
-                if p.expanded {
-                    ambient.alpha(0.5)
-                } else {
-                    LINE
-                },
-            )
+            .fill(RAISED)
+            .border(1.0, LINE)
             .hover_fill(CONTROL)
             .children((!p.queue.is_empty()).then(|| {
                 text(p.queue.len().to_string())
@@ -762,17 +734,8 @@ pub fn view(s: &State, k: &Kit) -> El {
     let mut player = row()
         .key("player")
         .h(82.0)
-        .fill(PANEL_BOT)
-        .gradient(PANEL_TOP, PANEL_BOT)
-        .radial_gradient(
-            [0.08, 0.5],
-            [420.0, 140.0],
-            [
-                (0.0, ambient.alpha(if idle { 0.08 } else { 0.24 })),
-                (1.0, Color::TRANSPARENT),
-            ],
-        )
-        .border_sides([1.0, 0.0, 0.0, 0.0], HIGHLIGHT)
+        .fill(SURFACE)
+        .border_sides([1.0, 0.0, 0.0, 0.0], LINE)
         .pl(14.0)
         .pr(18.0)
         .gap(14.0)
@@ -802,7 +765,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                     |s| s.player.cycle_repeat(),
                 )),
         )
-        .child(readout)
+        .children((!idle).then_some(readout))
         .child(
             row()
                 .grow(1.0)
@@ -810,7 +773,7 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(time(p.position))
+                    text(if !idle && p.position == 0.0 { "0:00".into() } else { time(p.position) })
                         .font(TextStyle::new(12.0, 550.0).features("'tnum' 1"))
                         .color(SECONDARY)
                         .w(36.0),
@@ -838,14 +801,14 @@ pub fn view(s: &State, k: &Kit) -> El {
             text(error)
                 .font(k.ty.text_small)
                 .color(k.c.danger.fg)
-                .w(140.0)
-                .truncate(),
+                .w(144.0)
+                .max_lines(3),
         );
     }
     player
 }
 
-pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
+pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<El> {
     if !s.player.expanded {
         return None;
     }
@@ -857,7 +820,6 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
     let analysis = current_id
         .and_then(|id| p.analysis.as_ref().filter(|(aid, _)| *aid == id))
         .map(|(_, a)| a.clone());
-    let ambient = ambient_color(s);
     let playing = current_id.is_some_and(|id| p.is_playing(id));
     let idle = current_id.is_none();
     let duration = if p.duration > 0.0 {
@@ -874,7 +836,11 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         0.0
     };
 
-    let mut header_actions = row().center_y().gap(8.0);
+    let queue_width = (width * 0.27).clamp(280.0, 400.0);
+    let stage_width = width - queue_width;
+    let inset = (stage_width * 0.05).clamp(24.0, 64.0);
+    let cover_size = (stage_width * 0.36).min(height * 0.40).clamp(160.0, 440.0);
+    let mut header_actions = row().center_y().gap(8.0).flex_wrap();
     if let Some(id) = current_id {
         let in_set = set::contains_track(s, id);
         header_actions = header_actions
@@ -882,12 +848,12 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                 s.player.pause();
                 s.player.expanded = false;
                 practise::load_and_open(s, Deck::One, id, None);
-            }))
+            }).h(32.0))
             .child(button("Deck 2", "now-load-deck-2", k, move |s| {
                 s.player.pause();
                 s.player.expanded = false;
                 practise::load_and_open(s, Deck::Two, id, None);
-            }))
+            }).h(32.0))
             .child(button(
                 if in_set { "In set" } else { "Add to set" },
                 "now-add-to-set",
@@ -897,81 +863,44 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                         set::add_track(s, id);
                     }
                 },
-            ));
+            ).h(32.0));
         if facts.is_none_or(|f| f.beat_source.is_none()) {
             header_actions = header_actions.child(button("Analyze", "now-analyze", k, move |s| {
                 s.enqueue_analysis(&[id]);
-            }));
+            }).h(32.0));
         }
     }
 
     let top_bar = row()
         .h(64.0)
-        .px(28.0)
+        .px(inset)
         .center_y()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
-        .child(
-            row()
-                .center_y()
-                .gap(12.0)
-                .child(clickable(
-                    row()
-                        .h(34.0)
-                        .px(12.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(8.0)
-                        .fill(CONTROL.alpha(0.75))
-                        .border(1.0, LINE)
-                        .hover_fill(CONTROL)
-                        .child(kit::icon("collapse", 16.0, INK))
-                        .child(
-                            text("Back")
-                                .font(TextStyle::new(13.0, 600.0))
-                                .color(INK),
-                        ),
-                    "Collapse now playing",
-                    "now-collapse",
-                    |s| s.player.expanded = false,
-                ))
-                .child(
-                    text("Now playing")
-                        .font(TextStyle::new(14.0, 600.0))
-                        .color(SECONDARY),
-                ),
-        )
-        .child(header_actions);
+        .gap(12.0)
+        .child(clickable(
+            el().size(32.0, 32.0)
+                .radius(16.0)
+                .fill(CONTROL)
+                .hover_fill(RAISED)
+                .center()
+                .child(kit::icon("collapse", 20.0, INK)),
+            "Collapse now playing",
+            "now-collapse",
+            |s| s.player.expanded = false,
+        ))
+        .child(text("Now playing").font(TextStyle::new(16.0, 650.0)).color(INK));
 
-    let big_cover = match current_id {
-        Some(id) => el()
-            .size(236.0, 236.0)
-            .radius(14.0)
-            .shadow(10.0, 32.0, Color::BLACK.alpha(0.58))
-            .border(1.0, HIGHLIGHT)
-            .clip_rounded(14.0)
-            .child(kit::cover(s, id, 236.0)),
-        None => el()
-            .size(236.0, 236.0)
-            .radius(14.0)
-            .fill(RAISED)
-            .border(1.0, LINE)
-            .center()
-            .child(kit::icon("logo", 44.0, MUTED)),
-    };
+    let big_cover = el()
+        .size(cover_size, cover_size)
+        .radius(10.0)
+        .shadow(8.0, 26.0, Color::BLACK.alpha(0.33))
+        .clip_rounded(10.0)
+        .child(match current_id {
+            Some(id) => kit::cover(s, id, cover_size),
+            None => el().w_full().h_full().fill(RAISED).center()
+                .child(kit::icon("logo", 48.0, MUTED)),
+        });
 
-    let source_pill = match facts.and_then(|f| f.beat_source.as_ref()) {
-        Some(Source::Rekordbox) => kit::chip("Rekordbox", kit::Tone::Neutral),
-        Some(Source::Model(_)) => kit::chip("Headroom", kit::Tone::Info),
-        Some(Source::UserEdit) => kit::chip("Edited", kit::Tone::Accent),
-        None => kit::chip("Unanalyzed", kit::Tone::Warn),
-    };
-    let lufs_pill = facts
-        .and_then(|f| f.loudness)
-        .and_then(|l| l.integrated_lufs)
-        .map(|db| kit::chip(&format!("{db:.1} LUFS"), kit::Tone::Neutral));
-
-    let mut meta_row = row()
+    let meta_row = row()
         .center_y()
         .gap(10.0)
         .child(
@@ -979,25 +908,18 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                 .font(TextStyle::new(14.0, 650.0).features("'tnum' 1"))
                 .color(INK),
         )
-        .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), false))
-        .child(source_pill)
-        .children(lufs_pill);
-    if let Some(t) = track
-        && !t.folder.is_empty()
-    {
-        meta_row = meta_row.child(
-            text(&t.folder)
-                .font(TextStyle::new(13.0, 500.0))
-                .color(MUTED)
-                .truncate(),
-        );
-    }
+        .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), false));
 
+    let title = track.map_or("Pick a track to start listening", |t| t.name());
+    let mut title_font = TextStyle::new((stage_width * 0.04).clamp(24.0, 46.0), 750.0).tracking(-0.8);
+    if rune::text::measure(title, &[], title_font, None).0 > 2.0 * (stage_width - cover_size - 2.8 * inset) {
+        title_font = TextStyle::new(24.0, 700.0).tracking(-0.4);
+    }
     let hero = row()
         .w_full()
         .min_w(0.0)
         .center_y()
-        .gap(28.0)
+        .gap(inset * 0.8)
         .child(big_cover)
         .child(
             col()
@@ -1005,11 +927,11 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                 .min_w(0.0)
                 .gap(10.0)
                 .child(
-                    text(track.map_or("Pick a track to start listening", |t| t.name()))
-                        .font(TextStyle::new(26.0, 700.0))
+                    text(title)
+                        .font(title_font)
                         .color(INK)
-                        .min_w(0.0)
-                        .wrap(),
+                        .w_full()
+                        .wrap_anywhere().max_lines(4),
                 )
                 .children(
                     track
@@ -1026,18 +948,19 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                         })
                         .map(|subtitle| {
                             text(subtitle)
-                                .font(TextStyle::new(15.5, 500.0))
+                                .font(TextStyle::new(18.0, 500.0))
                                 .color(SECONDARY)
-                                .min_w(0.0)
-                                .truncate()
+                                .w_full().wrap_anywhere().max_lines(2)
                         }),
                 )
-                .child(meta_row.mt(6.0)),
+                .children(current_id.map(|_| meta_row.mt(10.0)))
+                .children(current_id.map(|_| header_actions.mt(14.0))),
         );
 
+    let wave_width = (stage_width - 2.0 * inset).max(0.0);
     let big_rgb = analysis
         .as_deref()
-        .and_then(|a| high_res_wave(a, 560))
+        .and_then(|a| high_res_wave(a, (wave_width / 1.5).ceil() as usize))
         .or_else(|| current_id.and_then(|id| s.overviews.get(&id).cloned()));
     let big_wave = match big_rgb {
         Some(rgb) => kit::waveform_canvas(rgb, Some(progress), true)
@@ -1049,12 +972,11 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         .w_full()
         .radius(10.0)
         .fill(Color::BLACK)
-        .border(1.0, HIGHLIGHT)
         .clip_rounded(10.0)
         .child(
             el().key("now-seek-wave")
                 .w_full()
-                .h(84.0)
+                .h((height * 0.10).clamp(52.0, 100.0))
                 .child(big_wave)
                 .on_drag(|s: &mut State, drag, _| {
                     if !drag.cancelled() && drag.w > 0.0 {
@@ -1064,30 +986,37 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         );
 
     if let Some(a) = analysis.as_ref().filter(|a| !a.phrases.is_empty()) {
-        let total = duration.max(a.duration).max(1.0);
-        let mut strip = row().w_full().h(22.0).gap(1.0).fill(Color::BLACK).pt(1.0);
+        let x = |time: f64| (time / duration.max(1.0)).clamp(0.0, 1.0) as f32 * wave_width;
+        let font = TextStyle::new(11.0, 600.0);
+        let mut strip = row().w_full().h(22.0).fill(BG);
         for (idx, phrase) in a.phrases.iter().enumerate() {
-            let weight = ((phrase.end - phrase.start) / total).max(0.03) as f32;
-            let (bg, fg) = practise::phrase_palette(&phrase.label);
+            let left = x(phrase.start);
+            let span = (x(phrase.end) - left).max(0.0);
+            let (bg, _) = practise::phrase_palette(&phrase.label);
             let target = phrase.start;
+            let repeated = idx > 0 && a.phrases[idx - 1].label == phrase.label;
             strip = strip.child(clickable(
                 row()
-                    .grow(weight)
-                    .min_w(0.0)
-                    .h(21.0)
-                    .px(6.0)
-                    .center_y()
-                    .fill(bg)
-                    .child(
-                        text(phrase.label.to_uppercase())
-                            .font(TextStyle::new(9.5, 700.0))
-                            .color(fg)
-                            .truncate(),
-                    ),
-                format!("Jump to {}", phrase.label),
+                    .absolute(left, 0.0)
+                    .size(span, 22.0)
+                    .center()
+                    .fill(bg.alpha(0.18))
+                    .hover_fill(bg.alpha(0.35))
+                    .border_sides([2.0, 0.0, 0.0, 0.0], bg.alpha(0.75))
+                    .children(repeated.then(|| el().absolute(0.0, 0.0).size(1.0, 6.0).fill(bg))),
+                format!("Jump to {} at {}", phrase.label, time(target)),
                 format!("now-phrase-{idx}"),
                 move |s| s.player.seek_seconds(target),
             ));
+        }
+        for run in a.phrases.chunk_by(|a, b| a.label == b.label) {
+            let left = x(run[0].start);
+            let span = x(run[run.len() - 1].end) - left;
+            let label = &run[0].label;
+            if span >= rune::text::measure(label, &[], font, None).0 + 8.0 {
+                strip = strip.child(el().absolute(left, 0.0).size(span, 22.0).center()
+                    .hover_passes_below().a11y_hidden().child(text(label).font(font).color(INK)));
+            }
         }
         wave_box = wave_box.child(strip);
     }
@@ -1096,7 +1025,7 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         .w_full()
         .justify_between()
         .child(
-            text(time(p.position))
+            text(if !idle && p.position == 0.0 { "0:00".into() } else { time(p.position) })
                 .font(TextStyle::new(12.5, 600.0).features("'tnum' 1"))
                 .color(SECONDARY),
         )
@@ -1110,7 +1039,7 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         if a.cues.is_empty() {
             return None;
         }
-        let mut r = row().gap(8.0).center_y();
+        let mut r = row().gap(8.0).center_y().flex_wrap();
         for (idx, cue) in a.cues.iter().take(8).enumerate() {
             let target = cue.time;
             let label = cue_slot_label(cue, idx);
@@ -1121,22 +1050,10 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
                     .px(10.0)
                     .center_y()
                     .radius(6.0)
-                    .fill(if is_hot {
-                        ambient.alpha(0.20)
-                    } else {
-                        RAISED
-                    })
-                    .border(
-                        1.0,
-                        if is_hot {
-                            ambient.alpha(0.5)
-                        } else {
-                            LINE
-                        },
-                    )
+                    .fill(if is_hot { ACCENT.alpha(0.16) } else { RAISED })
                     .hover_fill(CONTROL)
                     .child(
-                        text(label)
+                        text(label).max_w(144.0).truncate()
                             .font(TextStyle::new(11.5, 600.0).features("'tnum' 1"))
                             .color(if is_hot { INK } else { SECONDARY }),
                     ),
@@ -1149,7 +1066,7 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
     });
 
     let big_play = Button::new(if playing { "Pause" } else { "Play" })
-        .label_with(move |_, _| kit::icon(if playing { "pause" } else { "play" }, 22.0, INK))
+        .label_with(move |_, _| kit::icon(if playing { "pause" } else { "play" }, 24.0, BG))
         .on_press(|s: &mut State| {
             if s.player.id.is_some() {
                 s.player.toggle();
@@ -1161,21 +1078,18 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         .key("now-play-toggle")
         .size(56.0, 56.0)
         .radius(28.0)
-        .fill(ACCENT)
-        .gradient(ambient.alpha(0.85), ACCENT)
-        .border(1.0, HIGHLIGHT)
-        .shadow(6.0, 18.0, Color::BLACK.alpha(0.55))
+        .fill(INK)
         .press_scale(0.95);
 
     let mut vol_style = k.clone();
-    vol_style.c.knob = ACCENT;
+    vol_style.c.knob = INK;
     vol_style.c.layer_03 = CONTROL;
     let big_volume = Slider::new("now-volume", p.volume)
         .label("Volume")
         .hide_label()
         .range(0.0..=1.0)
         .step(0.01)
-        .width(140.0)
+        .width(104.0)
         .control_size(ControlSize::Small)
         .on_change(|s: &mut State, volume, _| s.player.set_volume(volume))
         .build(&vol_style);
@@ -1190,7 +1104,26 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
     let transport_bar = row()
         .w_full()
         .center_y()
-        .justify_between()
+        .child(
+            row().grow(1.0).min_w(0.0)
+                .child(clickable(
+                    row()
+                        .h(28.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(if p.auto_gain { CONTROL } else { SURFACE })
+                        .border(1.0, if p.auto_gain { HIGHLIGHT } else { LINE })
+                        .child(
+                            text(gain_label)
+                                .font(TextStyle::new(12.0, 600.0).features("'tnum' 1"))
+                                .color(if p.auto_gain { INK } else { MUTED }),
+                        ),
+                    "Toggle auto-gain",
+                    "now-auto-gain",
+                    |s| s.player.toggle_auto_gain(),
+                )),
+        )
         .child(
             row()
                 .center_y()
@@ -1237,38 +1170,31 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
             row()
                 .center_y()
                 .gap(10.0)
-                .child(clickable(
-                    row()
-                        .h(28.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(if p.auto_gain { CONTROL } else { SURFACE })
-                        .border(1.0, if p.auto_gain { HIGHLIGHT } else { LINE })
-                        .child(
-                            text(gain_label)
-                                .font(TextStyle::new(12.0, 600.0).features("'tnum' 1"))
-                                .color(if p.auto_gain { INK } else { MUTED }),
-                        ),
-                    "Toggle auto-gain",
-                    "now-auto-gain",
-                    |s| s.player.toggle_auto_gain(),
-                ))
+                .grow(1.0).min_w(0.0).justify_end()
                 .child(kit::icon("volume", 16.0, SECONDARY))
                 .child(big_volume),
         );
 
+    let tint = current_id.and_then(|id| s.covers.accent(id)).unwrap_or(BG);
     let left_stage = col()
         .grow(1.0)
         .min_w(0.0)
-        .px(36.0)
-        .py(28.0)
-        .gap(24.0)
-        .justify_center()
-        .child(hero)
-        .child(col().w_full().gap(8.0).child(wave_box).child(time_row))
-        .children(cues_row)
-        .child(transport_bar);
+        .radial_gradient(
+            [0.2, 0.18],
+            [stage_width * 0.91, height * 0.78],
+            [(0.0, tint.alpha(0.25)), (1.0, tint.alpha(0.0))],
+        )
+        .child(top_bar)
+        .child(col()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(inset)
+            .pb(inset)
+            .gap(16.0)
+            .child(col().grow(1.0).justify_center().child(hero))
+            .children(cues_row)
+            .child(col().w_full().gap(8.0).child(wave_box).child(time_row))
+            .child(transport_bar));
 
     let queue_row = |id: Id, key: String, removable: Option<usize>| {
         let tr = data.tracks.iter().find(|t| t.id == id);
@@ -1359,21 +1285,12 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         for (idx, &id) in p.queue.iter().enumerate() {
             queue_list = queue_list.child(queue_row(id, format!("now-queued-{idx}"), Some(idx)));
         }
+        queue_list = queue_list.child(
+            text("Next from library").px(10.0).pt(14.0).pb(4.0)
+                .font(TextStyle::new(12.0, 650.0)).color(MUTED),
+        );
     }
-
     let upcoming = s.library.upcoming_tracks(current_id, 14, data);
-    queue_list = queue_list.child(
-        row()
-            .w_full()
-            .px(10.0)
-            .pt(if p.queue.is_empty() { 4.0 } else { 14.0 })
-            .pb(4.0)
-            .child(
-                text("Next from library")
-                    .font(TextStyle::new(12.0, 650.0))
-                    .color(MUTED),
-            ),
-    );
     if upcoming.is_empty() {
         queue_list = queue_list.child(
             text("End of list")
@@ -1389,23 +1306,20 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
     }
 
     let right_queue = col()
-        .w(340.0)
+        .w(queue_width)
         .min_h(0.0)
-        .fill(SURFACE.alpha(0.78))
+        .fill(SURFACE)
         .border_sides([0.0, 0.0, 0.0, 1.0], LINE)
         .child(
             row()
-                .h(48.0)
-                .px(18.0)
+                .h(64.0)
+                .px(20.0)
                 .center_y()
                 .gap(8.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
-                .child(kit::icon("queue", 16.0, SECONDARY))
-                .child(
-                    text("Up Next")
-                        .font(TextStyle::new(14.0, 650.0))
-                        .color(INK),
-                ),
+                .child(text("Up next").font(TextStyle::new(16.0, 650.0)).color(INK))
+                .child(el().grow(1.0))
+                .child(text("BPM").font(TextStyle::new(11.0, 600.0)).color(MUTED)),
         )
         .child(
             k.scroll_bar(
@@ -1420,29 +1334,14 @@ pub fn expanded_view(s: &State, k: &Kit) -> Option<El> {
         );
 
     Some(
-        col()
+        row()
             .key("expanded-player")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .fill(BG)
-            .radial_gradient(
-                [0.24, 0.22],
-                [920.0, 680.0],
-                [
-                    (0.0, ambient.alpha(0.36)),
-                    (0.55, ambient.alpha(0.10)),
-                    (1.0, Color::TRANSPARENT),
-                ],
-            )
-            .child(top_bar)
-            .child(
-                row()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(left_stage)
-                    .child(right_queue),
-            ),
+            .child(left_stage)
+            .child(right_queue),
     )
 }
 

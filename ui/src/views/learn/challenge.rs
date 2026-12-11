@@ -235,8 +235,8 @@ pub(super) fn view(s: &State) -> El {
         .find(|w| pos >= w[0] && pos < w[1])
         .map(|w| ((pos - w[0]) / (w[1] - w[0])) as f32)
         .unwrap_or(0.0);
-    let lime = srgb_color(202, 250, 105);
-    let lilac = srgb_color(183, 160, 255);
+    let success = srgb_color(118, 222, 169);
+
     let beat_index = g.analysis.as_ref().and_then(|a| {
         let i = a.beats.partition_point(|b| b.time <= pos).checked_sub(1)?;
         Some(a.beats[i].beat)
@@ -246,13 +246,13 @@ pub(super) fn view(s: &State) -> El {
         let time = g.times.get(i + 1).copied().unwrap_or_default();
         let current = running && pos >= g.times[i] && pos < time;
         let (label, color) = match hit {
-            Some(ms) if ms.abs() <= 35 => ("Perfect".into(), lime),
+            Some(ms) if ms.abs() <= 35 => ("Perfect".into(), success),
             Some(ms) => (
                 format!("{} ms {}", ms.abs(), if *ms < 0 { "early" } else { "late" }),
-                if ms.abs() <= WINDOW { lime } else { ACCENT },
+                if ms.abs() <= WINDOW { success } else { ACCENT },
             ),
             None if g.finished || running && pos > time + 0.30 => ("Miss".into(), ACCENT),
-            _ => (String::new(), if current { lilac } else { SECONDARY }),
+            _ => (String::new(), if current { INK } else { SECONDARY }),
         };
         rack = rack.child(
             col()
@@ -261,14 +261,14 @@ pub(super) fn view(s: &State) -> El {
                 .min_w(0.0)
                 .radius(9.0)
                 .gap(2.0)
-                .border(1.0, if current { lilac } else { LINE })
+                .border(1.0, if current { INK } else { LINE })
                 .fill(if label.is_empty() && !current {
                     crate::CONTROL
                 } else {
                     color.alpha(0.16)
                 })
                 .child(
-                    text(format!("{:02}", i + 1))
+                    text((i + 1).to_string())
                         .font(TextStyle::new(24.0, 700.0).features("'tnum' 1"))
                         .color(color),
                 )
@@ -316,7 +316,7 @@ pub(super) fn view(s: &State) -> El {
     let mut pulse = row().gap(8.0).h(38.0);
     for i in 0..4 {
         let on = running && beat_index == Some(i + 1);
-        let tint = if i == 0 { lime } else { lilac };
+        let tint = if i == 0 { success } else { INK };
         pulse = pulse.child(
             row()
                 .center()
@@ -350,7 +350,7 @@ pub(super) fn view(s: &State) -> El {
                 .child(
                     text(format!("{bpm} BPM"))
                         .font(TextStyle::new(16.0, 650.0))
-                        .color(lilac),
+                        .color(INK),
                 ),
         )
         .children(g.analysis.as_ref().map(|a| {
@@ -366,11 +366,11 @@ pub(super) fn view(s: &State) -> El {
                 4.0,
             )
         }))
-        .child(pulse)
-        .child(rack);
+        .children(running.then_some(pulse))
+        .children((running || g.finished).then_some(rack));
     if running {
         panel = panel.child(clickable(
-            row().h(54.0).center().radius(8.0).fill(lime).child(
+            row().h(54.0).center().radius(8.0).fill(success).child(
                 text(if practise::flx4_connected(s) {
                     "Tap   /   Space or hot cue 1"
                 } else {
@@ -385,7 +385,7 @@ pub(super) fn view(s: &State) -> El {
                 tap(s);
             },
         ));
-    } else {
+    } else if g.finished {
         panel = panel.child(
             row()
                 .gap(20.0)
@@ -398,7 +398,7 @@ pub(super) fn view(s: &State) -> El {
                         g.best.get(&id).map_or("—".into(), |v| v.to_string())
                     ))
                     .font(TextStyle::new(14.0, 650.0))
-                    .color(lime),
+                    .color(success),
                 ),
         );
     }
@@ -425,11 +425,10 @@ pub(super) fn view(s: &State) -> El {
                 .py(24.0)
                 .center_y()
                 .gap(36.0)
-                .fill(srgb_color(35, 27, 63))
                 .radial_gradient(
                     [0.81, 0.22],
                     [560.0, 460.0],
-                    [(0.0, lilac.alpha(0.45)), (1.0, Color::TRANSPARENT)],
+                    [(0.0, s.covers.accent(id).unwrap_or(BG).alpha(0.25)), (1.0, Color::TRANSPARENT)],
                 )
                 .child(
                     col()
@@ -438,13 +437,13 @@ pub(super) fn view(s: &State) -> El {
                         .gap(18.0)
                         .child(
                             text(headline)
-                                .font(TextStyle::new(54.0, 800.0).tracking(-2.0))
+                                .font(TextStyle::new(38.0, 700.0).tracking(-0.8))
                                 .color(INK),
                         )
                         .child(
                             text(instruction)
                                 .font(TextStyle::new(17.0, 550.0))
-                                .color(srgb_color(224, 219, 248)),
+                                .color(SECONDARY).wrap(),
                         )
                         .child(actions),
                 )

@@ -44,24 +44,24 @@ impl Covers {
                 move |backend| {
                     let image = cache.load(backend.art(id)?);
                     image.wait().map_err(|error| anyhow::anyhow!("{error}"))?;
-                    Ok(image)
+                    let color = extract_dominant_color(&image);
+                    Ok((image, color))
                 },
                 move |s, result| {
-                    let image = result.ok();
-                    if let Some(ref img) = image
-                        && let Some(color) = extract_dominant_color(img.pixels())
-                    {
-                        s.covers.accents.insert(id, color);
+                    if let Ok((image, color)) = result {
+                        if let Some(color) = color {
+                            s.covers.accents.insert(id, color);
+                        }
+                        s.covers.loaded.insert(id, Some(image));
                     }
-                    s.covers.loaded.insert(id, image);
                 },
             );
         }
     }
 }
 
-fn extract_dominant_color(pixels: &Pixels) -> Option<Color> {
-    pixels.with_rgba(|w, h, rgba| {
+fn extract_dominant_color(image: &Image) -> Option<Color> {
+    image.to_rgba().and_then(|(w, h, rgba)| {
         if w == 0 || h == 0 || rgba.len() < 4 {
             return None;
         }
@@ -107,25 +107,11 @@ fn extract_dominant_color(pixels: &Pixels) -> Option<Color> {
             b: srgb_to_linear(b),
             a: 1.0,
         })
-    })?
-}
-
-pub(crate) fn track_accent(s: &State, track: Id) -> Color {
-    if let Some(color) = s.covers.accent(track) {
-        return color;
-    }
-    if let Some(key) = s
-        .facts
-        .get(&track)
-        .and_then(|f| keys::parse(f.key.as_deref()))
-    {
-        return key.color();
-    }
-    ACCENT
+    })
 }
 
 pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
-    let radius = (size * 0.12).clamp(6.0, 14.0);
+    let radius = (size * 0.10).clamp(4.0, 10.0);
     let tile = el().size(size, size).radius(radius).fill(CONTROL);
     match s.covers.loaded.get(&track) {
         Some(Some(image)) => return tile.pixels_fit(image.pixels(), SurfaceFit::Fill),
@@ -138,24 +124,7 @@ pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
             }
         }
     }
-    let tint = track_accent(s, track);
-    let letter = s
-        .data
-        .as_ref()
-        .and_then(|data| data.tracks.iter().find(|t| t.id == track))
-        .and_then(|t| t.name().trim().chars().next())
-        .unwrap_or('♪')
-        .to_uppercase()
-        .to_string();
-    let font_size = (size * 0.34).clamp(13.0, 72.0);
-    tile.gradient(tint.alpha(0.32), SURFACE)
-        .border(1.0, tint.alpha(0.28))
-        .center()
-        .child(
-            text(letter)
-                .font(TextStyle::new(font_size, 700.0))
-                .color(tint.alpha(0.88)),
-        )
+    tile.center().child(icon("logo", (size * 0.45).min(64.0), MUTED))
 }
 
 pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
@@ -181,30 +150,6 @@ pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
 
 thread_local! {
     static ICONS: RefCell<HashMap<&'static str, Pixels>> = RefCell::default();
-    static GRAIN: Pixels = build_grain();
-}
-
-fn build_grain() -> Pixels {
-    let size = 128usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let mut state: u32 = 0x9E37_79B9;
-    for px in rgba.chunks_exact_mut(4) {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let v = (state >> 24) as u8;
-        let bright = if v > 127 { 255 } else { 0 };
-        let alpha = ((v & 7) + 2) as u8;
-        px[0] = bright;
-        px[1] = bright;
-        px[2] = bright;
-        px[3] = alpha;
-    }
-    Pixels::from_rgba(size as u32, size as u32, rgba)
-}
-
-pub(crate) fn grain() -> Pixels {
-    GRAIN.with(Pixels::clone)
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -273,8 +218,8 @@ pub(crate) fn waveform_canvas(
         }
         shape = shape.rect([0.0, 0.0, w, h], Color::BLACK);
         let mid = h * 0.5;
-        let step: f32 = if big { 1.5 } else { 1.25 };
-        let bar_w = if big { 1.35 } else { 1.15 };
+        let step: f32 = if big { 1.0 } else { 1.25 };
+        let bar_w = if big { 1.0 } else { 1.15 };
         let mut x = 0.0_f32;
         while x < w {
             let idx = (((x / w) * n as f32).floor() as usize).min(n - 1);
@@ -287,7 +232,8 @@ pub(crate) fn waveform_canvas(
             if bar_h > 0.4 {
                 let frac = x / w;
                 let dim = match played {
-                    Some(p) if frac > p => 0.36,
+                    Some(p) if frac < p => 0.30,
+                    Some(_) => 0.76,
                     _ => 0.98,
                 };
                 let color = rgb_wave_color(lo, md, hi, dim);
@@ -333,7 +279,7 @@ fn icon_paths(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "play" => (
             "play",
-            r#"<path d="M7 4.5v15l12-7.5z" fill="white" stroke="none" />"#,
+            r#"<path d="M8 4.5v15l12-7.5z" fill="white" stroke="none" />"#,
         ),
         "pause" => (
             "pause",
@@ -580,4 +526,13 @@ pub(crate) fn format_badge(label: &str) -> El {
                 .font(TextStyle::new(12.0, 550.0))
                 .color(oklch(0.86, 0.11, 70.0)),
         )
+}
+
+#[test]
+fn cached_cover_provides_the_player_tint() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let cover = cache.rgba(1, 1, vec![210, 60, 20, 255]);
+    cover.wait().unwrap();
+    let tint = extract_dominant_color(&cover).unwrap();
+    assert!(tint.r > tint.g && tint.g > tint.b);
 }

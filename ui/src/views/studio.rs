@@ -443,7 +443,7 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .child(
             col()
                 .key("studio-panel")
-                .h(250.0)
+                .h(if selected.is_some() { 250.0 } else if d.loading || d.timeline.transitions.is_empty() { 54.0 } else { 0.0 })
                 .fill(SURFACE)
                 .child(panel),
         );
@@ -503,7 +503,7 @@ fn stage(s: &State, k: &Kit) -> El {
         );
     }
 
-    let mut decks = col().w(180.0).fill(SURFACE).child(
+    let mut decks = col().w(152.0).fill(SURFACE).child(
         row()
             .h(90.0)
             .gap(4.0)
@@ -525,19 +525,11 @@ fn stage(s: &State, k: &Kit) -> El {
             .clips
             .iter()
             .find(|c| c.lane == lane && (c.start..c.end).contains(&time));
-        let mut info = row().gap(8.0).center_y().child(
+        let info = row().center_y().child(
             text(format!("Deck {}", lane + 1))
                 .font(k.ty.ui_medium)
                 .color(if active.is_some() { INK } else { MUTED }),
         );
-        if let Some(clip) = active {
-            if let Some(key) = clip.key {
-                info = info.child(kit::key_badge(Some(&key.label()), true));
-            }
-            if let Some(bpm) = clip.bpm {
-                info = info.child(text(format!("{bpm:.1}")).font(k.ty.text_small).color(INK));
-            }
-        }
         decks = decks.child(col().grow(1.0).pt(9.0).px(16.0).child(info));
     }
 
@@ -674,6 +666,8 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
     let no_transitions = d.loading || d.timeline.transitions.is_empty();
     let nav = |label, key, next| {
         Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .label_with(move |_, _| kit::icon(if next { "skipFwd" } else { "skipBack" }, 17.0, INK))
             .disabled(no_transitions)
             .on_press(move |s: &mut State| {
                 s.studio.step(next);
@@ -689,11 +683,7 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
         .child(nav("←", "studio-prev", false).label("Previous transition"))
         .child(
             Button::new(if playing { "Pause" } else { "Play" })
-                .label_with(move |font, _| {
-                    text(if playing { "Ⅱ" } else { "▶" })
-                        .font(font)
-                        .color(SURFACE)
-                })
+                .label_with(move |_, _| kit::icon(if playing { "pause" } else { "play" }, 19.0, SURFACE))
                 .disabled(d.loading || d.timeline.duration <= 0.0)
                 .on_press_tx(toggle)
                 .build(k)
@@ -784,7 +774,7 @@ fn transport(d: &StudioState, selected: Option<usize>, k: &Kit) -> El {
                 .center_y()
                 .gap(12.0)
                 .child(auto_gain_pill)
-                .child(bars)
+                .children(selected.map(|_| bars))
                 .child(
                     text(format!(
                         "{} / {}",

@@ -56,11 +56,11 @@ fn bpm(s: &State, id: Id) -> Option<f64> {
     s.facts.get(&id).and_then(|f| f.bpm)
 }
 
-fn compat(from: Option<keys::Camelot>, to: Option<keys::Camelot>) -> El {
+fn compat(from: Option<keys::Camelot>, to: Option<keys::Camelot>) -> (&'static str, Tone) {
     let Some((a, b)) = from.zip(to).map(|(a, b)| (a.rank(), b.rank())) else {
-        return chip("Key unknown", Tone::Neutral);
+        return ("Key unknown", Tone::Neutral);
     };
-    let (label, tone) = match (
+    match (
         a / 2 == b / 2,
         a % 2 == b % 2,
         (b / 2 - a / 2).rem_euclid(12),
@@ -69,8 +69,7 @@ fn compat(from: Option<keys::Camelot>, to: Option<keys::Camelot>) -> El {
         (true, false, _) | (_, true, 1 | 11) => ("Harmonic", Tone::Ok),
         (_, true, 2 | 7) => ("Energy boost", Tone::Info),
         _ => ("Key clash", Tone::Danger),
-    };
-    chip(label, tone)
+    }
 }
 
 fn tempo(from: Option<f64>, to: Option<f64>) -> Option<El> {
@@ -540,14 +539,8 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
         ))
         .on_press(move |s: &mut State| open_transition(s, from, to))
         .child(el().w(52.0).center().child(icon("transition", 16.0, MUTED)));
-    if let Some((from, to)) = from_key.zip(to_key) {
-        line = line.child(
-            small(k, format!("{} → {}", from.label(), to.label()))
-                .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
-                .color(SECONDARY),
-        );
-    }
-    line = line.child(compat(from_key, to_key));
+    let (label, tone) = compat(from_key, to_key);
+    line = line.child(chip(label, tone));
     if let Some(tempo) = tempo(bpm(s, from), bpm(s, to)) {
         line = line.child(tempo);
     }
@@ -564,15 +557,12 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El {
             None
         }
     });
-    line = line.child(match plan {
-        Some(plan) => chip(&plan, Tone::Neutral),
-        None => chip("Not planned", Tone::Neutral)
-            .fill(Color::TRANSPARENT)
-            .border(1.0, LINE_STRONG),
-    });
+    if let Some(plan) = plan {
+        line = line.child(small(k, plan));
+    }
     let rehearsal = prep.map_or(Rehearsal::NotTried, Transition::rehearsal);
     let mark = match rehearsal {
-        Rehearsal::NotTried => el().size(8.0, 8.0).radius(4.0).border(1.5, MUTED),
+        Rehearsal::NotTried => el(),
         Rehearsal::NeedsWork => el().size(8.0, 8.0).radius(4.0).fill(WARN),
         Rehearsal::Works => icon("check", 14.0, oklch(0.8, 0.16, 150.0)),
     };
@@ -1059,8 +1049,8 @@ fn panel(s: &State, k: &Kit, draft: &Draft, scrollbar: ScrollBarStyle) -> El {
 
 fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
     let mut panel = col().gap(12.0).child(
-        col().child(heading("Up next")).child(
-            row().gap(3.0).child(small(k, "after")).child(
+        row().center_y().gap(5.0).child(heading("Up next")).child(
+            row().shrink().gap(4.0).child(small(k, "after")).child(
                 text(title(track(s, seed)))
                     .font(TextStyle::new(13.0, 550.0).lh(18.85))
                     .color(SECONDARY)
@@ -1095,7 +1085,7 @@ fn suggestions(s: &State, k: &Kit, draft: &Draft, seed: Id) -> El {
             .grow(1.0)
             .radius(6.0);
         filters = filters.child(if selected {
-            item.fill(oklch(0.415, 0.004, 100.0))
+            item.fill(crate::CONTROL)
                 .border(1.0, LINE_STRONG)
         } else {
             item
@@ -1201,8 +1191,7 @@ fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
             small(k, pick.artist.unwrap_or("Unknown artist"))
                 .font(TextStyle::new(13.0, 400.0).lh(17.55))
                 .truncate(),
-        )
-        .child(row().mt(4.0).child(compat(key(s, seed), pick.key)));
+        );
     let added = draft.track_ids.contains(&id);
     let enabled = !added && !s.set.busy && !s.set.save_failed;
     let ink = if added {
@@ -1222,7 +1211,7 @@ fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
         .child(key_badge(
             pick.key.map(keys::Camelot::label).as_deref(),
             true,
-        ))
+        ).help(compat(key(s, seed), pick.key).0))
         .child(
             small(k, format_bpm(pick.bpm))
                 .font(TextStyle::new(13.0, 400.0).features("'tnum' 1"))
