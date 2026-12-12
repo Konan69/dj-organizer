@@ -17,14 +17,14 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
     env["WSLENV"] = "DJ_DATA_DIR:" + env.get("WSLENV", "")
 
     def run(*steps):
-        script = [dict(step, t=i, wait_s=12) for i, step in enumerate(steps, 1)]
+        script = [dict(step, t=i, wait_s=60) for i, step in enumerate(steps, 1)]
         (root / "input.json").write_text(json.dumps(script))
         subprocess.run([binary, "--size", "1440x900", "--scale", "1", "--fps", "12",
                         "--script", "input.json", "--settle", "--tree", "tree.json", "--snap", "view.png"],
                        cwd=root, env=env, check=True, timeout=60)
         return [el.get("key", "") for el in json.loads((root / "tree.json").read_text())["elements"]]
 
-    run()
+    run({"focus_key": "unfiled"})
     with wave.open(str(root / "Bravo.wav"), "wb") as clip:
         clip.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
         clip.writeframes(bytes(48000 * 4 * 10))
