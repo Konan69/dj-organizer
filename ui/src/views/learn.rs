@@ -1426,7 +1426,7 @@ pub(crate) fn view(s: &State, k: &Kit, width:f32) -> El {
             ensure_selection(s);
         }));
     let page = col().grow(1.0).min_h(0.0).child(tabs);
-    if !study { return page.child(challenge::view(s)); }
+    if !study { return page.child(challenge::view(s,width)); }
 
     let right = match &s.learn.selected {
         Some(SelectedItem::Video(id)) => {

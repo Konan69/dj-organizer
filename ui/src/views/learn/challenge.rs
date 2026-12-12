@@ -33,6 +33,8 @@ pub(super) struct Challenge {
     short: Option<f64>,
     step: Option<Step>,
     drill: bool,
+    round: u8,
+    revealed: bool,
     take: Option<i64>,
 }
 
@@ -62,6 +64,10 @@ enum Step {
 impl Challenge {
     fn exercise(&self) -> Exercise {
         self.lesson.as_ref().map_or(Exercise::Cue, |l| l.exercise)
+    }
+
+    fn stars(&self) -> u8 {
+        self.lesson.as_ref().map_or(0, |l| l.stars.max(u8::from(l.completed)).min(3))
     }
 
     fn start(&self) -> Step {
@@ -97,6 +103,7 @@ pub(super) fn removed(s: &mut State, id: &str) {
 
 pub(super) fn choose(s: &mut State, lesson: Lesson) {
     video::cancel(s);
+    let lesson = s.learn.lessons.iter().find(|saved| saved.key == lesson.key).cloned().unwrap_or(lesson);
     let alternate = lesson.leave_gap.unwrap_or(lesson.break_at.is_some()) && lesson.exercise == Exercise::Cut;
     s.learn.game = Challenge { lesson: Some(lesson), alternate, ..Challenge::default() };
     pick(s);
@@ -267,6 +274,8 @@ fn prepare(s: &mut State, drill: bool) {
     if practise::open_pair_on_flx4(s, a, Some(b), None, if drill { 2 } else { 8 }, points) {
         let g = &mut s.learn.game;
         g.drill = drill;
+        g.round = if drill { 0 } else { g.stars().min(2) };
+        g.revealed = false;
         g.take = None;
         g.last_lead = None;
         g.cut_played = false;
@@ -390,6 +399,11 @@ pub(crate) fn saved_take(s: &mut State, take: &backend::practice::Attempt) {
 pub(crate) fn restart(s: &mut State) {
     if guided(s) {
         let g = &mut s.learn.game;
+        if g.step == Some(Step::ListenBack) && !g.drill {
+            g.round = g.stars().min(2);
+        }
+        g.revealed = false;
+        g.take = None;
         g.last_lead = None;
         g.cut_played = false;
         g.step = Some(g.start());
@@ -448,7 +462,7 @@ pub(super) fn context(s: &State) -> Option<String> {
     Some(serde_json::json!({
         "lesson": lesson.title.as_deref().unwrap_or(lesson.exercise.key()), "key":lesson.key,
         "source_video":lesson.video_id, "second":lesson.moment, "goal":lesson.try_it,
-        "current_instruction":current, "tracks":g.pair, "cues":g.cues, "change":g.change,
+        "round":g.round+1, "stars":g.stars(), "current_instruction":current, "tracks":g.pair, "cues":g.cues, "change":g.change,
     }).to_string())
 }
 
@@ -537,10 +551,11 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
     }
     g.step = Some(next);
     if next == Step::ListenBack
-        && !g.drill
+        && !g.drill && !g.revealed && g.stars() <= g.round
         && let Some(lesson) = g.lesson.as_mut()
     {
         lesson.completed = true;
+        lesson.stars = g.round + 1;
         let saved = lesson.clone();
         s.learn.lessons.retain(|l| l.key != saved.key);
         s.learn.lessons.insert(0, saved.clone());

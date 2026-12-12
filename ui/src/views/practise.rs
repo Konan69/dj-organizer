@@ -196,6 +196,7 @@ pub(crate) struct PractiseState {
     crate_tab: CrateTab,
     crate_search: TextEdit,
     wave_bars: f64,
+    spectra: [Option<Arc<Vec<[f32; 3]>>>; 2],
     selected_row: usize,
     headphone_cues: Vec<Id>,
     attempts: Vec<Attempt>,
@@ -237,6 +238,7 @@ impl Default for PractiseState {
             crate_tab: CrateTab::Collection,
             crate_search: TextEdit::default(),
             wave_bars: 2.0,
+            spectra: [None, None],
             selected_row: 0,
             headphone_cues: Vec::new(),
             attempts: Vec::new(),
@@ -548,6 +550,37 @@ fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) -> b
     s.practise.run = None;
     s.practise.review_take = None;
     s.practise.deck_tracks[deck.index()] = Some(track_id);
+    let i = deck.index();
+    let pcm = ensure_engine(s).deck_pcm(deck);
+    if s.practise.deck_tracks[1-i] == Some(track_id) {
+        s.practise.spectra[i] = s.practise.spectra[1-i].clone();
+    } else {
+        s.practise.spectra[i] = None;
+        s.request(move |_| {
+            let mut eq = audio::eq::Isolator::new(audio::DEFAULT_SAMPLE_RATE);
+            let mut envelope = [0.0f32; 3];
+            let bands: Vec<_> = pcm.chunks(audio::DEFAULT_SAMPLE_RATE as usize / 1000).map(|block| {
+                let mut energy = [0.0f32; 3];
+                for &sample in block {
+                    for (bin, [l,r]) in energy.iter_mut().zip(eq.split(sample)) {
+                        *bin += l*l+r*r;
+                    }
+                }
+                for j in 0..3 {
+                    let rms = (energy[j] / (2*block.len()) as f32).sqrt();
+                    envelope[j] = rms.max(envelope[j] * [0.88,0.76,0.56][j]);
+                }
+                envelope
+            }).collect();
+            Ok(Arc::new(bands))
+        }, move |s, result| {
+            if let Ok(bands) = result {
+                for (id, spectrum) in s.practise.deck_tracks.iter().zip(&mut s.practise.spectra) {
+                    if *id == Some(track_id) { *spectrum = Some(bands.clone()); }
+                }
+            }
+        });
+    }
     s.practise.live_coach = None;
     ensure_analysis(s, track_id);
     apply_deck_analysis(s, deck, track_id);
@@ -1136,6 +1169,7 @@ fn phrase_meter(analysis: &Analysis, position: f64) -> El {
 fn zoomed_wave_lane(
     analysis: Option<Arc<Analysis>>,
     pcm: Option<Arc<Vec<[f32; 2]>>>,
+    spectrum: Option<Arc<Vec<[f32; 3]>>>,
     position_sec: f64,
     bpm: f64,
     height: f32,
@@ -1161,34 +1195,56 @@ fn zoomed_wave_lane(
         if let Some(samples) = pcm.as_deref().filter(|v| !v.is_empty()) {
             let rate = f64::from(audio::DEFAULT_SAMPLE_RATE);
             let frame = |x| ((to_t(x).max(0.0) * rate) as usize).min(samples.len());
-            let bands = analysis.as_ref().and_then(|a| a.bands.as_ref());
+            let warm = srgb_color(255, 89, 125);
+            let cool = srgb_color(67, 166, 255);
+            let body = srgb_color(188, 123, 255);
+            let limit = mid - 5.0;
             for i in 0..w.ceil() as usize {
                 let x = i as f32;
                 let slice = &samples[frame(x)..frame(x+1.0)];
                 if slice.is_empty() { continue; }
-                let mut power = 0.0;
+                let mut energy = 0.0;
                 let mut peak = 0.0f32;
                 for &[l,r] in slice {
-                    power += (l*l+r*r)*0.5;
+                    energy += l*l+r*r;
                     peak = peak.max(l.abs()).max(r.abs());
                 }
-                let rms = (power / slice.len() as f32).sqrt();
-                let amplitude = (0.78 * rms + 0.22 * peak).min(1.0) * mid * 0.875;
-                let levels = bands.and_then(|b| {
-                    let idx = (to_t(x) * b.rate) as usize;
-                    Some([*b.low.get(idx)?, *b.mid.get(idx)?, *b.high.get(idx)?])
-                }).unwrap_or([1.0, 0.0, 0.0]);
-                shape = crate::kit::wave_column(shape, x, 1.0, mid, amplitude, levels, 0.96);
+                let rms = (energy / (2 * slice.len()) as f32).sqrt();
+                if peak < 0.0001 { continue; }
+                let t = to_t(x+0.5).max(0.0);
+                let bands = spectrum.as_ref().and_then(|data| {
+                    let ms = t * 1000.0;
+                    let k = ms as usize;
+                    let a = data.get(k)?;
+                    let b = data.get(k+1).unwrap_or(a);
+                    Some(std::array::from_fn(|j| a[j] + (b[j] - a[j]) * ms.fract() as f32))
+                }).or_else(|| {
+                    let b = analysis.as_ref()?.bands.as_ref()?;
+                    let k = (t * b.rate) as usize;
+                    Some([*b.low.get(k)?, *b.mid.get(k)?, *b.high.get(k)?])
+                });
+                let (color, brightness) = if let Some([low, mid, high]) = bands {
+                    let (l, m, h) = (low, mid * 1.65, high * 3.0);
+                    let total = (l + m + h).max(0.00001);
+                    let tint = warm.mix(body, m / (l + m).max(0.00001)).mix(cool, h / total);
+                    (tint, h / total)
+                } else { (rb_sec(), 0.0) };
+                let outer = (0.52 * peak + 0.65 * rms).min(1.0) * limit;
+                let inner = (rms * (0.50 + 0.52 * brightness)).min(1.0) * limit;
+                shape = shape.rect([x, mid-outer, 1.0, outer*2.0], color)
+                    .rect([x,mid-inner,1.0,inner*2.0],color.mix(Color::WHITE,0.23+brightness*0.5));
             }
         }
 
         let draw_beat = |mut layer: Shape, x: f32, downbeat: bool| {
             let x = x.round();
-            let width = if downbeat { 2.0 } else { 1.0 };
-            let color = if downbeat { srgb_color(255, 153, 112) } else { Color::WHITE.alpha(0.54) };
+            let width = if downbeat { 1.75 } else { 1.0 };
+            let color = if downbeat { srgb_color(255, 179, 123) } else { Color::WHITE.alpha(0.68) };
             layer = layer
                 .rect([x-1.0,0.0,width+2.0,plot_h], Color::BLACK.alpha(0.45))
-                .rect([x,0.0,width,plot_h], color);
+                .rect([x,0.0,width,plot_h], color)
+                .rect([x-1.0,0.0,width+2.0,4.0],color)
+                .rect([x-1.0,plot_h-4.0,width+2.0,4.0],color);
             if downbeat {
                 layer = layer.fill([[x-4.0,0.0],[x+6.0,0.0],[x+1.0,7.0]], color);
             }
@@ -1209,6 +1265,14 @@ fn zoomed_wave_lane(
             }
         }
 
+        if let Some(a) = analysis.as_ref() {
+            for cue in a.cues.iter().filter(|c| (view_start..view_end).contains(&c.time)) {
+                let x = to_x(cue.time);
+                let color = if cue.index.is_some() { rb_blue() } else { rb_amber() };
+                shape = shape.rect([x,0.,1.5,plot_h],color)
+                    .fill([[x,0.],[x+9.,0.],[x,9.]],color);
+            }
+        }
         let px = w * 0.5;
         shape = shape.rect([px - 2.5, 0.0, 5.0, h], Color::BLACK.alpha(0.75))
             .rect([px - 1.0, 0.0, 2.0, h], Color::WHITE);
@@ -2409,12 +2473,11 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         let analysis = id.and_then(|i| s.practise.deck_analyses.get(&i).cloned());
         let pcm = s.practise.engine.as_ref().map(|e| e.deck_pcm(deck));
         let bpm = id.and_then(|i| s.facts.get(&i)?.bpm).unwrap_or(d.bpm);
-        zoomed_wave_lane(analysis, pcm, d.position_sec, bpm, 96.0, s.practise.wave_bars)
+        zoomed_wave_lane(analysis, pcm, s.practise.spectra[deck.index()].clone(), d.position_sec, bpm, 96.0, s.practise.wave_bars)
     };
     let wave_well = col().w_full().fill(rb_black())
         .shrink().min_h(49.0)
         .key("deck-waves")
-        .help("Scroll to zoom both decks. Double-click to reset.")
         .on_wheel(move |s: &mut State, e, _| {
             s.practise.wave_bars = (s.practise.wave_bars * (f64::from(e.dy) * 0.005).exp()).clamp(1.0, 8.0);
             true

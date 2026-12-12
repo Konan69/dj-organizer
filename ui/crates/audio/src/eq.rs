@@ -81,7 +81,7 @@ impl Isolator {
         self.gain = gain;
     }
 
-    pub fn process(&mut self, input: [f32; 2], gains: [f32; 3]) -> [f32; 2] {
+    pub fn split(&mut self, input: [f32; 2]) -> [[f32; 2]; 3] {
         fn cascade([first, second]: &mut [Biquad; 2], input: [f32; 2]) -> [f32; 2] {
             second.process(first.process(input))
         }
@@ -89,6 +89,11 @@ impl Isolator {
         let upper = cascade(&mut self.upper, input);
         let mid = cascade(&mut self.mid, upper);
         let high = cascade(&mut self.high, upper);
+        [low, mid, high]
+    }
+
+    pub fn process(&mut self, input: [f32; 2], gains: [f32; 3]) -> [f32; 2] {
+        let [low, mid, high] = self.split(input);
         for (gain, target) in self.gain.iter_mut().zip(gains) {
             *gain += self.smoothing * (target - *gain);
         }
