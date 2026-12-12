@@ -1,3 +1,5 @@
+mod music;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +19,48 @@ pub const SURFACE_VERSION: u32 = 2;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
+    #[schemars(description = "Build missing fingerprints for the specified library tracks before matching audio. Supply likely candidates in small batches. Returns IDs ready for matching and missing files.")]
+    IndexFingerprints { tracks: Vec<TrackId> },
+    #[schemars(description = "Mix two local library tracks offline for up to 24 s to hear doubles, vocal clash and how they fit. starts are track-local seconds (fractions allowed, use downbeats). match_tempo stretches the second track to the first track's analyzed BPM at its start, keeping pitch. Returns measurements every 100 ms; set listen_with_astra only when asked to listen, to send the mixed clip to GPT-6.3 Astra via CLIProxy. Timestamps start at 0 for the audition.")]
+    AuditionPair { tracks: [TrackId; 2], starts: [f64; 2], match_tempo: Option<bool>, listen_with_astra: Option<bool> },
+    #[schemars(description = "Read your DJ's musical preferences across sessions. Supply notes only when asked to remember a preference. Replace the whole profile, retaining prior preferences unless corrected. Empty clears it.")]
+    TasteMemory { notes: Option<String> },
+    #[schemars(description = "Set notes on one track in a saved or active set. Empty clears the note.")]
+    UpdateTrackNote {
+        set_id: Option<String>,
+        track: TrackId,
+        notes: String,
+    },
+    #[schemars(description = "Save a named sequence of two or more consecutive set tracks with rehearsal notes. Omit index to append or use its zero-based index from get_set to replace it.")]
+    SaveSequence {
+        set_id: Option<String>,
+        index: Option<usize>,
+        name: String,
+        track_ids: Vec<TrackId>,
+        notes: String,
+    },
+    #[schemars(description = "Save a Headroom cue at track-local seconds. Use hot_slot 1-8 for FLX4 pads A-H, otherwise create a memory cue or move one by memory_id from track_details. Returns all cues. Use deck_load with cue_sec to rehearse from a saved time.")]
+    SetCue {
+        track: TrackId,
+        time: f64,
+        hot_slot: Option<u8>,
+        memory_id: Option<String>,
+        label: Option<String>,
+    },
+    #[schemars(description = "Find tracks below a chosen kbps threshold plus unknown bitrates and duplicate groups. Read-only.")]
+    LibraryQuality { below_kbps: u32 },
+    #[schemars(description = "Search YouTube by artist, title, lyric or version for candidate video IDs. No download.")]
+    DiscoverMusic { query: String },
+    #[schemars(description = "Refresh linked YouTube Music playlists locally, optionally discovering playlist links first. Does not download audio.")]
+    SyncMusic { discover: Option<bool> },
+    #[schemars(description = "List tracks missing from each linked local playlist using the latest YouTube Music snapshot.")]
+    MusicGaps { playlist_id: Option<TrackId> },
+    #[schemars(description = "Queue explicitly requested YouTube video IDs into a music folder. Use the exact local playlist name for membership. Check download_status for results.")]
+    DownloadTracks { folder: String, video_ids: Vec<String> },
+    #[schemars(description = "Check a download job for completed files, skips, and failures. A finished job can have failures.")]
+    DownloadStatus { job_id: String },
+    #[schemars(description = "Write a new M3U8 file for Rekordbox import, preserving the selected or active set order. Does not modify Rekordbox or export cues.")]
+    ExportRekordbox { set_id: Option<String>, path: String },
     #[schemars(description = "Summarize the library and list its playlists.")]
     LibrarySummary,
     #[schemars(description = "Find tracks by title, artist, filename, playlist, key, or BPM.")]
@@ -205,7 +249,7 @@ pub enum Action {
     },
     #[schemars(description = "Remove a saved video from Learn.")]
     RemoveLearnVideo { video_id: String },
-    #[schemars(description = "Decompose a saved mix into timestamped segments cross-referenced with the library.")]
+    #[schemars(description = "Break down a saved mix. Supply a local audio_path to detect unchaptered sections against indexed fingerprints. Without audio, use chapters or timestamped notes.")]
     DecomposeMix {
         video_id: String,
         audio_path: Option<String>,
@@ -431,6 +475,80 @@ impl Dispatcher {
         let mut ui_dispatched = false;
         let mut video_frames = None;
         let data = match action {
+            Action::IndexFingerprints { tracks } => {
+                let mut ready = Vec::new();
+                let mut missing = Vec::new();
+                for id in tracks {
+                    if backend.get_track_fingerprint(id)?.is_none() {
+                        let Some(path) = backend.audio_path(id) else {
+                            missing.push(id);
+                            continue;
+                        };
+                        backend.upsert_track_fingerprint(&analyze::compute_fingerprint(id, &path)?)?;
+                    }
+                    ready.push(id);
+                }
+                json!({ "ready": ready, "missing": missing })
+            }
+            Action::AuditionPair { tracks, starts, match_tempo, listen_with_astra } => {
+                json!(analyze::pair::audition(backend, tracks, starts, match_tempo.unwrap_or(false), listen_with_astra.unwrap_or(false))?)
+            }
+            Action::TasteMemory { notes } => json!({ "notes": backend.taste_memory(notes)? }),
+            Action::UpdateTrackNote { set_id, track, notes } => {
+                let mut draft = backend.draft(set_id.as_deref())?;
+                ensure!(draft.track_ids.contains(&track), "Track is not in this set");
+                if notes.trim().is_empty() {
+                    draft.track_notes.remove(&track);
+                } else {
+                    draft.track_notes.insert(track, notes);
+                }
+                invalidation.push(Invalidation::Sets);
+                draft_json(&backend.save_draft(draft)?)?
+            }
+            Action::SaveSequence { set_id, index, name, track_ids, notes } => {
+                let mut draft = backend.draft(set_id.as_deref())?;
+                let name = name.trim().to_owned();
+                ensure!(!name.is_empty(), "Sequence name cannot be empty");
+                let sequence = backend::prep::Sequence { track_ids, name, notes };
+                let ids = &sequence.track_ids;
+                ensure!(
+                    ids.len() >= 2 && (draft.track_ids.windows(ids.len()).any(|w| w == ids)
+                        || index.and_then(|i| draft.sequences.get(i)).is_some_and(|old| old.track_ids == *ids)),
+                    "Choose at least two consecutive tracks in set order"
+                );
+                if let Some(i) = index {
+                    *draft.sequences.get_mut(i).context("Sequence index out of range")? = sequence;
+                } else {
+                    draft.sequences.push(sequence);
+                }
+                invalidation.push(Invalidation::Sets);
+                draft_json(&backend.save_draft(draft)?)?
+            }
+            Action::SetCue { track, time, hot_slot, memory_id, label } => {
+                backend.set_cue(track, time, hot_slot, memory_id.as_deref(), label.as_deref())?;
+                invalidation.push(Invalidation::Analysis { tracks: vec![track] });
+                json!({ "track": track, "cues": backend.analysis(track)?.cues })
+            }
+            Action::LibraryQuality { below_kbps } => music::quality(backend, below_kbps)?,
+            Action::DiscoverMusic { query } => music::discover(&query)?,
+            Action::SyncMusic { discover } => {
+                let result = music::sync(backend, discover.unwrap_or(false))?;
+                invalidation.push(Invalidation::Library);
+                result
+            }
+            Action::MusicGaps { playlist_id } => music::gaps(backend, playlist_id)?,
+            Action::DownloadTracks { folder, video_ids } => {
+                let job = backend.download(folder, backend::DownloadSource::Videos(video_ids))?;
+                json!({ "job_id": job.job_id, "total": job.total })
+            }
+            Action::DownloadStatus { job_id } => {
+                let job = backend.download_job(&job_id)?;
+                if job.state != backend::JobState::Running && !job.files.is_empty() {
+                    invalidation.push(Invalidation::Library);
+                }
+                music::status(job)
+            }
+            Action::ExportRekordbox { set_id, path } => music::export(backend, set_id.as_deref(), &path)?,
             Action::LibrarySummary => {
                 let state = backend.state()?;
                 let counts = state.counts;

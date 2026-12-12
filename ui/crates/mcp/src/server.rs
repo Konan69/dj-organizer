@@ -185,7 +185,11 @@ impl ServerHandler for Headroom {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.run_tool(request).map(Into::into)
+        let server = Headroom { dispatcher: Arc::clone(&self.dispatcher) };
+        tokio::task::spawn_blocking(move || server.run_tool(request))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+            .map(Into::into)
     }
 
     async fn list_resources(
