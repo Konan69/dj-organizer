@@ -455,6 +455,7 @@ fn setup(s: &mut State, wake: Waker) {
         });
         let dispatcher = Arc::new(
             Dispatcher::new(backend, ui, invalidator, analysis)
+                .with_visuals(headroom_av::studio)
                 .with_live_state(views::practise::live_state_reader(s)),
         );
         match mcp::serve_http(dispatcher.clone()) {
@@ -1118,7 +1119,9 @@ fn run_mcp() -> ExitCode {
         }
     }));
     let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer { queue });
-    let dispatcher = Arc::new(Dispatcher::new(backend, ui, invalidator, analysis));
+    let dispatcher = Arc::new(
+        Dispatcher::new(backend, ui, invalidator, analysis).with_visuals(headroom_av::studio),
+    );
     match mcp::serve_stdio(dispatcher) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

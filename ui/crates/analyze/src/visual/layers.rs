@@ -160,7 +160,7 @@ pub(super) fn perform(
             let release = [0.78, 0.84, 0.63, 0.84, 0.91, 0.93, 0.82][j];
             tail[j] = sample[j].max(tail[j] * release);
         }
-        f.drums = [tail[0], tail[1], tail[2], f.impact];
+        f.drums[..3].copy_from_slice(&tail[..3]);
         f.voices = [tail[3], tail[4], tail[5], tail[6]];
     }
     arrange(frames, motifs, g.as_ref().map(|g| &g.sections));

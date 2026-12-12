@@ -2107,10 +2107,12 @@ dependencies = [
 name = "headroom-av"
 version = "0.1.0"
 dependencies = [
+ "actions",
  "analyze",
  "anyhow",
  "audio",
  "backend",
+ "base64 0.22.1",
  "bytemuck",
  "mcp",
  "midi",
@@ -2119,6 +2121,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sha2",
  "wgpu",
  "winit",
 ]

@@ -417,6 +417,7 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
     padded.extend_from_slice(mono);
     let mut previous = Frame::default();
     let mut travel = 0.;
+    let mut audible = 0f32;
     for start in (0..mono.len()).step_by(HOP) {
         let transform = spectrum.frame(&padded[start..]);
         spectra.push(std::array::from_fn(|k| {
@@ -448,6 +449,13 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             mid += (p[0] + p[1]).powi(2);
             side += (p[0] - p[1]).powi(2);
         }
+        // Hold exposure through short rests. A quiet tremolo should move
+        // the geometry without switching the entire picture on and off.
+        let samples = (sample(start + HOP) - sample(start)).max(2) as f32;
+        let rms = ((mid + side) / (2. * samples)).sqrt();
+        let input = (rms * 32.).min(1.);
+        audible += if input > audible { 0.53 } else { 0.13 } * (input - audible);
+        f.drums[3] = audible;
         f.width = 0.82 * previous.width + 0.18 * (side / (mid + side + 1e-8)).sqrt();
         previous = f;
         frames.push(f);

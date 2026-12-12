@@ -1,5 +1,8 @@
 mod gpu;
 mod show;
+mod studio;
+
+pub use studio::studio;
 
 use std::path::{Path, PathBuf};
 
@@ -45,10 +48,15 @@ fn place(
     let cue = 17 + 3 * index;
     frame[cue..cue + 3].copy_from_slice(&[m.from, m.to, m.motion]);
     let part = 23 + 5 * index;
-    let [kick, snap, tick, impact] = m.drums;
+    let [kick, snap, tick, exposure] = m.drums;
     let [bass, lead, bed, accent] = m.voices;
     frame[part..part + 5].copy_from_slice(&[
-        [kick * lo, snap * body, tick * hi, impact],
+        [
+            kick * lo,
+            snap * body,
+            tick * hi,
+            exposure * lo.max(body).max(hi).min(1.),
+        ],
         [bass * lo, lead * body, bed * body, accent * hi],
         m.arc,
         m.focus,
@@ -59,6 +67,7 @@ fn place(
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut args = pico_args::Arguments::from_vec(args.collect());
     let world: Option<PathBuf> = args.opt_value_from_os_str("--world", path)?;
+    let custom = world.is_some();
     let program = match world {
         Some(file) => {
             std::fs::read_to_string(&file).with_context(|| format!("open {}", file.display()))?
@@ -69,7 +78,13 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mode = args.subcommand()?.unwrap_or_else(|| "live".into());
     if mode == "live" {
         ensure!(args.finish().is_empty(), "{usage}");
-        return show::run(show::Source::live()?, program);
+        let backend = backend::Backend::open()?;
+        let program = if custom {
+            program
+        } else {
+            studio::active(&backend)?
+        };
+        return show::run(show::Source::live(backend)?, program);
     }
     let input = match mode.as_str() {
         "play" | "score" | "render" => args.free_from_os_str(path).context(usage)?,

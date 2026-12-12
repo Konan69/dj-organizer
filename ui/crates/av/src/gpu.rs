@@ -1,4 +1,4 @@
-use std::{fs::File, io::BufWriter, path::Path, sync::Arc};
+use std::{fs::File, io::Write, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
 use wgpu::*;
@@ -291,6 +291,12 @@ impl Renderer {
     }
 
     pub fn save(&mut self, frame: &Frame, path: &Path) -> Result<()> {
+        let data = self.png(frame)?;
+        File::create_new(path)?.write_all(&data)?;
+        Ok(())
+    }
+
+    pub fn png(&mut self, frame: &Frame) -> Result<Vec<u8>> {
         let [width, height, ..] = frame[0].map(|v| v as u32);
         let size = Extent3d {
             width,
@@ -335,7 +341,8 @@ impl Renderer {
         self.device.poll(PollType::wait_indefinitely())?;
         rx.recv()??;
         let data = buffer.slice(..).get_mapped_range()?;
-        let mut enc = png::Encoder::new(BufWriter::new(File::create_new(path)?), width, height);
+        let mut bytes = Vec::new();
+        let mut enc = png::Encoder::new(&mut bytes, width, height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
@@ -350,7 +357,7 @@ impl Renderer {
             writer.write_image_data(&rows)?;
         }
         writer.finish()?;
-        Ok(())
+        Ok(bytes)
     }
 }
 

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+actions.workspace = true
+base64 = "0.22"
+sha2 = "0.11"
 analyze.workspace = true
 anyhow.workspace = true
 audio.workspace = true

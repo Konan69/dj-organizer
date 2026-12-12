@@ -197,7 +197,7 @@ fn crest(p:vec2f)->f32 {
     return mix(-1.25,(2.8+2.6*amt)*mass,slope)-0.6;
 }
 
-fn plain(ro:vec3f,rd:vec3f,m:Music,v:Vista)->vec3f {
+fn plain(ro:vec3f,rd:vec3f,m:Music,v:Vista)->vec4f {
     var t=0.11;
     let water=min(115.,ro.y/max(0.00001,-rd.y));
     var hit=0.;
@@ -225,8 +225,8 @@ fn plain(ro:vec3f,rd:vec3f,m:Music,v:Vista)->vec3f {
     let p=ro+rd*t;
     let atmosphere=weather(ro,rd,v);
     let fog=mix(v.horizon*0.47,v.zenith,0.56)+v.light*(0.49*exp(-4.*length(rd-v.sun)));
-    if t>110. || (p.y>10. && rd.y>0.) {return atmosphere;}
-    if t<water && p.y-hit>0.001*t {return mix(fog,atmosphere,smoothstep(40.,88.,t));}
+    if t>110. || (p.y>10. && rd.y>0.) {return vec4f(atmosphere,115.);}
+    if t<water && p.y-hit>0.001*t {return vec4f(mix(fog,atmosphere,smoothstep(40.,88.,t)),t);}
     let flow=m.flow;
     let normalStep=max(0.005,0.001*t);
     let e=vec2f(normalStep,0.);
@@ -253,7 +253,7 @@ fn plain(ro:vec3f,rd:vec3f,m:Music,v:Vista)->vec3f {
         let spec=pow(max(0.,dot(mirrored,v.sun)),290.);
         surface=mix(v.shadow*0.32,h,0.18+0.59*fresnel)+v.light*(spec*4.+0.19*wake.y*wake.y);
     }
-    return mix(mix(surface,fog,1.-exp(-0.031*t)),atmosphere,smoothstep(42.,100.,t));
+    return vec4f(mix(mix(surface,fog,1.-exp(-0.031*t)),atmosphere,smoothstep(42.,100.,t)),t);
 }
 
 // A folded shell. The vanes share the same hinge even as the chord opens.
@@ -344,29 +344,51 @@ fn insect(ro:vec3f,rd:vec3f,b:Shell,v:Vista)->vec4f {
     let caustic=1.7*wave.y+0.71*wave.z;
     let light=vec3f(0.21,0.94,1.36)*(0.17+b.spark+0.66*caustic);
     let shell=enamel+chrome*0.38+trim*(spec*0.52+edge)*0.87+lines*(0.16+2.63*caustic)*light;
-    return vec4f(select(shell,light*3.8,a.y<0.5 || a.y>3.),1.);
+    return vec4f(select(shell,light*3.8,a.y<0.5 || a.y>3.),t);
+}
+
+struct Flight {
+    eye:vec3f,
+    bank:f32,
+    tilt:f32,
+}
+
+fn flight(m:Music)->Flight {
+    let lift=smoothstep(-0.42,0.98,cos(m.flow*0.53+3.1*m.arc.w));
+    let distance=m.flow*(1.48+1.58*m.signature.z);
+    let ro=vec3f(canyon(distance),0.53+lift*4.6,distance);
+    return Flight(ro,0.23*sin(m.flow*0.67)+0.14*m.sweep,0.47*lift-0.23);
 }
 
 fn valley(point:vec2f,m:Music)->vec3f {
     let v=colours(m);
-    let lift=smoothstep(-0.42,0.98,cos(m.flow*0.53+3.1*m.arc.w));
-    let distance=m.flow*(1.48+1.58*m.signature.z);
-    let ro=vec3f(canyon(distance),0.53+lift*4.6,distance);
-    let ray=normalize(vec3f(rotate(point,0.23*sin(m.flow*0.67)+0.14*m.sweep),0.71));
-    let tilt=rotate(ray.yz,0.47*lift-0.23);
+    let path=flight(m);
+    let ro=path.eye;
+    let ray=normalize(vec3f(rotate(point,path.bank),0.71));
+    let tilt=rotate(ray.yz,path.tilt);
     let turn=rotate(vec2f(ray.x,tilt.y),-stage.view.z);
     let rd=vec3f(turn.x,tilt.x,turn.y);
     let b=anatomy(m,ro);
     let specimen=insect(ro,rd,b,v);
-    var setting=plain(ro,rd,m,v);
-    if rd.y<0. {
-        let reflected=normalize(vec3f(rd.x,-rd.y+0.075*(vapour(point*vec2f(5.,107.)+m.flow)-0.5),rd.z));
+    let base=plain(ro,rd,m,v);
+    var setting=base.rgb;
+    let bodyWeight=1.-smoothstep(0.23,0.62,1.-m.focus.x);
+    if rd.y<0. && abs(ro.y+base.a*rd.y)<0.008 {
+        let reflected=normalize(vec3f(rd.x,-rd.y+0.068*(vapour(point*vec2f(5.,107.)+m.flow)-0.5),rd.z));
         let under=insect(vec3f(ro.x,-ro.y,ro.z),reflected,b,v);
-        setting=mix(setting,under.rgb,under.a*0.67*(1.-smoothstep(0.04,0.31,m.focus.w+m.focus.y)));
+        if under.a>0. {setting=mix(setting,under.rgb,bodyWeight*0.67);}
     }
     let ghost=exp(-10.*length(rd-v.sun))*vec3f(0.51,0.24,0.08);
-    let bodyWeight=1.-smoothstep(0.04,0.31,m.focus.w+m.focus.y);
-    let film=(mix(setting,specimen.rgb,specimen.a*bodyWeight)+ghost)*pow(max(0.,1.-0.5*dot(point,point)),1.5);
+    let present=specimen.a>0. && specimen.a<base.a;
+    var material=mix(setting,specimen.rgb,select(0.,bodyWeight,present));
+    if m.focus.x>0.29 {
+        let uv=point*vec2f(stage.view.y/stage.view.x,-1.)+0.5;
+        let rays=textureSampleLevel(exposure,lens,uv,0.);
+        let depth=rays.a/max(0.000001,dot(rays.rgb,vec3f(1.)))*length(vec3f(point,0.71))/0.71;
+        let visible=select(1.,1.-bodyWeight,present && specimen.a<depth);
+        material+=rays.rgb*visible*smoothstep(0.29,0.62,m.focus.x)*select(0.,6.8,depth<base.a);
+    }
+    let film=(material+ghost)*pow(max(0.,1.-0.5*dot(point,point)),1.5);
     return pow(1.-exp(-film*1.73),vec3f(1.27));
 }
 
@@ -379,17 +401,20 @@ struct Forge {
     twist:f32,
     ridge:f32,
     lanes:f32,
+    returnShape:f32,
+    turn:vec2f,
 }
 fn turn(a:f32)->vec2f{return vec2f(cos(a),sin(a));}
 fn spin(p:vec2f,r:vec2f)->vec2f{return vec2f(dot(p,vec2f(r.x,-r.y)),dot(p,r.yx));}
 fn forge(m:Music,arrival:f32)->Forge {
     let flow=m.flow;
     let t=0.21*flow+0.74*m.shape.z;
+    let memory=smoothstep(0.71,0.96,m.memory);
     let a=turn(0.069*sin(t)+m.voices.x*0.053);
     let b=turn(0.12*sin(0.63*t)+0.055*m.form.w);
     return Forge(a,b,flow*2.43,1.48+0.19*m.voices.x+1.65*m.arc.z+16.*(1.-arrival)*(1.-arrival),
       smoothstep(0.28,0.67,m.shape.z),0.78*sin(t*0.87)+m.sweep*0.1,0.71+0.23*m.drums.x,
-      2.+round(m.signature.z*5.+m.shape.z*3.));
+      2.+round(m.signature.z*5.+m.shape.z*3.),memory,turn(0.28*flow));
 }
 fn foundry(x:vec3f,s:Forge)->vec4f {
     let heading=atan2(x.y,abs(x.x)+0.00001);
@@ -397,7 +422,10 @@ fn foundry(x:vec3f,s:Forge)->vec4f {
     let slice=sector*round(heading/sector);
     let uv=rotate(vec2f(abs(x.x),x.y),-slice);
     let z=x.z+s.advance;
-    let q=vec3f(uv.x+0.53,abs(uv.y)*1.61+0.72,z);
+    let local=x-vec3f(0.,0.,5.3+1.77*s.twist);
+    let pivot=spin(local.xz,s.turn);
+    let orbital=vec3f(pivot.x,spin(vec2f(local.y,pivot.y),s.b));
+    let q=mix(vec3f(uv.x+0.53,abs(uv.y)*1.61+0.72,z),orbital*1.27+vec3f(3.4,0.62,2.),s.returnShape);
     let cell=6.8;
     var p=vec4f(abs(fract(q/(2.*cell)+0.5)-0.5)*2.,s.twist);
     var scale=1.;
@@ -420,7 +448,14 @@ fn foundry(x:vec3f,s:Forge)->vec4f {
     let floating=sin(x.y*1.52+0.31*z)*sin(1.21*x.x)+0.74*cos(z*0.93);
     let window=0.83*smoothstep(1.6,3.4,s.gate);
     let clearance=s.gate-axis+0.76*floating+window*(1.03*x.y+2.4*sin(0.38*x.z));
-    let d=max(panel*cell/scale,clearance*0.62);
+    let wing=vec3f(abs(orbital.x),abs(orbital.y),orbital.z);
+    let c=spin(wing.xy,s.a);
+    let pitch=fract(c.x/2.7+0.5)-0.5;
+    let height=c.y-0.44*c.x+0.83*sin(1.6*c.x+1.1*s.twist);
+    let blade=max(abs(height)-0.57,abs(wing.z+0.45*height)-0.83);
+    let slab=max(0.27-abs(pitch),abs(wing.z)-1.32);
+    let form=max(max(min(blade,slab),1.12-length(wing.xy)),1.07-length(x));
+    let d=max(panel*cell/scale,mix(clearance*0.62,form,s.returnShape));
     return vec4f(d*0.65,rail,seam,p.z);
 }
 fn city(ro:vec3f,rd:vec3f,m:Music,arrival:f32)->vec4f {
@@ -439,7 +474,10 @@ fn city(ro:vec3f,rd:vec3f,m:Music,arrival:f32)->vec4f {
     let pos=ro+t*rd;
     let haze=1.-exp(-0.119*t);
     let fog=(tint*(0.003+0.017*m.beat)+0.018*accent)*exp(-0.04*t);
-    if h.x>=0.00098*t || t>36. {return vec4f(glow+fog,smoothstep(0.65,0.96,arrival));}
+    if h.x>=0.00098*t || t>36. {
+        let voidLight=tint*0.16*exp(-6.*abs(rd.y));
+        return vec4f(glow+fog+f.returnShape*voidLight,(1.-f.returnShape)*smoothstep(0.65,0.96,arrival));
+    }
     let e=vec2f(0.00081,-0.00081)*t;
     let n=normalize(e.xyy*foundry(pos+e.xyy,f).x+
                     e.yyx*foundry(pos+e.yyx,f).x+
@@ -469,10 +507,14 @@ fn vault(point:vec2f,m:Music,arrival:f32,background:vec3f)->vec3f {
     let p=m.flow*0.29;
     let ro=vec3f(sin(p)*0.31,cos(p*1.21)*0.24,0.);
     let ray=normalize(vec3f(rotate(point,0.36*sin(p)+m.sweep),0.66-0.19*m.arc.z-0.087*echoAt(0.).x));
-    let turn=rotate(ray.xz,-stage.view.z+arrival*(0.71+0.77*sin(p*0.46)+0.5*m.signature.y));
+    let turn=rotate(ray.xz,-stage.view.z+arrival*(0.71+0.77*sin(p*0.46)+0.5*m.signature.y)*(1.-smoothstep(0.71,0.96,m.memory)));
     let rd=vec3f(turn.x,ray.y,turn.y);
     let film=city(ro,rd,m,arrival);
-    return mix(background,pow(1.-exp(-film.rgb*1.9),vec3f(1.26)),film.a);
+    var under=background;
+    if film.a<0.999 && arrival>0.999 && m.memory>0.71 {
+        under=valley(point,m)*0.67+0.42*film.rgb;
+    }
+    return mix(under,pow(1.-exp(-film.rgb*1.9),vec3f(1.26)),film.a);
 }
 struct Melt {
     drift:f32,
@@ -485,12 +527,13 @@ struct Melt {
     tension:f32,
     teeth:f32,
     depth:f32,
+    separation:f32,
 }
 
 fn melt(m:Music)->Melt {
     return Melt(m.flow*1.04,m.voices.x,m.voices.y,
         m.form.y,m.form.x,0.31*m.flow+0.45*m.sweep,
-        0.28*sin(0.77*m.flow)+0.27*m.form.w,m.voices.z,2.+round(8.*m.signature.z),m.signature.w);
+        0.28*sin(0.77*m.flow)+0.27*m.form.w,m.voices.z,2.+round(8.*m.signature.z),m.signature.w,smoothstep(0.76,0.96,m.memory));
 }
 
 fn pool(world:vec3f,g:Melt)->vec3f {
@@ -506,14 +549,18 @@ fn pool(world:vec3f,g:Melt)->vec3f {
     let shell=length(vec2f(r-core,height))-(0.24+0.12*petal+0.12*g.pinch);
     let cape=abs(height-0.68*sin(3.5*r-g.drift*1.1)-0.16*flute)-0.045;
     let radius=1.25+0.23*wave+0.57*g.tension+0.21*petal;
-    let veil=max(cape,abs(r-radius)-0.26-0.18*g.crest);
+    let reach=max(abs(r-radius)-0.26-0.18*g.crest,cape);
+    let crest=abs(sin(6.*h+0.67*g.drift+0.84*r));
+    let blades=(crest-0.43-0.14*g.crest)*0.31;
+    let veil=max(reach,blades-0.31*(1.-g.separation));
     let thickness=0.16;
     let delta=max(thickness-abs(shell-veil),0.);
     let d=min(shell,veil)-0.25*delta*delta/thickness;
     let string=abs(r-0.29-0.066*sin(7.*p.y+g.drift*1.1+h*2.));
     let cage=max(string-0.035,abs(p.y)-0.82+0.17*wave);
     let metric=mix(0.126,0.51,smoothstep(0.0,0.72,min(d,cage)));
-    return vec3f(min(d,cage)*metric,flute,wave);
+    let pieces=max(min(d,cage),blades-0.174-pow(1.-g.separation,2.));
+    return vec3f(pieces*metric,flute,wave);
 }
 
 fn stripLight(r:vec3f,m:Music)->vec3f {
@@ -744,6 +791,39 @@ fn interpret(u:f32, v:f32, cue:Direction, tide:f32)->vec3f {
     return path + sweep*(0.49*cross(a,b) + 0.18*path);
 }
 
+// Timbre drives the body. The notes of the chord describe separate paths
+// around it, in the same camera as the valley.
+fn tendril(vertex:u32,id:u32,w:f32,m:Music)->Photon {
+    let note=id%12u;
+    let chord=mix(stage.decks[0].pitch[note/4u],stage.decks[1].pitch[note/4u],w);
+    let strength=smoothstep(0.071,0.33,chord[note%4u]);
+    if strength<0.002 {return Photon(vec4f(0.,0.,0.,1.),vec3f(0.));}
+    let u=f32(vertex)/512.;
+    let seed=random(id);
+    let delta=seed-0.5;
+    let phase=f32((note*7u)%12u)*TAU/12.;
+    let path=flight(m);
+    let b=anatomy(m,path.eye);
+    let anchor=b.axis-path.eye;
+    let trace=stage.trace[vertex];
+    let tap=echoAt(u*0.51);
+    let roll=phase+b.tilt+0.37*sin(m.flow*0.48);
+    let flare=0.53+0.71*strength+0.46*tap.x;
+    let radius=(0.23+u*flare*2.25)*(1.+delta*0.16);
+    let ripple=trace.w*0.071+(trace.y-trace.x)*0.04;
+    let phase2=roll+u*u*(2.6+1.17*cos(phase))-0.42*sin(m.flow*0.84+5.*u+phase);
+    let q=rotate(vec2f(radius,0.13*delta+u*(0.68*delta+ripple+delta*0.25*sin(21.*u+m.flow))),phase2);
+    let p=anchor+vec3f(q,1.4*u*sin(phase*2.+m.flow+3.*u)+0.21*delta);
+    let turned=rotate(p.xz,stage.view.z);
+    let tilted=rotate(vec2f(p.y,turned.y),-path.tilt);
+    let z=max(0.03,tilted.y);
+    let xy=rotate(vec2f(turned.x,tilted.x),-path.bank)*vec2f(stage.view.y/stage.view.x,1.)*1.42;
+    let twist=0.39+0.61*pow(abs(cos(18.*u+phase+m.flow*2.)),7.);
+    let glow=(0.051+0.39*pow(seed,7.))*strength*twist*(1.-u)*(0.55+tap.z*2.+m.voices.y);
+    let color=mix(pigment(m,0.52+0.04*cos(phase)),vec3f(1.,0.71,0.25),seed*seed);
+    return Photon(vec4f(xy,z-0.03,z),glow*color*smoothstep(0.3,2.,z));
+}
+
 @vertex fn strand(@builtin(vertex_index) vertexIndex:u32, @builtin(instance_index) strandIndex:u32)->Photon {
     let u = f32(vertexIndex)/512.;
     let a = stage.decks[0];
@@ -753,6 +833,7 @@ fn interpret(u:f32, v:f32, cue:Direction, tide:f32)->vec3f {
     let total = a.mixer.x + b.mixer.x;
     let w = b.mixer.x/max(0.00001,total);
     let m=music(w);
+    if smoothstep(0.29,0.77,m.focus.x)>random(strandIndex+451u) {return tendril(vertexIndex,strandIndex,w,m);}
     if m.focus.y<0.001 && strandIndex<1152u {return Photon(vec4f(0.,0.,0.,1.),vec3f(0.));}
     let energy = mix(a.levels,b.levels,w);
     let shape = mix(a.shape,b.shape,w);
@@ -913,7 +994,8 @@ fn interpret(u:f32, v:f32, cue:Direction, tide:f32)->vec3f {
 }
 
 @fragment fn light(in: Photon) -> @location(0) vec4f {
-    return vec4f(in.energy,0.);
+    // Carry the luminous depth through the additive pass.
+    return vec4f(in.energy,dot(in.energy,vec3f(1.))/max(0.001,in.position.w));
 }
 
 @group(1) @binding(0) var exposure: texture_2d<f32>;
@@ -962,8 +1044,7 @@ fn graphite(point:vec2f,m:Music) -> vec3f {
 fn scene(point:vec2f,weights:vec2f)->vec3f {
     let m=music(weights.y);
     let f=m.focus;
-    let level=mix(stage.decks[0].levels,stage.decks[1].levels,weights.y);
-    let exposureLevel=smoothstep(0.001,0.17,level.x+level.y+level.z);
+    let exposureLevel=smoothstep(0.01,0.59,m.drums.w);
     let ink=smoothstep(0.14,0.69,f.y);
     let field=f.x+f.z;
     let solid=smoothstep(0.115,0.91,f.w/max(0.0001,f.w+field));
@@ -980,12 +1061,12 @@ fn scene(point:vec2f,weights:vec2f)->vec3f {
         let stroke=graphite(point,m);
         color=mix(color,stroke,ink)+stroke*4.*ink*(1.-ink)*0.25;
     }
-    if f.y<0.001 {
+    if f.y<0.001 && f.x<=0.77 {
         let uv=point*vec2f(stage.view.y/stage.view.x,-1.)+0.5;
         let rays=sampleLight(uv);
         let reach=echoAt(0.43*length(point));
         let flare=clamp(m.arc.z*1.73+reach.y*1.68+m.voices.w*0.21,0.,1.);
-        color+=1.-exp(-rays*flare*(0.31+4.3*f.z));
+        color+=1.-exp(-rays*flare*(0.31+4.3*f.z)*(1.-smoothstep(0.29,0.77,f.x)));
     }
     return color*exposureLevel;
 }

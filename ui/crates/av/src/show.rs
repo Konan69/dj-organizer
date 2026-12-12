@@ -190,9 +190,8 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn live() -> Result<Self> {
+    pub fn live(backend: Backend) -> Result<Self> {
         let state = Arc::new(Mutex::new(None));
-        let backend = Backend::open()?;
         let updates = state.clone();
         std::thread::Builder::new()
             .name("av-decks".into())

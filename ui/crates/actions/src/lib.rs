@@ -30,6 +30,17 @@ pub enum Action {
     },
     #[schemars(description = "Read a track's metadata and analysis summary.")]
     TrackDetails { track: TrackId },
+    /// Inspect a track's visual score, returning phrases, musical cues, shader interface and active program.
+    VisualScore { track: TrackId },
+    /// Render one to six specified seconds on a track and return the images. Omit WGSL to inspect the current live program. A successful rehearsal gives a revision to use with select_visual.
+    RehearseVisual {
+        track: TrackId,
+        seconds: Vec<f64>,
+        yaw: Option<f32>,
+        wgsl: Option<String>,
+    },
+    /// Select a rehearsed revision for the next AV launch, or use 'builtin' to restore Headroom's default. Does not interrupt a show.
+    SelectVisual { revision: String },
     #[schemars(description = "Queue selected tracks or all tracks missing analysis.")]
     AnalyzeTracks { tracks: Option<Vec<TrackId>> },
     #[schemars(description = "Stage tracks to be added to or removed from a playlist.")]
@@ -370,7 +381,11 @@ impl AnalysisEnqueuer for NoopAnalysis {
     }
 }
 
+// The app supplies the GPU implementation, so the action layer stays independent of wgpu.
+type VisualStudio = fn(&Backend, &Action) -> Result<Value>;
+
 pub struct Dispatcher {
+    visuals: Option<VisualStudio>,
     backend: Arc<Backend>,
     ui: Arc<dyn UiControl>,
     invalidator: Arc<dyn Invalidator>,
@@ -391,7 +406,13 @@ impl Dispatcher {
             invalidator,
             analysis,
             live_state: Arc::new(NoopLiveState),
+            visuals: None,
         }
+    }
+
+    pub fn with_visuals(mut self, studio: VisualStudio) -> Self {
+        self.visuals = Some(studio);
+        self
     }
 
     pub fn with_live_state(mut self, live_state: Arc<dyn LiveStateReader>) -> Self {
@@ -422,6 +443,9 @@ impl Dispatcher {
         let mut invalidation = Vec::new();
         let mut ui_dispatched = false;
         let data = match action {
+            Action::VisualScore { .. } | Action::RehearseVisual { .. } | Action::SelectVisual { .. } => {
+                self.visuals.context("AV studio unavailable")?(backend, &action)?
+            }
             Action::LibrarySummary => {
                 let state = backend.state()?;
                 let counts = state.counts;
