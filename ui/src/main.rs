@@ -989,7 +989,7 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn run_mcp() -> ExitCode {
-    let backend = match Backend::open() {
+    let backend = match Backend::open_library() {
         Ok(backend) => Arc::new(backend),
         Err(error) => {
             eprintln!("Could not open the library: {error:#}");
@@ -1140,7 +1140,7 @@ fn main() -> ExitCode {
     if !rune::is_headless() && !rune::single_instance("dj-organizer") {
         return ExitCode::SUCCESS;
     }
-    let backend = match Backend::open() {
+    let backend = match Backend::open_library() {
         Ok(backend) => Arc::new(backend),
         Err(error) => {
             eprintln!("Could not open the library: {error:#}");

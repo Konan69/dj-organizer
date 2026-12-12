@@ -32,6 +32,22 @@ impl Backend {
         Self::open_in(data_dir)
     }
 
+    pub fn open_library() -> anyhow::Result<Self> {
+        let backend = Self::open()?;
+        backend.refresh_local_tracks()?;
+        Ok(backend)
+    }
+
+    fn refresh_local_tracks(&self) -> anyhow::Result<()> {
+        let custom_data = std::env::var_os("DJ_DATA_DIR").is_some();
+        if (!custom_data || std::env::var_os("DJ_LIBRARY_DIR").is_some())
+            && paths::library_dir()?.is_dir()
+        {
+            self.rescan(false)?;
+        }
+        Ok(())
+    }
+
     pub fn open_in(data_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
         let store = Store::open(&data_dir.join("library.db"))?;

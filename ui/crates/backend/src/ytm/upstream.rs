@@ -184,6 +184,7 @@ impl Backend {
                     .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
+        self.refresh_local_tracks()?;
         let (playlists, errors) = fetch_refresh(ids)?;
         ingest(&mut self.store.lock().unwrap().conn, playlists, errors)
     }

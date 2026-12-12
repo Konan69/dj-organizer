@@ -180,6 +180,10 @@ static QUEUE: LazyLock<mpsc::Sender<Work>> = LazyLock::new(|| {
             let mut job = work.job.lock().unwrap();
             job.finished_at = Some(super::now());
             job.state = match result {
+                Ok(()) if !job.failed.is_empty() => {
+                    job.error = Some(job.failed[0].error.clone());
+                    JobState::Error
+                }
                 Ok(()) => JobState::Done,
                 Err(error) => {
                     job.error = Some(error.to_string());

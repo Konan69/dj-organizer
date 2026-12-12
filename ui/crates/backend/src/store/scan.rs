@@ -56,7 +56,7 @@ impl Store {
         let mut known = HashMap::new();
         {
             let mut query = tx.prepare(
-                "SELECT id,path,size,content_hash IS NOT NULL AND hashed_at IS NOT NULL
+                "SELECT id,path,CASE WHEN bitrate IS NOT NULL THEN size END,content_hash IS NOT NULL AND hashed_at IS NOT NULL
                  FROM tracks ORDER BY missing,id",
             )?;
             let mut rows = query.query([])?;
@@ -350,6 +350,20 @@ fn mdat_range(file: &mut File, size: u64) -> io::Result<Option<(u64, u64)>> {
 
 impl Backend {
     pub fn rescan(&self, full: bool) -> anyhow::Result<ScanSummary> {
-        self.store.lock().unwrap().rescan(&library_dir()?, full)
+        let mut store = self.store.lock().unwrap();
+        let last_id: i64 = store.conn.query_row("SELECT COALESCE(MAX(id),0) FROM tracks", [], |r| r.get(0))?;
+        let summary = store.rescan(&library_dir()?, full)?;
+        if summary.added > 0 {
+            store.conn.execute(
+                "INSERT INTO memberships(playlist_id,track_id,sort)
+                 SELECT p.id,t.id,COALESCE((SELECT MAX(sort) FROM memberships WHERE playlist_id=p.id),0)
+                        + ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY t.id)
+                 FROM tracks t JOIN playlists p ON p.name=t.folder
+                 WHERE t.id>? AND t.video_id IS NOT NULL
+                   AND p.id IN (SELECT local_playlist_id FROM ytm_playlists)",
+                [last_id],
+            )?;
+        }
+        Ok(summary)
     }
 }
