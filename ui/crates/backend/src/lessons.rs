@@ -205,6 +205,7 @@ pub fn listen(wav: &std::path::Path, start: u64) -> Result<String> {
     let audio = STANDARD.encode(fs::read(wav)?);
     let body = serde_json::json!({
         "model": ASTRA,
+        "service_tier": "priority",
         "stream": false,
         "input":[{"role":"user","content":[
             {"type":"input_audio","audio_url":format!("data:audio/wav;base64,{audio}")},

@@ -891,6 +891,7 @@ pub(crate) fn submit(s: &mut State) {
                 "name": "Codex via CLIProxy",
                 "options": {"baseURL":"http://127.0.0.1:8317/v1","apiKey":"{env:HEADROOM_CODEX_KEY}"},
                 "models": {(backend::lessons::ASTRA): {"name":"GPT-6.3 Astra","tool_call":true,"reasoning":true,
+                    "options":{"serviceTier":"priority"},
                     "modalities":{"input":["text","image"],"output":["text"]}}}
             }
         });
@@ -1007,7 +1008,7 @@ fn run_opencode(
         let mut cmd = Command::new("sh");
         cmd.args(["-c", r#"
             set -e
-            export PATH="$HOME/.opencode/bin:$PATH"
+            export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
             key="${XDG_CONFIG_HOME:-$HOME/.config}/cli-proxy-api/api-key"
             [ -s "$key" ] || { echo "CLIProxy key unavailable. Check the agent connection." >&2; exit 1; }
             export HEADROOM_CODEX_KEY="$(cat "$key")"
