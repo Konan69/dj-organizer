@@ -19,6 +19,9 @@ const BANDS: usize = EDGES.len() - 1;
 #[derive(Clone, Copy, Default)]
 struct Frame {
     bands: [f32; BANDS],
+    spectrum: [f32; 16],
+    power: [f32; 4],
+    flux: f32,
     pitch: [f32; 12],
     impact: f32,
     width: f32,
@@ -36,6 +39,7 @@ pub struct Motif {
     pub similarity: f32,
     pub shape: [f32; 4],
     pub focus: [f32; 4],
+    pub activity: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -46,10 +50,16 @@ pub struct Score {
     pub cues: Vec<Cue>,
     pub separated_stems: bool,
     pub identity: [f32; 4],
+    pub character: [f32; 4],
+    pub pattern: [[f32; 4]; 16],
+    pub refrains: Vec<[f32; 2]>,
+    pub refrain_seconds: f32,
     #[serde(skip)]
     beats: Vec<f64>,
     #[serde(skip)]
     frames: Vec<Frame>,
+    #[serde(skip)]
+    parts: [Vec<layers::Note>; 4],
     #[serde(skip)]
     trace: Vec<[i16; 2]>,
 }
@@ -68,6 +78,8 @@ pub struct Moment {
     pub drums: [f32; 4],
     pub voices: [f32; 4],
     pub arc: [f32; 4],
+    pub power: [f32; 4],
+    pub activity: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -99,9 +111,53 @@ impl Score {
         let mut motifs = score_motifs(&frames, &grid, duration);
         let separated_stems =
             layers::perform(&mut frames, &spectra, path, models, duration, &mut motifs);
+        let parts = layers::transcribe(&frames, &spectra, separated_stems);
+        for m in &mut motifs {
+            for (rate, lane) in m.activity.iter_mut().zip(&parts) {
+                let start = lane.partition_point(|n| n.time < m.time as f32);
+                let stop = lane.partition_point(|n| n.time < m.end as f32);
+                let attacks = lane[start..stop]
+                    .iter()
+                    .filter(|n| n.strength > 0.62)
+                    .count();
+                *rate = attacks as f32 / (m.end - m.time).max(0.5) as f32;
+            }
+        }
+        let mut pattern = [[0f32; 4]; 16];
+        let first = parts
+            .iter()
+            .filter_map(|p| p.first())
+            .map(|n| n.time)
+            .fold(f32::INFINITY, f32::min);
+        let step = 30. / bpm.unwrap_or(120.).clamp(40., 260.) as f32;
+        let span = ((12. * step).clamp(1.6, 2.8) * HZ as f32).round() as usize;
+        let refrains = layers::refrains(&spectra, &parts[2], span);
+        for (lane, notes) in parts.iter().enumerate() {
+            for n in notes {
+                let i = ((n.time - first) / step).round() as usize;
+                let Some(cell) = pattern.get_mut(i) else {
+                    break;
+                };
+                cell[lane] = cell[lane].max(n.strength.min(1.));
+            }
+        }
+        let mut character = [0.; 4];
+        let mut hold = [0.; 4];
+        for f in &mut frames {
+            for (sum, x) in character
+                .iter_mut()
+                .zip([f.flux, f.power[3], f.width, f.power[0]])
+            {
+                *sum += x;
+            }
+            for (value, prior) in f.power.iter_mut().zip(&mut hold) {
+                *prior += (*value - *prior) * if *value > *prior { 0.26 } else { 0.085 };
+                *value = *prior;
+            }
+        }
+        let character = character.map(|x| x / frames.len() as f32);
         let identity = layers::identity(&frames, &grid);
         let cues = direct(&frames, &motifs, bpm);
-        // Box-filter the stereo waveform before reducing it to scope bandwidth.
         let trace = (0..(duration * TRACE_RATE as f64) as usize)
             .map(|i| {
                 let sample =
@@ -123,14 +179,17 @@ impl Score {
             cues,
             separated_stems,
             identity,
+            character,
+            pattern,
+            refrains,
+            refrain_seconds: span as f32 / HZ as f32,
+            parts,
             trace,
             beats: grid.iter().map(|b| b.time).collect(),
             frames,
         })
     }
 
-    // The X and Y coordinates come from the stereo pair. Give mono sources
-    // depth with a short delayed copy and preserve a separate bass contour.
     pub fn trace(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
         let end = (f64::from(seconds) * TRACE_RATE as f64) as usize;
         let window =
@@ -153,8 +212,6 @@ impl Score {
             .skip(64)
     }
 
-    // Read the attack history at the deck playhead, including after a seek.
-    // Each sample carries the change in energy since the preceding 60 ms.
     pub fn attacks(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
         let position = seconds * HZ as f32;
         (0..64).map(move |i| {
@@ -173,6 +230,49 @@ impl Score {
             let a = strike(k);
             let b = strike((k + 1).min(self.frames.len() - 1));
             std::array::from_fn(|d| a[d] + (b[d] - a[d]) * t.fract())
+        })
+    }
+
+    pub fn spectrum(&self, seconds: f32) -> impl Iterator<Item = [f32; 16]> + '_ {
+        let position = seconds * HZ as f32;
+        (0..32).map(move |i| {
+            let t = position - (2 * i) as f32;
+            if t < 0. {
+                return [0.; 16];
+            }
+            let k = (t as usize).min(self.frames.len() - 1);
+            let a = &self.frames[k].spectrum;
+            let b = &self.frames[(k + 1).min(self.frames.len() - 1)].spectrum;
+            std::array::from_fn(|j| a[j] + t.fract() * (b[j] - a[j]))
+        })
+    }
+
+    pub fn notes(&self, seconds: f32) -> [[f32; 4]; 32] {
+        let mut notes = [[0.; 4]; 32];
+        for (slots, part) in notes.chunks_exact_mut(8).zip(&self.parts) {
+            let end = part.partition_point(|n| n.time <= seconds);
+            for i in end.saturating_sub(slots.len())..end {
+                let note = &part[i];
+                let age = seconds - note.time;
+                if age < note.length + 2.5 {
+                    slots[i % 8] = [age, note.strength, note.register, note.length];
+                }
+            }
+        }
+        notes
+    }
+
+    pub fn refrain(&self, seconds: f32) -> Option<[f32; 4]> {
+        let end = self.refrains.partition_point(|n| n[0] <= seconds);
+        let [time, confidence] = self.refrains[end.checked_sub(1)?];
+        let age = seconds - time;
+        (age < self.refrain_seconds).then(|| {
+            [
+                age,
+                confidence,
+                self.refrains[0][0] + age,
+                self.refrain_seconds,
+            ]
         })
     }
 
@@ -199,21 +299,16 @@ impl Score {
         let target = self.motifs.get(m + 1).unwrap_or(current);
         let progress =
             ((t - current.time) / (current.end - current.time).max(0.001)).clamp(0., 1.) as f32;
-        // Start bending the current material early. Hold the incoming view
-        // until the attack, with a longer dissolve on soft entrances.
         let blend = ((progress - 0.75) * 4.).max(0.);
         let blend = blend * blend * (3. - 2. * blend);
         let shape = std::array::from_fn(|i| {
             current.shape[i] + (target.shape[i] - current.shape[i]) * blend
         });
-        let boundary = ((current.end * HZ).round() as usize).min(self.frames.len() - 1);
-        let arrival = self.frames
-            [boundary.saturating_sub(3)..=(boundary + 3).min(self.frames.len() - 1)]
-            .iter()
-            .map(|f| f.impact.max(f.arc[2]))
-            .fold(0., f32::max);
-        let reveal = 0.09 + 0.92 * (1. - arrival).powi(4);
-        let reveal = (1. - (current.end - t) as f32 / reveal).clamp(0., 1.);
+        let previous = &self.motifs[m.saturating_sub(1)];
+        let boundary = ((current.time * HZ).round() as usize).min(self.frames.len() - 1);
+        let arrival = self.frames[boundary].arc[2];
+        let transition = 0.08 + 1.17 * (1. - arrival).powi(3) * (1. - 0.84 * current.focus[2]);
+        let reveal = ((t - current.time) as f32 / transition).clamp(0., 1.);
         let reveal = reveal * reveal * (3. - 2. * reveal);
         let level = |i| interpolate(frame.bands[i], next.bands[i]);
         let cue = self
@@ -228,9 +323,13 @@ impl Score {
         let morph = x * x * (3. - 2. * x);
         let decay = (-8.0 * (t - from.time)).exp() as f32;
         Moment {
-            focus: std::array::from_fn(|k| {
-                current.focus[k] + (target.focus[k] - current.focus[k]) * reveal
+            activity: std::array::from_fn(|k| {
+                previous.activity[k] + (current.activity[k] - previous.activity[k]) * reveal
             }),
+            focus: std::array::from_fn(|k| {
+                previous.focus[k] + (current.focus[k] - previous.focus[k]) * reveal
+            }),
+            power: std::array::from_fn(|k| interpolate(frame.power[k], next.power[k])),
             drums: std::array::from_fn(|k| interpolate(frame.drums[k], next.drums[k])),
             voices: std::array::from_fn(|k| interpolate(frame.voices[k], next.voices[k])),
             arc: std::array::from_fn(|k| interpolate(frame.arc[k], next.arc[k])),
@@ -257,7 +356,7 @@ impl Score {
             shape,
             change: [
                 interpolate(frame.width, next.width),
-                current.similarity,
+                previous.similarity + (current.similarity - previous.similarity) * reveal,
                 blend,
                 (current.time - current.source) as f32,
             ],
@@ -267,83 +366,48 @@ impl Score {
 }
 
 fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
-    let beat = 60. / bpm.unwrap_or(120.).clamp(40., 260.);
     let mut cues = Vec::new();
-    let mut voices: Vec<([f32; BANDS], usize, usize)> = Vec::new();
+    let beat = (60. * HZ / bpm.unwrap_or(120.).clamp(40., 260.)).round() as usize;
     for motif in motifs {
         let start = ((motif.time * HZ).round() as usize).min(frames.len() - 1);
         let end = ((motif.end * HZ).round() as usize).clamp(start + 1, frames.len());
         let [bass, air, width, pitch] = motif.shape;
-        let drive = (0.56 * air + 0.44 * bass).clamp(0., 1.);
-        let scene = (2.7 * (bass - air) + 8. * width + 5. * pitch).rem_euclid(1.);
-        let stride = (beat
-            * HZ
-            * if drive > 0.7 {
-                0.25
-            } else if drive > 0.4 {
-                0.5
-            } else {
-                1.
-            })
-        .round() as usize;
+        let scene = (0.5 + 0.62 * (air - bass) + 0.27 * (width - 0.35)).clamp(0., 1.);
         let mut last = start;
         for i in start..end {
-            let f = frames[i];
+            let f = &frames[i];
             if i != start {
-                if i - last < stride || end - i < stride {
+                if i - last < beat * 2 || end - i < beat {
                     continue;
                 }
-                let peak = f.impact >= 0.24
-                    && f.impact > frames[i - 1].impact
-                    && f.impact >= frames[i + 1].impact;
-                let shifted = i - last >= 4 * stride
-                    && f.bands
-                        .iter()
-                        .zip(frames[last].bands)
-                        .any(|(now, then)| now - then > 0.18);
-                if !peak && !shifted {
+                let movement = f
+                    .pitch
+                    .iter()
+                    .zip(frames[last].pitch)
+                    .map(|(x, y)| (x - y).abs())
+                    .sum::<f32>();
+                if movement < 0.65 || f.impact < 0.28 || f.impact < frames[i - 1].impact {
                     continue;
                 }
             }
             let source = (motif.source * HZ).round() as usize + i - start;
-            let signature = &frames[source.min(frames.len() - 1)];
-            let root = signature
+            let sample = &frames[(source + 3).min(frames.len() - 1)];
+            let root = sample
                 .pitch
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .unwrap()
                 .0;
-            let harmonic = (root * 7) % 12;
-            let [sub, low, _, body, _, vocal, edge, _, high] = signature.bands;
-            // Compare the part of the sound that arrived, independent of loudness
-            // and of notes that were already sustaining underneath it.
-            let before = frames[i.saturating_sub(3)].bands;
-            let attack: [f32; BANDS] = std::array::from_fn(|k| (f.bands[k] - before[k]).max(0.));
-            let level = attack.iter().map(|v| v * v).sum::<f32>().sqrt();
-            let mut folds = 2 + (harmonic + (width * 19.) as usize) % 10;
-            let mut harmonic_ratio = 1 + (root + (body * 11.) as usize) % 7;
-            if level > 0.15 {
-                let unit = attack.map(|v| v / level);
-                let closest = voices
-                    .iter()
-                    .map(|(voice, n, h)| {
-                        let similarity = unit.iter().zip(voice).map(|(a, b)| a * b).sum::<f32>();
-                        (similarity, *n, *h)
-                    })
-                    .max_by(|a, b| a.0.total_cmp(&b.0));
-                if let Some((_, n, h)) = closest.filter(|v| v.0 >= 0.94) {
-                    (folds, harmonic_ratio) = (n, h);
-                } else {
-                    voices.push((unit, folds, harmonic_ratio));
-                }
-            }
+            let [sub, low, _, body, _, vocal, edge, _, high] = sample.bands;
+            let folds = 2. + (sample.pitch.iter().filter(|&&v| v > 0.09).count() as f32).min(8.);
+            let ratio = 1. + ((root * 7) % 12) as f32 * 0.5;
             let contour =
                 (sub * 0.39 + low * 0.22 + air * 0.46 - width * 0.42 + pitch * 0.3).clamp(0., 1.);
-            let twist = ((edge - vocal) * 2.1 + high - body + f.impact * 0.8).clamp(-1.5, 1.5);
+            let twist = ((edge - vocal) * 2.1 + high - body).clamp(-1.5, 1.5);
             cues.push(Cue {
                 time: i as f64 / HZ,
-                form: [folds as f32, harmonic_ratio as f32, contour, twist],
+                form: [folds, ratio.round(), contour, twist],
                 strength: f.impact,
                 scene,
             });
@@ -409,12 +473,17 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
     let mut spectrum = Spectrum::new(FFT);
     let mut frames = Vec::with_capacity(mono.len().div_ceil(HOP));
     let mut spectra = Vec::with_capacity(frames.capacity());
-    let edges: [usize; layers::BINS + 1] = std::array::from_fn(|k| {
-        (k + 2).max((2.25 * 400f32.powf(k as f32 / layers::BINS as f32)).round() as usize)
-    });
+    let edges = layers::edges();
     let bins = EDGES.map(|hz| (hz * FFT).div_ceil(RATE));
+    let mut energy: Vec<f32> = mono
+        .chunks(RATE / 10)
+        .map(|part| part.iter().map(|x| x * x).sum::<f32>() / part.len() as f32)
+        .collect();
+    let loud = energy.len() * 95 / 100;
+    let reference = energy.select_nth_unstable_by(loud, f32::total_cmp).1.sqrt();
+    let gain = 0.52 / reference.max(0.065);
     let mut padded = vec![0.; FFT / 2];
-    padded.extend_from_slice(mono);
+    padded.extend(mono.iter().map(|v| v * gain));
     let mut previous = Frame::default();
     let mut travel = 0.;
     let mut audible = 0f32;
@@ -425,6 +494,20 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             (slice.iter().map(|x| x.norm_sqr()).sum::<f32>() / slice.len() as f32).sqrt()
         }));
         let mut f = Frame::default();
+        for (i, value) in f.spectrum.iter_mut().enumerate() {
+            let bins = &transform[edges[i * 3]..edges[i * 3 + 3]];
+            let amplitude = bins.iter().map(|v| v.norm_sqr()).sum::<f32>().sqrt();
+            let level = (amplitude / 24.).ln_1p() / 3.;
+            *value = level.max(previous.spectrum[i] * 0.82);
+        }
+        let energy_bands = [bins[0], bins[2], bins[5], bins[8], bins[9]];
+        for (level, pair) in f.power.iter_mut().zip(energy_bands.windows(2)) {
+            let sum = transform[pair[0]..pair[1]]
+                .iter()
+                .map(|x| x.norm_sqr())
+                .sum::<f32>();
+            *level = (sum * (16. / 3.)).sqrt() / FFT as f32;
+        }
         for (i, edge) in bins.windows(2).enumerate() {
             let band = &transform[edge[0]..edge[1]];
             let energy = band.iter().map(|v| v.norm_sqr()).sum::<f32>() / band.len() as f32;
@@ -449,11 +532,9 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             mid += (p[0] + p[1]).powi(2);
             side += (p[0] - p[1]).powi(2);
         }
-        // Hold exposure through short rests. A quiet tremolo should move
-        // the geometry without switching the entire picture on and off.
         let samples = (sample(start + HOP) - sample(start)).max(2) as f32;
         let rms = ((mid + side) / (2. * samples)).sqrt();
-        let input = (rms * 32.).min(1.);
+        let input = (rms * gain * 32.).min(1.);
         audible += if input > audible { 0.53 } else { 0.13 } * (input - audible);
         f.drums[3] = audible;
         f.width = 0.82 * previous.width + 0.18 * (side / (mid + side + 1e-8)).sqrt();
@@ -482,6 +563,7 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             .zip(previous.bands)
             .map(|(x, p)| (x - p).max(0.))
             .sum::<f32>();
+        f.flux = attack;
         f.impact = (attack * 0.48).min(1.).max(previous.impact * 0.80);
         travel +=
             (0.65 * f.bands[0] + 0.4 * f.bands[3] + 0.7 * f.bands[7] + 0.55 * f.impact) / HZ as f32;
@@ -540,11 +622,8 @@ fn repeat(frames: &[Frame], start: usize, length: usize) -> (usize, f32) {
 
 fn score_motifs(frames: &[Frame], beats: &[AnalysisBeat], duration: f64) -> Vec<Motif> {
     let mut starts = vec![0.];
-    for b in beats.iter().filter(|b| b.beat == 1).step_by(4) {
-        if b.time > *starts.last().unwrap() + 0.5 && b.time < duration - 0.5 {
-            starts.push(b.time);
-        }
-    }
+    starts.extend(layers::changes(frames, beats, duration));
+    starts.sort_by(f64::total_cmp);
     starts.push(duration);
     starts
         .windows(2)
@@ -576,6 +655,7 @@ fn score_motifs(frames: &[Frame], beats: &[AnalysisBeat], duration: f64) -> Vec<
                 },
                 similarity,
                 focus: [0.; 4],
+                activity: [0.; 4],
                 shape: shape.map(|x| x / samples.len() as f32),
             }
         })

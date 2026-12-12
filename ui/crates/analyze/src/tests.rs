@@ -92,6 +92,44 @@ fn visual_score_keeps_the_sustained_note_under_a_drum_hit() -> Result<()> {
 }
 
 #[test]
+fn visual_parts_can_enter_and_leave_inside_a_phrase() -> Result<()> {
+    let files = Fixture::new();
+    let music = |t: f64| {
+        let lead = 0.14 * (TAU * 440. * t).sin();
+        let tick = if (3.25..4.25).contains(&t) {
+            let dt = (t - 3.25) % 0.25;
+            0.28 * (TAU * 7100. * dt).sin() * (-dt * 47.).exp()
+        } else {
+            0.
+        };
+        let sub = if t >= 6.4 {
+            0.55 * (TAU * 55. * t).sin()
+        } else {
+            0.
+        };
+        lead + tick + sub
+    };
+    let beats = (0..24)
+        .map(|i| backend::analysis::AnalysisBeat {
+            time: f64::from(i) * 0.5,
+            beat: (i % 4 + 1) as u8,
+            bpm: 120.,
+        })
+        .collect::<Vec<_>>();
+    for level in [1., 0.25] {
+        let audio = files.wav("entrances.wav", 12, 2, |t| level * music(t));
+        let score = visual::Score::read(&audio, &files.0, &beats)?;
+        let count = |t| score.notes(t)[24..].iter().filter(|n| n[1] > 0.2).count();
+        assert_eq!(count(3.2), 0);
+        assert_eq!(count(4.1), 4);
+        assert_eq!(count(7.), 0);
+        assert_eq!(count(3.56), 2);
+        assert!(score.motifs.iter().any(|m| (m.time - 6.4).abs() < 0.05));
+    }
+    Ok(())
+}
+
+#[test]
 fn visual_score_recognizes_a_return_even_when_the_first_entry_is_off_grid() -> Result<()> {
     let files = Fixture::new();
     let audio = files.wav("return.wav", 24, 2, |time| {

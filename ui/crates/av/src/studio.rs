@@ -49,6 +49,8 @@ pub fn studio(backend: &Backend, request: &Action, images: &mut Vec<Vec<u8>>) ->
             Ok(json!({
                 "duration":s.duration, "bpm":s.bpm, "separated_stems":s.separated_stems,
                 "identity":s.identity, "motifs":s.motifs, "cue_count":s.cues.len(),
+                "character":s.character, "pattern":s.pattern,
+                "refrains":s.refrains, "refrain_seconds":s.refrain_seconds,
                 "active":active, "source":source, "host_wgsl":INTERFACE,
                 "contract":concat!(
                     "Supply fn scene(point:vec2f,weights:vec2f)->vec3f in WGSL. Host code is already present. ",
@@ -61,7 +63,15 @@ pub fn studio(backend: &Backend, request: &Action, images: &mut Vec<Vec<u8>>) ->
                     "parts.drums is kick, body, tick, exposure. voices is bass, lead, backing, detail. arc is drive, buildup, release, openness. ",
                     "focus is four normalized staging weights. identity is circle of fifths X/Y and low/high beat coherence. ",
                     "trace has 513 stereo samples with delayed mono and low-pass. attacks has 64 recent impulses at 50 Hz, newest first. ",
-                    "Optional strand vertex and light fragment draw 1536 additive line strips of 513 vertices. Read their HDR texture and sampler at group 1 bindings 0 and 1."
+                    "music per deck has power by band and eight recent events each in bass, body, melody and air. Each event is age in seconds, strength (zero when absent), register within the band and sustain in seconds. Slots stay fixed through the decay. ",
+                    "character is mean spectral flux, treble energy, stereo width and bass energy, measured relative to loud sections. pattern holds peak strengths in each part for the first sixteen half-beats. ",
+                    "spectrum[deck][4*row+band/4][band%4] holds 16 compressed amplitudes, low to high (22 Hz to 9.7 kHz), for 32 rows spaced 40 ms apart, newest first. ",
+                    "activity[deck] is the current phrase's accented events per second in bass, body, melody and air. ",
+                    "refrains are pairs of start time and similarity to an earlier upper-register phrase. While it recurs, music.refrain has age, similarity, source playhead and span in seconds. music.original holds that source's melody events. ",
+                    "Optional skin vertex and shade fragment draw 2048 depth-tested triangle strips of 130 vertices per audible deck. ",
+                    "Optional strand vertex and light fragment draw 1536 additive line strips of 513 vertices. ",
+                    "Read the HDR texture and sampler at group 1 bindings 0 and 1. With skin, use texture_2d_array<f32> with one layer per deck. ",
+                    "Divide instance_index by 2048 in skin or 1536 in strand for the deck index. The remainder is the strip index. Without skin, strand draws once into texture_2d<f32>."
                 )
             }))
         }
