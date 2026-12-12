@@ -624,7 +624,7 @@ fn top(s: &State) -> El {
     );
     row()
         .h(60.0)
-        .fill(SURFACE)
+        .fill(if matches!(s.tab, Tab::Library | Tab::Set) { SURFACE.alpha(0.60) } else { SURFACE })
         .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
         .pl(16.0)
         .pr(12.0)

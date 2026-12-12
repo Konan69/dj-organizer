@@ -1150,7 +1150,7 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     col()
         .key("playlist-sidebar")
         .min_h(0.0)
-        .fill(SURFACE)
+        .fill(SURFACE.alpha(0.54))
         .border_sides([0.0, 1.0, 0.0, 0.0], LINE)
         .scroll(ScrollSpec::default())
         .child(nav)

@@ -1207,7 +1207,7 @@ fn panel(s: &State, k: &Kit, draft: &Draft, scrollbar: ScrollBarStyle) -> El {
     row()
         .w(380.0)
         .min_h(0.0)
-        .fill(SURFACE)
+        .fill(SURFACE.alpha(0.54))
         .border_sides([0.0, 0.0, 0.0, 1.0], LINE)
         .border_layout()
         .child(

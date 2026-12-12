@@ -786,7 +786,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     let mut player = row()
         .key("player")
         .h(82.0)
-        .fill(SURFACE)
+        .fill(SURFACE.alpha(0.64))
         .radial_gradient([0.03, 0.5], [460.0, 190.0], [
             (0.0, p.id.and_then(|id| s.covers.accent(id)).unwrap_or(ACCENT).alpha(0.16)),
             (1.0, Color::TRANSPARENT),
@@ -1199,7 +1199,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
     let artwork = current_id.map(|id| {
         let art_height = (height * 0.76).max(220.0);
         let side = stage_width.max(art_height);
-        el().absolute(0.0, 0.0).w_full().h(art_height)
+        el().absolute(0.0, 0.0).w(stage_width).h(art_height)
                 .clip_soft(0.0).hover_passes_below().a11y_hidden()
                 .child(kit::cover(s, id, side).absolute((stage_width-side)*0.5, (art_height-side)*0.38).radius(0.0))
                 .child(el().absolute(0.0, 0.0).w_full().h_full()
@@ -1211,8 +1211,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
                         (1.0, BG),
                     ]))
     });
-    let left_stage = col().grow(1.0).min_w(0.0).fill(BG)
-        .child(backdrop(s, motion, artwork))
+    let left_stage = col().grow(1.0).min_w(0.0)
         .child(top_bar)
         .child(col()
             .grow(1.0)
@@ -1338,7 +1337,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
     let right_queue = col()
         .w(queue_width)
         .min_h(0.0)
-        .fill(SURFACE)
+        .fill(SURFACE.alpha(0.64))
         .border_sides([0.0, 0.0, 0.0, 1.0], LINE)
         .child(
             row()
@@ -1371,6 +1370,7 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
             .w_full()
             .h_full()
             .fill(BG)
+            .child(backdrop(s, motion, artwork))
             .child(left_stage)
             .child(right_queue),
     )
