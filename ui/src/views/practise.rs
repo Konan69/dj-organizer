@@ -189,6 +189,7 @@ impl LiveStateReader for SharedLiveState {
 }
 
 pub(crate) struct PractiseState {
+    projector: Option<std::process::Child>,
     engine: Option<LiveDeckEngine>,
     flx4: Flx4Bridge,
     flx4_status: Flx4Status,
@@ -233,6 +234,7 @@ impl Default for PractiseState {
             &VecDeque::new(),
         );
         Self {
+            projector: None,
             engine: None,
             flx4,
             flx4_status,
@@ -277,6 +279,7 @@ fn build_live_json(
         "available": true,
         "now_unix_ms": unix_ms(),
         "recent_controls": recent_controls,
+        "captured_at": SystemTime::now(),
         "flx4": flx4,
         "view_mode": "performance",
         "session_mode": match session_mode {
@@ -391,7 +394,8 @@ fn publish_live_state(s: &mut State) {
         &s.practise.recent_controls,
     );
     *s.practise.live_state_shared.lock().unwrap() = value;
-    s.practise.last_live_publish = Some(Instant::now());
+    s.practise.last_live_publish = (snap.decks.iter().any(|deck| deck.playing)
+        || snap.recording || s.practise.active_attempt.is_some()).then(Instant::now);
 }
 
 pub(crate) fn deck_tab(s: &State) -> Tab {
@@ -1089,6 +1093,18 @@ fn apply_control(s: &mut State, event: Flx4Event) {
 
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if let Some(child) = &mut s.practise.projector {
+        match child.try_wait() {
+            Ok(None) => { tx.wake_after(LIVE_PUBLISH_INTERVAL); }
+            result => {
+                s.practise.projector = None;
+                if !matches!(result, Ok(Some(status)) if status.success()) {
+                    s.notice = Some("AV stopped unexpectedly".into());
+                }
+                changed = true;
+            }
+        }
+    }
     let events = s.practise.flx4.poll_events();
     if !events.is_empty() {
         changed = true;
@@ -1157,8 +1173,11 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         .practise
         .last_live_publish
         .is_none_or(|t| t.elapsed() >= LIVE_PUBLISH_INTERVAL);
-    if midi_changed || ((any_playing || recording) && publish_due) {
+    let active = any_playing || recording;
+    let stopped = !active && s.practise.last_live_publish.is_some();
+    if midi_changed || stopped || (active && publish_due) {
         publish_live_state(s);
+        changed = true;
     }
 
     if matches!(s.tab, Tab::Practise | Tab::Perform) && !s.practise.auto_loaded && s.data.is_some() {
@@ -1996,6 +2015,39 @@ pub(crate) fn control(label: &str, glyph: &str, active: bool, key: &str, action:
         .child(text(label).font(TextStyle::new(12.0, 650.0)).color(ink)), label, key, action)
 }
 
+impl PractiseState {
+    fn stop_projector(&mut self) {
+        if let Some(mut child) = self.projector.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for PractiseState {
+    fn drop(&mut self) {
+        self.stop_projector();
+    }
+}
+
+fn toggle_projector(s: &mut State) {
+    if s.practise.projector.is_some() {
+        s.practise.stop_projector();
+        return;
+    }
+    if s.mcp_http.is_none() {
+        s.notice = Some("AV needs the live deck connection".into());
+        return;
+    }
+    let launch = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe).arg("--av").spawn()
+    });
+    match launch {
+        Ok(child) => s.practise.projector = Some(child),
+        Err(error) => s.notice = Some(format!("Couldn't open Headroom AV: {error}")),
+    }
+}
+
 fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
     let perform = s.tab == Tab::Perform;
     let rec = recording_secs(s);
@@ -2049,8 +2101,9 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
             s.practise.live_coach = Some(("Flag saved for review".into(), AttemptRating::Unrated));
         }));
     }
-    bar.child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
-        |s| s.practise.show_controls = !s.practise.show_controls))
+    bar.child(control("AV", "visualize", s.practise.projector.is_some(), "toggle-av", toggle_projector))
+        .child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
+            |s| s.practise.show_controls = !s.practise.show_controls))
         .child(clickable(row().h(30.0).px(12.0).gap(8.0).center_y().radius(5.0)
             .fill(if rec.is_some() { rb_red().alpha(0.2) } else { rb_ctrl() })
             .child(el().size(9.0, 9.0).radius(if rec.is_some() { 1.0 } else { 5.0 }).fill(rb_red()))

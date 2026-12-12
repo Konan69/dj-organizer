@@ -203,6 +203,8 @@ dependencies = [
  "ort",
  "rustfft",
  "serde",
+ "serde_json",
+ "sha2",
  "symphonia",
 ]
 
@@ -2092,6 +2094,7 @@ dependencies = [
  "anyhow",
  "audio",
  "backend",
+ "headroom-av",
  "mcp",
  "midi",
  "rune",
@@ -2100,6 +2103,28 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "headroom-av"
+version = "0.1.0"
+dependencies = [
+ "actions",
+ "analyze",
+ "anyhow",
+ "audio",
+ "backend",
+ "bytemuck",
+ "mcp",
+ "midi",
+ "pico-args",
+ "png 0.18.1",
+ "pollster",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

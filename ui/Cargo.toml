@@ -9,6 +9,7 @@ members = [
     "crates/backend",
     "crates/analyze",
     "crates/audio",
+    "crates/av",
     "crates/midi",
     "crates/actions",
     "crates/mcp",
@@ -47,6 +48,7 @@ ndarray = "0.17"
 tooling = ["rune/tooling"]
 
 [dependencies]
+headroom-av = { path = "crates/av" }
 anyhow.workspace = true
 backend.workspace = true
 analyze.workspace = true

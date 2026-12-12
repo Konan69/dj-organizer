@@ -451,6 +451,7 @@ fn setup(s: &mut State, wake: Waker) {
         });
         let dispatcher = Arc::new(
             Dispatcher::new(backend, ui, invalidator, analysis)
+                .with_visuals(headroom_av::studio)
                 .with_live_state(views::practise::live_state_reader(s)),
         );
         match mcp::serve_http(dispatcher.clone()) {
@@ -1005,7 +1006,9 @@ fn run_mcp() -> ExitCode {
         }
     }));
     let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer { queue });
-    let dispatcher = Arc::new(Dispatcher::new(backend, ui, invalidator, analysis));
+    let dispatcher = Arc::new(
+        Dispatcher::new(backend, ui, invalidator, analysis).with_visuals(headroom_av::studio),
+    );
     match mcp::serve_stdio(dispatcher) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1077,6 +1080,15 @@ fn run_analyze(args: Vec<OsString>) -> ExitCode {
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref().is_some_and(|arg| arg == "--av") {
+        return match headroom_av::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Headroom AV: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command.as_deref().is_some_and(|arg| arg == "--mcp") {
         if args.next().is_some() {
             eprintln!("Usage: headroom --mcp");

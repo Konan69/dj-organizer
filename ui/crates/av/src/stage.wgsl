@@ -1,0 +1,43 @@
+struct Voice {
+    clock: vec4f,
+    levels: vec4f,
+    shape: vec4f,
+    change: vec4f,
+    pitch: array<vec4f, 3>,
+    mixer: vec4f,
+}
+struct Direction {
+    previous: vec4f,
+    next: vec4f,
+    motion: vec4f,
+}
+struct Parts {
+    drums: vec4f,
+    voices: vec4f,
+    arc: vec4f,
+    focus: vec4f,
+    identity: vec4f,
+}
+struct Frame {
+    view: vec4f,
+    decks: array<Voice, 2>,
+    direction: array<Direction, 2>,
+    parts: array<Parts, 2>,
+    trace: array<vec4f, 513>,
+    attacks: array<vec4f, 64>,
+}
+@group(0) @binding(0) var<uniform> stage: Frame;
+
+@vertex fn vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4f {
+    let p = array(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
+    return vec4f(p[id],0,1);
+}
+
+@fragment fn fragment(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let size = stage.view.xy;
+    let point = (pixel.xy - 0.5*size)*vec2f(1,-1)/size.y;
+    let gains = vec2f(stage.decks[0].mixer.x,stage.decks[1].mixer.x);
+    let level = gains.x + gains.y;
+    if level <= 0.00001 {return vec4f(0,0,0,1);}
+    return vec4f(scene(point,gains/level)*min(1.,level),1.);
+}

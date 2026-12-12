@@ -103,6 +103,9 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
             json!({"query": "house", "playlist_id": 1, "key": "8A", "bpm_min": 120, "bpm_max": 130, "limit": 5}),
         ),
         ("track_details", json!({"track": 1})),
+        ("visual_score", json!({"track": 1})),
+        ("rehearse_visual", json!({"track": 1, "seconds": [3.5], "yaw": 45.0, "wgsl": "fn scene(){}"})),
+        ("select_visual", json!({"revision": "builtin"})),
         ("analyze_tracks", json!({"tracks": [1]})),
         (
             "playlist_membership",

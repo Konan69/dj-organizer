@@ -23,6 +23,7 @@ pub mod fingerprint;
 pub mod lesson;
 pub mod pair;
 pub mod queue;
+pub mod visual;
 
 pub use decompose::{DecomposeOptions, decompose_mix};
 pub use diagnostics::analyze_attempt_events;

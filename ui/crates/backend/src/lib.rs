@@ -18,7 +18,7 @@ pub mod ytm;
 pub use ytm::*;
 
 pub use library::*;
-pub use paths::windows_to_wsl;
+pub use paths::{data_dir, windows_to_wsl};
 
 pub struct Backend {
     store: Mutex<Store>,
@@ -53,6 +53,14 @@ impl Backend {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn visual_revision(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.store.lock().unwrap().meta_get(&format!("visual:{key}"))
+    }
+
+    pub fn store_visual_revision(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.store.lock().unwrap().meta_set(&format!("visual:{key}"), value)
     }
 
     pub fn models_dir(&self) -> PathBuf {

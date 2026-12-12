@@ -78,8 +78,11 @@ impl Headroom {
         Ok(match self.dispatcher.dispatch(action) {
             Ok(outcome) => {
                 let mut result = CallToolResult::structured(json!(outcome));
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                for image in outcome.visual_frames {
+                    result.content.push(ContentBlock::image(STANDARD.encode(image), "image/png"));
+                }
                 if let Some(frames) = outcome.video_frames {
-                    use base64::{Engine, engine::general_purpose::STANDARD};
                     result.content.push(ContentBlock::image(STANDARD.encode(frames), "image/jpeg"));
                 }
                 result

@@ -1,0 +1,23 @@
+[package]
+name = "headroom-av"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+actions.workspace = true
+sha2 = "0.11"
+analyze.workspace = true
+anyhow.workspace = true
+audio.workspace = true
+backend.workspace = true
+bytemuck = "1"
+mcp.workspace = true
+midi.workspace = true
+pico-args = "0.5"
+png = "0.18"
+pollster = "1"
+serde.workspace = true
+serde_json.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }
+winit = "0.30"

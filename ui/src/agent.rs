@@ -516,6 +516,9 @@ fn build_prompt_with_context(
             "Check boundaries with inspect_video_moment. Separate estimated transitions from verified actions and leave unknown tracks unidentified. ",
             "For live coaching read live_status and recent_controls. For a recorded take compare get_attempt events with inspect_audio at the same seconds. ",
             "Use DJ terms like phrasing, bars, energy, Camelot key, and low-end swap. ",
+            "For generative visuals, use visual_score for the music and GPU contract. Author a new performance in WGSL. ",
+            "Use rehearse_visual on quiet sections, hits and returns, check a second yaw, and revise the actual images. ",
+            "Use select_visual only when the user wants the result live. The selection takes effect next time AV opens. ",
             "When asked for a playable lesson, inspect_video_moment at the selected video ID and exact second, ",
             "then use search_tracks and track_details to find music and real phrase or cue times in the library. ",
             "Call generate_lesson with your own title, listening focus, one playable move, and one question for replay. ",
@@ -607,15 +610,16 @@ fn build_prompt_with_context(
     prompt
 }
 
-const PROMPT_CHIPS: [&str; 4] = [
+const PROMPT_CHIPS: [&str; 5] = [
     "Cue next for Deck 1",
     "Review my last take",
     "Decompose selected mix",
     "Organize active set",
+    "Create visuals",
 ];
 
 fn resolve_chip_prompt(label: &str, ctx: &AgentContext) -> String {
-    let [cue, review, decompose, organize] = PROMPT_CHIPS;
+    let [cue, review, decompose, organize, visuals] = PROMPT_CHIPS;
     match label {
         label if label == cue => ctx.decks[0].as_ref().map_or_else(
             || "Help me pick and cue a track on Deck 1.".into(),
@@ -631,6 +635,7 @@ fn resolve_chip_prompt(label: &str, ctx: &AgentContext) -> String {
             }
             _ => "Help me choose a saved mix to break down and match to my library.".into(),
         },
+        label if label == visuals => "Create a visual show for what I’m playing and have it ready next time I open AV.".into(),
         label if label == organize => ctx.active_set.as_ref().map_or_else(
             || "Check if I have an active set and help me order its tracks for a smooth energy flow.".into(),
             |set| format!("Organize my set \"{}\" for a smooth energy flow and flag any tricky transitions.", set.name),
