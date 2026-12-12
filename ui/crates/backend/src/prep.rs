@@ -65,6 +65,15 @@ fn filename(path: &str) -> &str {
 }
 
 impl Backend {
+    pub fn taste_memory(&self, notes: Option<String>) -> Result<String> {
+        let store = self.store.lock().unwrap();
+        if let Some(notes) = notes {
+            store.meta_set("taste_memory", &notes)?;
+            return Ok(notes);
+        }
+        Ok(store.meta_get("taste_memory")?.unwrap_or_default())
+    }
+
     pub fn draft(&self, set_id: Option<&str>) -> Result<Draft> {
         Registry::load(&self.store.lock().unwrap())?.draft(set_id)
     }
@@ -122,4 +131,15 @@ impl Backend {
         let draft = Registry::load(&store)?.draft(set_id)?;
         Ok(SuggestionModel::load(&store)?.gaps(&draft))
     }
+}
+
+#[test]
+fn taste_memory_survives_reopening_the_library() -> Result<()> {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let notes = "Prefer vocal wordplay before the drop";
+    Backend::open_in(dir.clone())?.taste_memory(Some(notes.into()))?;
+    let saved = Backend::open_in(dir.clone())?.taste_memory(None)?;
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(saved, notes);
+    Ok(())
 }
