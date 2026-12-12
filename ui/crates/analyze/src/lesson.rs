@@ -13,7 +13,7 @@ pub struct Passage {
     pub source: String,
     pub notes: String,
     pub captions: Option<String>,
-    pub levels_dbfs: Vec<(u64, i32)>,
+    pub audio: Option<crate::AudioEvidence>,
     pub frame_times_sec: Vec<u64>,
     #[serde(skip)]
     pub frames: Option<Vec<u8>>,
@@ -39,6 +39,7 @@ pub fn inspect(
     id: &str,
     moment: u64,
     clip: Option<(std::path::PathBuf, u64)>,
+    listen: bool,
 ) -> Result<Passage> {
     let mut v = backend.learn_queue()?.videos.into_iter().find(|v| v.video_id == id)
         .context("Save this video in Learn first")?;
@@ -55,7 +56,7 @@ pub fn inspect(
         moment,
         notes: v.notes.chars().take(1200).collect(),
         captions: None,
-        levels_dbfs: vec![],
+        audio: None,
         frame_times_sec: vec![],
         frames: None,
         matches: [None; 2],
@@ -96,10 +97,9 @@ pub fn inspect(
         && let Ok(pcm) = crate::decode::decode(&path)
     {
         let rate = pcm.rate as usize;
-        passage.levels_dbfs = pcm.stereo.chunks_exact(rate * 2).enumerate().map(|(i, frame)| {
-            let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
-            (start + i as u64, (10.0 * power.max(1e-10).log10()).round() as i32)
-        }).collect();
+        if (start..start + (pcm.mono.len() as u64).div_ceil(rate as u64)).contains(&moment) {
+            passage.audio = Some(crate::audio_evidence::measure(backend, &pcm, &path, start, listen)?);
+        }
         let split = (boundary.saturating_sub(start) as usize * rate).min(pcm.mono.len());
         for (i, part) in [0..split, split..pcm.mono.len()].into_iter().enumerate() {
             if part.len() < 4 * rate { continue; }
@@ -116,7 +116,7 @@ pub fn inspect(
     }
     ensure!(
         passage.captions.is_some()
-            || passage.levels_dbfs.iter().any(|&(second, _)| second == moment)
+            || passage.audio.is_some()
             || passage.frame_times_sec.iter().any(|&second| second.abs_diff(moment) < 4),
         "Couldn't read this part of the video. Try playing the clip again or choose a different moment."
     );
@@ -157,17 +157,13 @@ pub fn save(backend: &Backend, id: &str, passage: Passage, mut plan: Plan) -> Re
     }
     let moment = passage.moment;
     let key = format!("{id}@{moment}");
-    let evidence = match (passage.captions.is_some(), !passage.levels_dbfs.is_empty()) {
-        (true, true) => "Captions and audio levels",
-        (true, false) => "Captions",
-        (false, true) => "Audio levels",
-        (false, false) => "Video",
-    };
-    let evidence = if passage.frame_times_sec.is_empty() {
-        evidence.into()
-    } else {
-        format!("{}   ·   {} frames", evidence, passage.frame_times_sec.len())
-    };
+    let mut sources = Vec::new();
+    if passage.captions.is_some() { sources.push("Captions"); }
+    if let Some(audio) = &passage.audio {
+        sources.push(if audio.listening.is_some() { "Audio heard by Astra" } else { "Audio measurements" });
+    }
+    if !passage.frame_times_sec.is_empty() { sources.push("Video frames"); }
+    let evidence = sources.join("   ·   ");
     let lesson = Lesson {
         key,
         video_id: Some(id.into()),
@@ -187,6 +183,7 @@ pub fn save(backend: &Backend, id: &str, passage: Passage, mut plan: Plan) -> Re
         pair: Some(plan.pair),
         offsets: passage.offsets,
         completed: false,
+        stars: 0,
     };
     backend.save_lesson(&lesson)?;
     Ok(lesson)

@@ -602,9 +602,15 @@ fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Re
     let passage = fixture.wav("transition.wav", 8, 2, |t| {
         if (1.0..2.0).contains(&t) { 0.0 } else { (TAU * 440.0 * t).sin() * 0.5 }
     });
-    assert!(lesson::inspect(&b, "saved_mix", 170, Some((passage.clone(), 0))).is_err());
-    let source=lesson::inspect(&b,"saved_mix",170,Some((passage,164)))?;
-    assert_eq!(source.levels_dbfs[1], (165,-100));
+    assert!(lesson::inspect(&b, "saved_mix", 170, Some((passage.clone(), 0)), false).is_err());
+    let source=lesson::inspect(&b,"saved_mix",170,Some((passage,164)), false)?;
+    let audio = source.audio.as_ref().unwrap();
+    assert_eq!(audio.start_ms, 164000);
+    assert_eq!(audio.timeline_100ms.len(), 80);
+    assert_eq!(audio.timeline_100ms[15][0], -100);
+    let tone = audio.timeline_100ms[5];
+    assert!(tone[4] > tone[2] + 40 && tone[4] > tone[6] + 40);
+    assert_eq!(tone[8], 100);
     let lesson=lesson::save(&b,"saved_mix",source,lesson::Plan {
         exercise: backend::lessons::Exercise::Echo, title: "Hold the tail".into(),
         guide: vec![backend::lessons::GuideStep {

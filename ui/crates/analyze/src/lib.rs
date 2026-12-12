@@ -7,6 +7,8 @@ use backend::analysis::Source;
 use backend::analysis_write::{AnalysisPayload, RekordboxLayers};
 use serde::Serialize;
 
+mod audio_evidence;
+pub use audio_evidence::{AudioEvidence, excerpt as inspect_audio};
 mod beats;
 mod decode;
 mod iron_grid;
