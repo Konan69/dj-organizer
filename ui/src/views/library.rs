@@ -1,3 +1,6 @@
+mod organize;
+
+use organize::{Item, Mark, draggable, editable, transfer, undo};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +15,7 @@ use rune_kit::{
 
 use crate::views::{modals, set};
 use crate::{
-    ACCENT, BG, CONTROL, HIGHLIGHT, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
+    ACCENT, BG, CONTROL, INK, LINE, MUTED, RAISED, SECONDARY, SURFACE, State, Tab,
     WARN, button, clickable, keys, kit, player,
 };
 use backend::{Id, LibraryState, PlaylistKind, Track, analysis::Source, prep::TrackFacts};
@@ -42,7 +45,8 @@ enum Mode {
     Grid,
 }
 
-const SORTS: [(&str, &str, SortDir); 8] = [
+const SORTS: [(&str, &str, SortDir); 9] = [
+    ("order", "Playlist order", SortDir::Ascending),
     ("artist", "By artist", SortDir::Ascending),
     ("title", "By title", SortDir::Ascending),
     ("duration", "By length", SortDir::Descending),
@@ -54,13 +58,6 @@ const SORTS: [(&str, &str, SortDir); 8] = [
 ];
 
 const QUALITY: [&str; 3] = ["Any quality", "Lossless only", "Compressed only"];
-
-#[derive(Clone)]
-struct Membership {
-    ids: Vec<Id>,
-    playlist: Id,
-    add: bool,
-}
 
 #[derive(Default)]
 struct Filters {
@@ -76,17 +73,25 @@ struct Filters {
 pub struct Library {
     collection: Collection,
     search: TextEdit,
+    playlist_query: TextEdit,
+    destination: TextEdit,
     table: TableState,
+    grid_selection: HashSet<String>,
     mode: Mode,
     grid_columns: usize,
     sort_open: bool,
     quality_open: bool,
+    filters_open: bool,
     rows: Vec<(usize, String)>,
     playlist_names: HashMap<Id, String>,
     filters: Filters,
     picker: Option<Picker>,
     targets: HashSet<Id>,
-    undo: Vec<Membership>,
+    undo: Vec<Vec<backend::PlaylistChange>>,
+    dragging: Option<Item>,
+    drop_mark: Option<(Item, Mark)>,
+    menu: Option<organize::MenuPosition>,
+    rename: Option<TextEdit>,
     pub busy: bool,
 }
 
@@ -97,17 +102,25 @@ impl Default for Library {
         Self {
             collection: Collection::All,
             search: TextEdit::default(),
+            playlist_query: TextEdit::default(),
+            destination: TextEdit::default(),
             table,
+            grid_selection: HashSet::new(),
             mode: Mode::List,
             grid_columns: 5,
             sort_open: false,
             quality_open: false,
+            filters_open: false,
             rows: Vec::new(),
             playlist_names: HashMap::new(),
             filters: Filters::default(),
             picker: None,
             targets: HashSet::new(),
             undo: Vec::new(),
+            dragging: None,
+            drop_mark: None,
+            menu: None,
+            rename: None,
             busy: false,
         }
     }
@@ -174,6 +187,13 @@ impl Library {
             .map(|(i, t)| (i, t.id.to_string()))
             .collect();
         let (column, direction) = self.table.sort().unwrap_or(("artist", SortDir::Ascending));
+        if column == "order" && let Collection::Playlist(id) = self.collection
+            && let Some(p) = data.playlists.iter().find(|p| p.id == id)
+        {
+            let order: HashMap<_, _> = p.track_ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            self.rows.sort_by_key(|(i, _)| order[&data.tracks[*i].id]);
+            return;
+        }
         self.rows.sort_by_cached_key(|(index, _)| {
             let track = &data.tracks[*index];
             let fact = facts.get(&track.id);
@@ -254,13 +274,14 @@ impl Library {
         let key = id.to_string();
         if !self.rows.iter().any(|(_, row_id)| row_id == &key) {
             self.collection = Collection::All;
+            if self.table.sort().is_some_and(|(k, _)| k == "order") { self.table.clear_sort(); }
             self.search = TextEdit::default();
             self.filters = Filters::default();
             if let Some(data) = data {
                 self.refresh(data, facts);
             }
         }
-        self.table.clear_selection();
+        self.clear_selection();
         self.table.select(key);
     }
 
@@ -321,17 +342,46 @@ impl Library {
         }
     }
 
+    fn is_selected(&self, id: &str) -> bool {
+        self.table.is_selected(id) || self.grid_selection.contains(id)
+    }
+
+    fn clear_selection(&mut self) {
+        self.table.clear_selection();
+        self.grid_selection.clear();
+    }
+
+    fn select_card(&mut self, id: Id, mods: rune::Mods) {
+        let key = id.to_string();
+        if mods.shift && let Some(anchor) = self.table.cursor()
+            && let Some(a) = self.rows.iter().position(|(_, k)| k == anchor)
+            && let Some(b) = self.rows.iter().position(|(_, k)| *k == key)
+        {
+            self.table.clear_selection();
+            self.grid_selection = self.rows[a.min(b)..=a.max(b)].iter().map(|(_, k)| k.clone()).collect();
+        } else if mods.cmd || mods.ctrl {
+            self.grid_selection.extend(self.table.selected().map(str::to_owned));
+            self.table.select(&key);
+            if self.grid_selection.remove(&key) {
+                self.table.clear_selection();
+            }
+        } else {
+            self.grid_selection.clear();
+            self.table.select(key);
+        }
+    }
+
     fn selected(&self) -> Vec<Id> {
-        let selected: HashSet<_> = self.table.selected().collect();
         self.rows
             .iter()
-            .filter(|(_, id)| selected.contains(id.as_str()))
+            .filter(|(_, id)| self.is_selected(id))
             .filter_map(|(_, id)| id.parse().ok())
             .collect()
     }
 
     fn pick(&mut self, mode: Picker) {
         self.picker = Some(mode);
+        self.destination = TextEdit::default();
         self.targets.clear();
     }
 }
@@ -349,110 +399,11 @@ fn playlist_text(track: &Track, names: &HashMap<Id, String>) -> String {
         .join(", ")
 }
 
-fn membership(s: &mut State, edits: Vec<Membership>, undo: bool) {
-    if s.library.busy || edits.is_empty() {
-        return;
-    }
-    s.library.busy = true;
-    s.library.picker = None;
-    s.request(
-        move |backend| {
-            let mut reverted = Vec::new();
-            let mut error = None;
-            for edit in edits {
-                match backend.membership(edit.playlist, &edit.ids, edit.add) {
-                    Ok(0) => {}
-                    Ok(_) => reverted.push(Membership {
-                        add: !edit.add,
-                        ..edit
-                    }),
-                    Err(issue) => {
-                        error = Some(issue.to_string());
-                        break;
-                    }
-                }
-            }
-            reverted.reverse();
-            Ok((
-                backend.state().map_err(|error| error.to_string()),
-                reverted,
-                error,
-            ))
-        },
-        move |s, result| {
-            s.library.busy = false;
-            match result {
-                Ok((data, reverted, error)) => {
-                    if !undo && !reverted.is_empty() {
-                        s.library.undo = reverted;
-                    }
-                    if undo && error.is_none() {
-                        s.library.undo.clear();
-                    }
-                    s.notice = match data {
-                        Ok(data) => {
-                            s.install(data);
-                            error.or_else(|| {
-                                Some(
-                                    if undo {
-                                        "Change undone"
-                                    } else {
-                                        "Playlists updated"
-                                    }
-                                    .into(),
-                                )
-                            })
-                        }
-                        Err(issue) => error.or(Some(issue)),
-                    };
-                }
-                Err(error) => s.notice = Some(error),
-            }
-        },
-    );
-}
-
 fn apply_picker(s: &mut State) {
-    let Some(mode) = s.library.picker else { return };
-    let Some(data) = &s.data else { return };
-    let selected: HashSet<_> = s.library.selected().into_iter().collect();
-    let mut edits = Vec::new();
-    for p in &data.playlists {
-        if s.library.targets.contains(&p.id) {
-            let ids: Vec<_> = data
-                .tracks
-                .iter()
-                .filter(|t| selected.contains(&t.id) && !t.playlists.contains(&p.id))
-                .map(|t| t.id)
-                .collect();
-            if !ids.is_empty() {
-                edits.push(Membership {
-                    ids,
-                    playlist: p.id,
-                    add: true,
-                });
-            }
-        }
-    }
-    if mode == Picker::Move && !s.library.targets.is_empty() {
-        if let Collection::Playlist(playlist) = s.library.collection {
-            edits.push(Membership {
-                ids: selected.into_iter().collect(),
-                playlist,
-                add: false,
-            });
-        }
-    }
-    if edits.is_empty() {
-        s.library.picker = None;
-        s.notice = Some("No playlist memberships changed".into());
-    } else {
-        membership(s, edits, false);
-    }
-}
-
-fn undo(s: &mut State) {
-    membership(s, s.library.undo.clone(), true);
+    let targets: Vec<_> = s.library.targets.iter().copied().collect();
+    if targets.is_empty() { return; }
+    let from = editable(s).filter(|_| s.library.picker == Some(Picker::Move));
+    transfer(s, &s.library.selected(), from, &targets);
 }
 
 fn stage(s: &mut State, restore: bool) {
@@ -460,7 +411,7 @@ fn stage(s: &mut State, restore: bool) {
     if ids.is_empty() {
         return;
     }
-    s.library.table.clear_selection();
+    s.library.clear_selection();
     if s.library.busy {
         return;
     }
@@ -537,16 +488,19 @@ fn track_play(s: &State, track: &Track, size: f32, compact: bool) -> El {
             .child(kit::cover(s, id, size))
             .child(overlay)
     };
-    clickable(
-        art.opacity(if track.pending_delete { 0.45 } else { 1.0 }),
-        format!(
-            "{} {}",
-            if playing { "Pause" } else { "Play" },
-            track.name()
-        ),
-        format!("play-{id}"),
-        move |s| s.player.play_or_toggle(id, s.backend.as_deref()),
-    )
+    art.opacity(if track.pending_delete { 0.45 } else { 1.0 })
+        .label(format!("{} {}", if playing { "Pause" } else { "Play" }, track.name()))
+        .key(format!("play-{id}")).role("button").focusable(true)
+        .on_press_tx(move |s: &mut State, tx| {
+            let mods = tx.mods();
+            if s.library.mode == Mode::Grid && (mods.ctrl || mods.cmd || mods.shift) {
+                s.library.select_card(id, mods);
+            } else {
+                s.player.play_or_toggle(id, s.backend.as_deref());
+            }
+        }).drag_payload(Item::Track(id))
+        .on_payload_drag_start(move |s: &mut State, _, _| s.library.dragging = Some(Item::Track(id)))
+        .on_payload_drag_end(|s: &mut State, _, _| s.library.dragging = None)
 }
 
 fn track_add(s: &State, track: &Track) -> El {
@@ -557,14 +511,6 @@ fn track_add(s: &State, track: &Track) -> El {
         .size(32.0, 32.0)
         .center()
         .radius(8.0)
-        .border(
-            1.0,
-            if added {
-                ACCENT.alpha(0.6)
-            } else {
-                Color::WHITE.alpha(0.15)
-            },
-        )
         .fill(if added {
             ACCENT.alpha(0.16)
         } else {
@@ -660,6 +606,7 @@ fn table(s: &State, k: &Kit) -> El {
     style.header_text = MUTED;
     style.rule = Color::TRANSPARENT;
     style.selected = ACCENT.alpha(0.16);
+    let ordered = matches!(s.library.collection, Collection::Playlist(_));
     let mut table = Table::new(
         |s: &State| &s.library.table,
         |s: &mut State| &mut s.library.table,
@@ -671,8 +618,11 @@ fn table(s: &State, k: &Kit) -> El {
     .cursor_outline(false)
     .virtual_overscan(0.5, 0.25)
     .scroll_bar_styled(library_scrollbar(k))
-    .scroll_wide(true)
-    .column(
+    .scroll_wide(true);
+    if ordered {
+        table = table.column(TableColumn::new("order", "#").width(46.0).align(Align::End).sortable().resizable(false));
+    }
+    table = table.column(
         TableColumn::new("play", " ")
             .width(if compact { 48.0 } else { 64.0 })
             .resizable(false),
@@ -743,11 +693,18 @@ fn table(s: &State, k: &Kit) -> El {
                 .sortable()
                 .resizable(false),
         )
-        .column(TableColumn::new("add", " ").width(126.0).resizable(false))
+        .column(TableColumn::new("add", " ").width(48.0).resizable(false))
         .cell(move |s: &State, i, column| {
             let track = track_at(s, i);
             let facts = s.facts.get(&track.id);
             match column {
+                "order" => {
+                    let Collection::Playlist(id) = s.library.collection else { return Cell::text("") };
+                    let number = s.data.as_ref().and_then(|d| d.playlists.iter().find(|p| p.id == id))
+                        .and_then(|p| p.track_ids.iter().position(|t| *t == track.id))
+                        .map_or_else(String::new, |n| (n + 1).to_string());
+                    Cell::el(text(number).font(TextStyle::new(12.0, 550.0).features("'tnum' 1")).color(MUTED))
+                }
                 "play" => Cell::el(track_play(
                     s,
                     track,
@@ -766,26 +723,26 @@ fn table(s: &State, k: &Kit) -> El {
                     if compact {
                         Cell::el(
                             row()
-                                .min_w(0.0)
+                                .grow(1.0).min_w(0.0)
                                 .center_y()
                                 .gap(12.0)
                                 .child(title)
                                 .children(artist),
                         )
                     } else {
-                        Cell::el(col().min_w(0.0).gap(2.0).child(title).children(artist))
+                        Cell::el(col().grow(1.0).min_w(0.0).gap(2.0).child(title).children(artist))
                     }
                 }
                 "shape" => match s.overviews.get(&track.id).cloned() {
                     Some(rgb) => Cell::el(
-                        el().w(136.0)
+                        el().w_full()
                             .h(26.0)
                             .radius(3.0)
                             .clip_rounded(3.0)
                             .child(kit::waveform_canvas(rgb, None, false).w_full().h_full()),
                     ),
                     None => Cell::el(
-                        el().w(136.0)
+                        el().w_full()
                             .h(2.0)
                             .radius(2.0)
                             .fill(CONTROL),
@@ -829,7 +786,15 @@ fn table(s: &State, k: &Kit) -> El {
                 _ => Cell::el(track_add(s, track)),
             }
         })
-        .on_sort(|s: &mut State, _, _, _| s.refresh_rows())
+        .row(|s, i, row| {
+            let track = track_at(s, i);
+            draggable(s, row, Item::Track(track.id), track.name())
+        })
+        .on_select(|s, _, _| s.library.grid_selection.clear())
+        .on_sort(|s: &mut State, column, _, _| {
+            if column == "order" { s.library.table.set_sort("order", SortDir::Ascending); }
+            s.refresh_rows();
+        })
         .on_open(|s: &mut State, id, _| {
             if let Ok(id) = id.parse() {
                 s.player.play(id, s.backend.as_deref());
@@ -844,7 +809,7 @@ fn table(s: &State, k: &Kit) -> El {
         )
         .child(
             row()
-                .absolute(if compact { 48.0 } else { 64.0 }, 0.0)
+                .absolute((if compact { 48.0 } else { 64.0 }) + if ordered { 46.0 } else { 0.0 }, 0.0)
                 .h(40.0)
                 .px(8.0)
                 .gap(16.0)
@@ -924,13 +889,8 @@ fn grid(s: &State) -> El {
                             let track = track_at(s, i);
                             let id = track.id;
                             let facts = s.facts.get(&id);
-                            let selected = s
-                                .library
-                                .table
-                                .selected()
-                                .any(|value| value == s.library.rows[i].1);
-                            items = items.child(clickable(
-                                col()
+                            let selected = s.library.is_selected(&s.library.rows[i].1);
+                            let card = col()
                                     .w(176.0)
                                     .gap(5.0)
                                     .radius(6.0)
@@ -967,14 +927,10 @@ fn grid(s: &State) -> El {
                                                     .font(TextStyle::new(13.0, 500.0))
                                                     .color(MUTED),
                                             ),
-                                    ),
-                                track.name(),
-                                format!("grid-track-{id}"),
-                                move |s| {
-                                    s.library.table.clear_selection();
-                                    s.library.table.select(id.to_string());
-                                },
-                            ));
+                                    )
+                                    .key(format!("grid-track-{id}")).label(track.name()).role("button").focusable(true)
+                                    .on_press_tx(move |s: &mut State, tx| s.library.select_card(id, tx.mods()));
+                            items = items.child(draggable(s, card, Item::Track(id), track.name()));
                         }
                         items
                     },
@@ -1001,6 +957,14 @@ fn rail_item(
             _ => MUTED,
         }
     };
+    let hint = s.library.drop_mark.and_then(|(item, mark)| match item {
+        Item::Playlist(id) if dest == Collection::Playlist(id) => match mark {
+            Mark::Move => Some("Move"),
+            Mark::Copy => Some("Copy"),
+            _ => None,
+        },
+        _ => None,
+    });
     k.interactive(clickable(
         row()
             .h(36.0)
@@ -1010,11 +974,6 @@ fn rail_item(
             .center_y()
             .radius(8.0)
             .fill(if active { CONTROL } else { Color::TRANSPARENT })
-            .border_gradient(
-                if active { 1.0 } else { 0.0 },
-                HIGHLIGHT,
-                Color::TRANSPARENT,
-            )
             .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
             .child(
                 text(label)
@@ -1024,17 +983,23 @@ fn rail_item(
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .children((count > 0 || dest == Collection::All).then(|| {
-                text(count.to_string())
+            .children((hint.is_some() || count > 0 || dest == Collection::All).then(|| {
+                text(hint.map_or_else(|| count.to_string(), str::to_owned))
                     .font(TextStyle::new(12.0, 600.0).features("'tnum' 1"))
-                    .color(color)
+                    .color(if hint.is_some() { ACCENT } else { color })
             })),
         label,
         key,
         move |s| {
             s.library.collection = dest;
+            s.library.rename = None;
+            if matches!(dest, Collection::Playlist(_)) {
+                s.library.table.set_sort("order", SortDir::Ascending);
+            } else if s.library.table.sort().is_some_and(|(k, _)| k == "order") {
+                s.library.table.set_sort("artist", SortDir::Ascending);
+            }
             s.library.picker = None;
-            s.library.table.clear_selection();
+            s.library.clear_selection();
             s.refresh_rows();
         },
     ))
@@ -1045,6 +1010,57 @@ fn library_scrollbar(k: &Kit) -> ScrollBarStyle {
         .always_visible()
         .webkit_parts(12.0, 3.0, 0.0)
         .thumb(rune::oklch(0.415, 0.004, 100.0))
+}
+
+fn playlist_search(s: &State, k: &Kit, data: &LibraryState, picking: bool) -> El {
+    let field = if picking { &s.library.destination } else { &s.library.playlist_query };
+    let name = field.text.trim().to_owned();
+    let mut search = col().gap(6.0).child(row().gap(4.0).center_y().child(
+        TextInput::new(field).label("Find or create a playlist").placeholder("Find or create playlist")
+            .width(None).height(32.0).read_only(s.library.busy)
+            .on_edit(move |s: &mut State| if picking { &mut s.library.destination } else { &mut s.library.playlist_query })
+            .build(k).grow(1.0).min_w(0.0).key(if picking { "destination-search" } else { "playlist-search" }),
+    ).children((!field.text.is_empty()).then(|| clickable(
+        el().size(24.0,24.0).center().child(kit::icon("x",14.0,SECONDARY)),
+        "Clear search", if picking { "clear-destination" } else { "clear-playlist-search" }, move |s| {
+            if picking { s.library.destination = TextEdit::default(); }
+            else { s.library.playlist_query = TextEdit::default(); }
+        },
+    ))));
+    if !name.is_empty() && !data.playlists.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
+        search = search.child(clickable(
+            row().center_y().h(30.0).gap(6.0).px(6.0).radius(6.0).hover_fill(CONTROL)
+                .child(kit::icon("plus", 14.0, ACCENT))
+                .child(text(format!("Create “{name}”")).font(k.ty.text_small).color(INK).truncate()),
+            "Create playlist", if picking { "create-destination" } else { "create-playlist" },
+            move |s| {
+                if s.library.busy { return; }
+                s.library.busy = true;
+                let name = name.clone();
+                s.request(move |db| Ok((db.create_playlist(&name)?, db.state()?)), move |s, result| {
+                    s.library.busy = false;
+                    match result {
+                        Ok((id, data)) => {
+                            if picking {
+                                s.library.targets.insert(id);
+                            } else {
+                                s.library.collection = Collection::Playlist(id);
+                                s.library.rename = None;
+                                s.library.table.set_sort("order", SortDir::Ascending);
+                                s.library.picker = None;
+                                s.library.clear_selection();
+                                s.library.search = TextEdit::default();
+                                s.library.filters = Filters::default();
+                            }
+                            s.install(data);
+                        }
+                        Err(err) => s.notice = Some(err),
+                    }
+                });
+            },
+        ));
+    }
+    search
 }
 
 fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
@@ -1061,8 +1077,7 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
         .pr(22.0)
         .pt(12.0)
         .pb(24.0)
-        .gap(2.0)
-        .child(group("Collections"));
+        .gap(2.0);
     for (dest, key, icon, title, count) in [
         (
             Collection::All,
@@ -1095,13 +1110,15 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     ] {
         nav = nav.child(rail_item(s, k, dest, key, icon, title, count));
     }
-    nav = nav.child(group("Playlists").mt(18.0));
+    let query = s.library.playlist_query.text.trim().to_lowercase();
+    nav = nav.child(group("Playlists").mt(12.0))
+        .child(playlist_search(s, k, data, false).mb(6.0));
     for p in data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::Playlist)
+        .filter(|p| p.kind == PlaylistKind::Playlist && p.name.to_lowercase().contains(&query))
     {
-        nav = nav.child(rail_item(
+        let item = rail_item(
             s,
             k,
             Collection::Playlist(p.id),
@@ -1109,12 +1126,13 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
             if p.is_manual { "star" } else { "playlist" },
             &p.name,
             p.count,
-        ));
+        ).help("Drop tracks to copy. Hold Shift to move from another playlist.");
+        nav = nav.child(draggable(s, item, Item::Playlist(p.id), &p.name));
     }
     let smarts: Vec<_> = data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::Smart)
+        .filter(|p| p.kind == PlaylistKind::Smart && p.name.to_lowercase().contains(&query))
         .collect();
     if !smarts.is_empty() {
         nav = nav.child(group("Smart lists").mt(18.0));
@@ -1133,11 +1151,11 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     let histories: Vec<_> = data
         .playlists
         .iter()
-        .filter(|p| p.kind == PlaylistKind::History && p.count > 0)
+        .filter(|p| p.kind == PlaylistKind::History && p.count > 0 && p.name.to_lowercase().contains(&query))
         .collect();
     if !histories.is_empty() {
         nav = nav.child(group("History").mt(18.0));
-        for p in histories.into_iter().take(12) {
+        for p in histories {
             nav = nav.child(rail_item(
                 s,
                 k,
@@ -1151,7 +1169,6 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
     }
     col()
         .key("playlist-sidebar")
-        .w(260.0)
         .min_h(0.0)
         .fill(SURFACE)
         .border_sides([0.0, 1.0, 0.0, 0.0], LINE)
@@ -1161,21 +1178,32 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
 }
 
 fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
-    let mut items = col().gap(4.0);
-    for p in &data.playlists {
-        if mode == Picker::Move && s.library.collection == Collection::Playlist(p.id) {
+    let query = s.library.destination.text.trim().to_lowercase();
+    let selected: HashSet<_> = s.library.selected().into_iter().collect();
+    let tracks: Vec<_> = data.tracks.iter().filter(|t| selected.contains(&t.id)).collect();
+    let mut items = col().gap(2.0);
+    let mut destinations: Vec<_> = data.playlists.iter().filter(|p| p.kind == PlaylistKind::Playlist).collect();
+    destinations.sort_by_key(|p| std::cmp::Reverse(p.last_added));
+    for p in destinations {
+        let id = p.id;
+        let checked = s.library.targets.contains(&id);
+        if s.library.collection == Collection::Playlist(id) || (!checked && !p.name.to_lowercase().contains(&query)) {
             continue;
         }
-        let id = p.id;
-        let selected = s.library.targets.contains(&id);
-        items = items.child(button(
-            format!("{} {}", if selected { "✓" } else { "□" }, p.name),
-            format!("target-{id}"),
-            k,
-            move |s| {
-                if !s.library.targets.remove(&id) {
-                    s.library.targets.insert(id);
-                }
+        let have = tracks.iter().filter(|t| t.playlists.contains(&id)).count();
+        let detail = if have == 0 && p.count == 1 { "1 track".into() }
+            else if have == 0 { format!("{} tracks", p.count) }
+            else if have == tracks.len() { "Already in playlist".into() }
+            else { format!("{have} of {} already in playlist", tracks.len()) };
+        items = items.child(clickable(
+            row().center_y().h(32.0).px(8.0).gap(10.0).radius(6.0)
+                .fill(if checked { ACCENT.alpha(0.12) } else { Color::TRANSPARENT }).hover_fill(CONTROL)
+                .child(el().size(16.0,16.0).center().radius(4.0).border(1.0, if checked { ACCENT } else { MUTED })
+                    .children(checked.then(|| kit::icon("check", 14.0, ACCENT))))
+                .child(text(&p.name).grow(1.0).truncate().color(INK))
+                .child(text(detail).font(k.ty.text_small).color(SECONDARY)),
+            &p.name, format!("target-{id}"), move |s| {
+                if !s.library.targets.remove(&id) { s.library.targets.insert(id); }
             },
         ));
     }
@@ -1184,30 +1212,38 @@ fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
         Picker::Copy => "Copy",
         Picker::Move => "Move",
     };
+    let label = match s.library.targets.len() {
+        0 => action.into(),
+        1 => format!("{action} to 1 playlist"),
+        n => format!("{action} to {n} playlists"),
+    };
     col()
         .key("playlist-picker")
+        .mx(24.0).mb(12.0).radius(8.0)
         .fill(RAISED)
         .padding(12.0)
         .gap(8.0)
-        .child(text(format!("{action} to playlist")).color(INK))
-        .child(col().h(152.0).scroll(ScrollSpec::default()).child(items))
+        .child(playlist_search(s, k, data, true))
+        .child(col().max_h(152.0).scroll(ScrollSpec::default()).child(items))
         .child(
             row()
                 .gap(8.0)
                 .child(button("Cancel", "cancel-picker", k, |s| {
                     s.library.picker = None
                 }))
-                .child(button(action, "apply-playlist-picker", k, apply_picker)),
+                .child(button(label, "apply-playlist-picker", k, apply_picker)
+                    .disabled(s.library.targets.is_empty() || s.library.busy)),
         )
 }
 
 fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &mut Vec<El>) -> El {
     let mut tools = row()
         .key("library-tools-row")
-        .px(24.0)
-        .pb(16.0)
+        .min_h(36.0)
+        .flex_wrap()
         .center_y()
         .gap(8.0);
+    let mut filters = None;
     if selected.is_empty() {
         let search = TextInput::new(&s.library.search)
             .placeholder("Search")
@@ -1232,9 +1268,8 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             .min_w(0.0);
         tools = tools.child(
             row()
-                .w(200.0)
-                .min_w(120.0)
-                .shrink()
+                .grow(1.0)
+                .min_w(150.0)
                 .h(36.0)
                 .center_y()
                 .gap(8.0)
@@ -1282,7 +1317,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             })
             .count();
         let f = &s.library.filters;
-        let mut pills = row().gap(6.0).center_y().mx(4.0);
+        let mut pills = row().gap(6.0).center_y().flex_wrap();
         let mut pill_specs: Vec<(&str, &str, usize, bool, fn(&mut Filters))> = vec![
             (
                 "Duplicates",
@@ -1380,6 +1415,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             ));
         }
         let options = SORTS.map(|(_, label, _)| label);
+        let options = if matches!(s.library.collection, Collection::Playlist(_)) { &options[..] } else { &options[1..] };
         let (column, dir) = s
             .library
             .table
@@ -1394,9 +1430,9 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             Some(true) => QUALITY[1],
             Some(false) => QUALITY[2],
         };
-        tools = tools
-            .child(pills)
-            .child(
+        let active = f.duplicates || f.shared || f.staged || f.headroom || f.unanalyzed || f.no_loudness || f.quality.is_some();
+        if s.library.filters_open {
+            filters = Some(pills.child(
                 Select::new("filter-quality", &QUALITY)
                     .current(Some(quality))
                     .label("Quality")
@@ -1419,16 +1455,24 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .h(30.0)
                     .fill(RAISED)
                     .border(1.0, LINE),
-            )
+            ));
+        }
+        tools = tools
+            .child(clickable(
+                row().h(36.0).px(12.0).gap(8.0).center_y().radius(8.0)
+                    .fill(if active { ACCENT.alpha(0.16) } else { RAISED })
+                    .hover_fill(CONTROL)
+                    .child(text("Filters").font(TextStyle::new(13.0, 550.0)).color(if active { ACCENT } else { INK }))
+                    .child(kit::icon(if s.library.filters_open { "collapse" } else { "chevronRight" }, 14.0, SECONDARY)),
+                "Show or hide filters",
+                "library-filters",
+                |s| {
+                    s.library.filters_open = !s.library.filters_open;
+                    s.library.quality_open = false;
+                },
+            ))
             .children(
-                (f.duplicates
-                    || f.shared
-                    || f.staged
-                    || f.headroom
-                    || f.unanalyzed
-                    || f.no_loudness
-                    || f.quality.is_some())
-                .then(|| {
+                active.then(|| {
                     clickable(
                         row()
                             .h(30.0)
@@ -1445,13 +1489,12 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     )
                 }),
             )
-            .child(el().grow(1.0))
             .child(
-                Select::new("library-sort", &options)
+                Select::new("library-sort", options)
                     .current(Some(sort))
                     .label("Sort by")
                     .appearance(SelectAppearance::Field)
-                    .width(114.0)
+                    .width(136.0)
                     .open(s.library.sort_open)
                     .step_closed(true)
                     .on_toggle(|s: &mut State| s.library.sort_open = !s.library.sort_open)
@@ -1466,11 +1509,11 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         s.library.sort_open = false;
                     })
                     .build(k, layer)
-                    .h(30.0)
+                    .h(36.0)
                     .fill(RAISED)
                     .border(1.0, LINE),
             )
-            .child(clickable(
+            .children((column != "order").then(|| clickable(
                 el().size(28.0, 28.0)
                     .center()
                     .child(kit::icon("chevronDown", 16.0, MUTED).rotate(
@@ -1502,78 +1545,38 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     );
                     s.refresh_rows();
                 },
-            ));
+            )));
     } else {
         tools = tools
             .child(text(format!("{} selected", selected.len())).color(MUTED))
-            .child(button("Add to playlist…", "add-to-playlist", k, |s| {
-                s.library.pick(Picker::Add)
-            }));
-        if let Collection::Playlist(playlist) = s.library.collection {
-            let remove_ids = selected.clone();
+            .child(button("Add to set", "set-selected", k, |s| set::add_tracks(s, s.library.selected()))
+                .disabled(!set::can_switch(s)));
+        if editable(s).is_some() {
             tools = tools
-                .child(button("Copy to playlist…", "copy-to-playlist", k, |s| {
-                    s.library.pick(Picker::Copy)
-                }))
-                .child(button("Move to playlist…", "move-to-playlist", k, |s| {
-                    s.library.pick(Picker::Move)
-                }))
-                .child(button("Remove", "remove-from-playlist", k, move |s| {
-                    membership(
-                        s,
-                        vec![Membership {
-                            ids: remove_ids.clone(),
-                            playlist,
-                            add: false,
-                        }],
-                        false,
-                    );
-                }));
+                .child(button("Copy to…", "copy-to-playlist", k, |s| s.library.pick(Picker::Copy)))
+                .child(button("Move to…", "move-to-playlist", k, |s| s.library.pick(Picker::Move)));
+        } else {
+            tools = tools.child(button("Add to playlist…", "add-to-playlist", k, |s| s.library.pick(Picker::Add)));
         }
-        let queue_ids = selected.clone();
-        tools = tools.child(button("Add to queue", "queue-selected", k, move |s| {
-            s.player.enqueue(&queue_ids);
-        }));
-        let missing_selected_loudness = selected.iter().any(|id| {
-            s.facts
-                .get(id)
-                .and_then(|f| f.loudness)
-                .and_then(|l| l.integrated_lufs)
-                .is_none()
-        });
-        if missing_selected_loudness {
-            let ids = selected.clone();
-            tools = tools.child(button(
-                "Measure auto-gain",
-                "measure-selected-loudness",
-                k,
-                move |s| s.enqueue_loudness(&ids),
-            ));
-        }
-        let analyze_ids = selected.clone();
-        tools = tools.child(button("Analyze", "analyze-selected", k, move |s| {
-            s.enqueue_analysis(&analyze_ids)
-        }));
-        let restore = s.library.collection == Collection::Pending;
-        tools = tools.child(button(
-            if restore { "Restore" } else { "Delete" },
-            "stage-delete",
-            k,
-            move |s| stage(s, restore),
-        ));
+        tools = tools
+            .child(button("Add to queue", "queue-selected", k, |s| s.player.enqueue(&s.library.selected())))
+            .child(organize::actions(s, k, layer, &selected));
         tools = tools.child(button("Clear", "clear-selection", k, |s| {
-            s.library.table.clear_selection()
+            s.library.picker = None;
+            s.library.clear_selection()
         }));
     }
-    if !s.library.undo.is_empty() {
+    if s.library.busy {
+        tools = tools.child(el().grow(1.0)).child(text("Saving…").color(MUTED));
+    } else if !s.library.undo.is_empty() {
         tools = tools
             .child(el().grow(1.0))
             .child(button("Undo", "undo-membership", k, undo));
     }
-    tools
+    col().px(24.0).pb(12.0).gap(12.0).child(tools).children(filters)
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     let data = s.data.as_ref().expect("library loaded");
     let (title, total) = match s.library.collection {
         Collection::All => ("All tracks", data.counts.tracks),
@@ -1593,7 +1596,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .iter()
         .filter_map(|(i, _)| data.tracks[*i].duration)
         .sum::<f64>();
-    let count = if shown == total {
+    let count = if shown == 1 && total == 1 {
+        "1 track".into()
+    } else if shown == total {
         format!("{total} tracks")
     } else {
         format!("{shown} of {total} tracks")
@@ -1620,18 +1625,13 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         modes = modes.child(clickable(
             row()
                 .h(30.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
+                .w(36.0)
+                .center()
+                .help(label)
                 .radius(6.0)
-                .fill(if active {
-                    rune::oklch(0.415, 0.004, 100.0)
-                } else {
-                    Color::TRANSPARENT
-                })
+                .fill(if active { CONTROL } else { Color::TRANSPARENT })
                 .border(if active { 1.0 } else { 0.0 }, Color::WHITE.alpha(0.15))
-                .child(kit::icon(icon, 16.0, fg))
-                .child(text(label).font(TextStyle::new(13.0, 550.0)).color(fg)),
+                .child(kit::icon(icon, 16.0, fg)),
             label,
             format!("library-mode-{label}"),
             move |s| s.library.mode = mode,
@@ -1683,6 +1683,31 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         None
     };
+    let name = if let Some(field) = &s.library.rename && editable(s).is_some() {
+        row().center_y().gap(6.0).grow(1.0).min_w(0.0)
+            .child(TextInput::new(field).label("Playlist name").width(None).height(32.0)
+                .on_edit(|s: &mut State| s.library.rename.as_mut().unwrap())
+                .on_submit(|s, _| organize::rename(s)).build(k).key("playlist-name").grow(1.0).min_w(0.0))
+            .child(button("Save", "save-playlist-name", k, organize::rename)
+                .disabled(s.library.busy || field.text.trim().is_empty()))
+            .child(button("Cancel", "cancel-playlist-name", k, |s| s.library.rename = None))
+    } else {
+        row().center_y().gap(8.0).shrink()
+            .child(text(title).font(TextStyle::new(24.0, 650.0)).color(INK).shrink().help(title).truncate())
+            .children(editable(s).map(|_| {
+                let title = title.to_owned();
+                el().size(26.0, 28.0).radius(5.0).center().hover_fill(CONTROL)
+                    .key("rename-playlist").label("Rename playlist").help("Rename playlist").role("button").focusable(true)
+                    .child(kit::icon("edit", 15.0, SECONDARY))
+                    .on_press_tx(move |s: &mut State, tx| {
+                        let mut field = TextEdit::new(&title);
+                        field.anchor = 0;
+                        s.library.rename = Some(field);
+                        tx.focus_when_shown("playlist-name", true);
+                    })
+            }))
+            .child(text(meta).font(TextStyle::new(14.0, 500.0)).color(MUTED))
+    };
     let mut main = col()
         .grow(1.0)
         .min_w(0.0)
@@ -1693,15 +1718,17 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .h(72.0)
                 .center_y()
                 .gap(12.0)
-                .child(
-                    text(title)
-                        .font(rune::TextStyle::new(24.0, 650.0))
-                        .color(INK)
-                        .truncate(),
-                )
-                .child(text(meta).font(TextStyle::new(14.0, 500.0)).color(MUTED))
+                .child(name)
                 .child(el().grow(1.0))
                 .children(loudness_action)
+                .children(match s.library.collection {
+                    Collection::Playlist(id) if total > 0 => Some(
+                        button("Open in Decks", "playlist-decks", k, move |s| {
+                            crate::views::practise::open_playlist(s, id);
+                        }).h(32.0).help("Open the whole playlist without changing the loaded tracks")
+                    ),
+                    _ => None,
+                })
                 .child(modes),
         )
         .child(toolbar(s, k, data, s.library.selected(), layer));
@@ -1725,8 +1752,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     row()
         .key("library")
         .min_h(0.0)
-        .child(rail(s, k, data))
-        .child(main.child(content.grow(1.0).min_h(0.0).ml(16.0).mr(18.0)))
+        .child(rail(s, k, data).w(if width < 1140.0 { 196.0 } else { 260.0 }))
+        .child(main.child(
+            col().grow(1.0).min_h(0.0).px(16.0)
+                .child(content.grow(1.0).min_h(0.0)),
+        ))
 }
 
 pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1741,8 +1771,9 @@ pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    if s.tab == Tab::Library && !tx.text_focused() && s.library.table.selected_len() > 0 {
-        s.library.table.clear_selection();
+    if s.tab == Tab::Library && s.library.rename.take().is_some() { return true; }
+    if s.tab == Tab::Library && !tx.text_focused() && !s.library.selected().is_empty() {
+        s.library.clear_selection();
         return true;
     }
     false
@@ -1753,14 +1784,15 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.modal.is_some()
         || s.agent.open
         || s.library.picker.is_some()
-        || s.library.search.focused
+        || s.library.menu.is_some()
+        || tx.text_focused()
     {
         return false;
     }
     let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
     match &event.key {
         Key::Text(key) if key == "/" && plain => {
-            s.library.table.clear_selection();
+            s.library.clear_selection();
             tx.focus("library-search", true);
         }
         Key::Text(key) if key == " " && plain => {

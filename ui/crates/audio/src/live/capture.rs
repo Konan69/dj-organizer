@@ -98,6 +98,11 @@ impl Capture {
         }
         let mut drain = self.shared.drain.lock().unwrap();
         drain.drain();
+        ensure!(
+            drain.samples.iter().flatten().any(|s| s.abs() * f32::from(i16::MAX) >= 0.5),
+            "No audio reached the master output. Play a track and check the faders."
+        );
+        std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
         write_wav(path, &drain.samples)?;
         Ok(self.seconds())
     }
@@ -178,7 +183,7 @@ fn write_wav(path: &Path, samples: &[[f32; 2]]) -> Result<()> {
         "capture exceeds RIFF size"
     );
     let bytes = samples.len() as u32 * 4;
-    let mut output = BufWriter::new(File::create(path)?);
+    let mut output = BufWriter::new(File::create_new(path)?);
     output.write_all(b"RIFF")?;
     output.write_all(&(36 + bytes).to_le_bytes())?;
     output.write_all(b"WAVEfmt ")?;

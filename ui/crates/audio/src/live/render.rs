@@ -69,10 +69,10 @@ impl LiveMixer {
                 } else {
                     0.0
                 };
-                let echo = render.echo.process(dry, send);
+                let echo = render.echo.process(dry.map(|v| v * params.fader), send);
                 render.progress.peak = render.progress.peak.max(dry[0].abs().max(dry[1].abs()));
                 for ch in 0..2 {
-                    master[ch] += (dry[ch] + echo[ch]) * params.fader;
+                    master[ch] += dry[ch] * params.fader + echo[ch];
                     if CHANNELS == 4 && deck.headphone_cue {
                         cue[ch] += dry[ch];
                     }
@@ -143,14 +143,7 @@ impl RenderDeck {
         deck: &super::LiveDeckSnapshot,
         cross: f32,
     ) -> DeckMix {
-        let [low, mid, high] = deck.eq.map(|value| value * 2.0);
-        let [vocals, drums, bass, other] = deck.stem_mutes;
-        let attenuation = |mute| if mute { 0.15 } else { 1.0 };
-        let eq = [
-            low * attenuation(bass) * if drums { 0.6 } else { 1.0 },
-            mid * attenuation(vocals) * if other { 0.6 } else { 1.0 },
-            high * attenuation(drums) * if other { 0.6 } else { 1.0 },
-        ];
+        let eq = std::array::from_fn(|i| if deck.eq_kills[i] { 0.0 } else { deck.eq[i] * 2.0 });
         if self.track_revision != control.track_revision {
             self.track_revision = control.track_revision;
             self.eq.reset_to(eq);
@@ -166,12 +159,17 @@ impl RenderDeck {
             self.progress.play_revision = control.play_revision;
         }
         self.progress.peak = 0.0;
-        self.echo.set_beat(60.0 / (deck.bpm * deck.rate));
+        if deck.bpm > 0.0 {
+            self.echo.set_beat(60.0 / (deck.bpm * deck.rate));
+        }
         let loop_frames = deck
             .loop_range
             .filter(|_| deck.loop_active)
             .map(|(start, end)| (start * SAMPLE_RATE, end * SAMPLE_RATE));
         let sought = self.progress.position_revision != control.position_revision;
+        if sought || loop_frames.is_none() {
+            self.progress.loop_repeated = false;
+        }
         if sought {
             self.progress.frame = deck.position_sec * SAMPLE_RATE;
             self.progress.position_revision = control.position_revision;
@@ -233,6 +231,7 @@ impl RenderDeck {
             }
             let next = frame + params.rate;
             self.progress.frame = if let Some(range) = params.loop_frames {
+                self.progress.loop_repeated |= next >= range.1;
                 loop_position(next, range)
             } else {
                 if next >= pcm.len() as f64 {

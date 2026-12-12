@@ -38,7 +38,7 @@ impl Average {
 pub fn analyze_attempt_events(
     events: &[AttemptEvent],
     bpm: f64,
-    planned_bars: u8,
+    _planned_bars: u8,
 ) -> AttemptDiagnostics {
     let bar_seconds = 240.0 / bpm;
     let origin = if events.iter().all(|event| event.bar.is_none())
@@ -65,11 +65,11 @@ pub fn analyze_attempt_events(
     let mut decks = [Deck::default(), Deck::default()];
     let mut crossfader = 0.5;
     let mut phase = Average::default();
-    let mut entry = None;
+    let mut entry_bar_offset = None;
     let mut clash_start = None;
     let mut primary_clash: Option<(f64, f64)> = None;
     let mut low_clash_bars = 0.0;
-    let mut end_bar = origin + f64::from(planned_bars);
+    let mut end_bar = origin;
     let mut close_clash = |start: f64, end: f64| {
         let duration = end - start;
         if duration > 0.0 {
@@ -97,6 +97,9 @@ pub fn analyze_attempt_events(
             }
             if matches!(event.kind.as_str(), "beat_phase_ms" | "phase_error_ms") {
                 phase.add(value.abs());
+            }
+            if event.kind == "entry_bar_offset" {
+                entry_bar_offset = Some(value);
             }
             if let 1..=2 = event.deck {
                 let deck = &mut decks[usize::from(event.deck - 1)];
@@ -129,9 +132,6 @@ pub fn analyze_attempt_events(
         }
         if let Some(bar) = group[0].0 {
             end_bar = end_bar.max(bar);
-            if audible[1] {
-                entry.get_or_insert(bar);
-            }
             if audible == [true, true] && decks.iter().all(|deck| deck.low > 0.35) {
                 clash_start.get_or_insert(bar);
             } else if let Some(start) = clash_start.take() {
@@ -144,10 +144,6 @@ pub fn analyze_attempt_events(
     }
 
     let beat_phase_error_ms = phase.value();
-    let entry_bar_offset = entry.map(|bar| {
-        let phrase = origin + 4.0 * ((bar - origin) / 4.0).round().max(0.0);
-        bar - phrase
-    });
     let gain_delta_db = decks[1]
         .gain
         .value()
@@ -159,13 +155,13 @@ pub fn analyze_attempt_events(
             let start = start.floor() + 1.0 - origin;
             let end = end.ceil() - origin;
             (
-                AttemptRating::Clash,
-                format!("Low clash on bars {start}–{end}. Cut Deck 1 Low at bar {start}."),
+                AttemptRating::Unrated,
+                format!("Both LOW controls were up around bars {start}–{end}. Listen for the two kicks."),
             )
         } else if let Some(error) = beat_phase_error_ms.filter(|error| *error > 25.0) {
             (
                 AttemptRating::NeedsWork,
-                format!("Beats drifted by {error:.0} ms. Nudge Deck 2 into time."),
+                format!("Mean beat offset was {error:.0} ms."),
             )
         } else if let Some(offset) = entry_bar_offset.filter(|offset| offset.abs() >= 1.0) {
             let direction = if offset > 0.0 { "late" } else { "early" };
@@ -187,8 +183,8 @@ pub fn analyze_attempt_events(
             )
         } else {
             (
-                AttemptRating::Landed,
-                format!("Clean {planned_bars}-bar swap."),
+                AttemptRating::Unrated,
+                String::new(),
             )
         };
     AttemptDiagnostics {

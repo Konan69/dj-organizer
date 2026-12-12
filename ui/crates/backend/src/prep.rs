@@ -8,7 +8,7 @@ use crate::{Backend, store::Store};
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 
-pub use sets::{Draft, OpenedSet, Registry, SetSummary};
+pub use sets::{Draft, OpenedSet, Registry, Sequence, SetSummary};
 pub use suggestions::{
     Gap, GapKind, NativeScope, Priority, SuggestionModel, SuggestionRequest, TrackFacts,
 };

@@ -18,6 +18,7 @@ mod waveform;
 pub mod decompose;
 pub mod diagnostics;
 pub mod fingerprint;
+pub mod lesson;
 pub mod queue;
 pub mod visual;
 

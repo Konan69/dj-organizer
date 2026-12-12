@@ -2,7 +2,6 @@ use actions::Action;
 use analyze::visual::Score;
 use anyhow::{Context, Result, bail, ensure};
 use backend::{Backend, Id};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -32,7 +31,7 @@ pub(crate) fn active(backend: &Backend) -> Result<String> {
     read(backend, &revision(backend)?)
 }
 
-pub fn studio(backend: &Backend, request: &Action) -> Result<Value> {
+pub fn studio(backend: &Backend, request: &Action, images: &mut Vec<Vec<u8>>) -> Result<Value> {
     let score = |track: Id| {
         let path = backend.audio_path(track).context("Track is missing")?;
         let beats = backend.analysis(track)?.beats;
@@ -87,13 +86,12 @@ pub fn studio(backend: &Backend, request: &Action) -> Result<Value> {
             };
             let mut renderer = Renderer::new(None, &program)?;
             let mut samples = Vec::new();
-            let mut images = Vec::new();
             for &time in seconds {
                 let moment = s.at(time);
                 let mut frame = EMPTY;
                 frame[0] = [448., 252., yaw.unwrap_or(0.).to_radians(), moment.clock[3]];
                 place(&mut frame, 0, &s, moment, 1., [1.; 3], 0.);
-                images.push(STANDARD.encode(renderer.png(&frame)?));
+                images.push(renderer.png(&frame)?);
                 samples.push(moment);
             }
             let id = if program == include_str!("resonance.wgsl") {
@@ -106,7 +104,7 @@ pub fn studio(backend: &Backend, request: &Action) -> Result<Value> {
                 }
                 id
             };
-            Ok(json!({"revision":id,"samples":samples, "images":images}))
+            Ok(json!({"revision":id,"samples":samples}))
         }
         Action::SelectVisual { revision: id } => {
             read(backend, id)?;

@@ -4,7 +4,7 @@ mod ui;
 use std::path::PathBuf;
 
 use backend::prep::{
-    Draft, Gap, GapKind, OpenedSet, Point as MixPoint, Preset, Priority, Rehearsal,
+    Draft, Gap, GapKind, OpenedSet, Point as MixPoint, Preset, Priority, Rehearsal, Sequence,
     SetSummary as Summary, SuggestionRequest, TrackFacts, Transition,
 };
 use backend::{Backend, Id, Track};
@@ -37,6 +37,10 @@ pub(crate) struct SetState {
     notes: TextEdit,
     overlay: Option<Overlay>,
     field: TextEdit,
+    sequence_name: TextEdit,
+    range: [usize; 2],
+    range_menu: Option<usize>,
+    flow_width: f32,
     mix_choices: [Option<Vec<MixPoint>>; 2],
     gap_list: Vec<Gap>,
     candidates: Vec<TrackFacts>,
@@ -50,6 +54,7 @@ pub(crate) struct SetState {
 enum Overlay {
     Tracks,
     Track(Id),
+    Sequence(Option<usize>),
     Transition(Id, Id),
     Export(Export),
 }
@@ -182,25 +187,34 @@ fn install(s: &mut State, draft: Draft) {
     s.set.save_failed = false;
 }
 
-fn refresh_checks(s: &mut State, refresh_facts: bool) {
+pub(super) fn refresh_checks(s: &mut State, refresh_facts: bool) {
     let Some(draft) = &s.set.draft else { return };
     let set_id = draft.set_id.clone();
+    let pending = draft.track_ids.iter().copied()
+        .filter(|id| s.tab == crate::Tab::Set && !s.studio.analyses.contains_key(id))
+        .collect::<Vec<_>>();
     s.request(
         move |backend| {
             let facts = refresh_facts
                 .then(|| backend.suggestion_model())
                 .transpose()?;
             let gaps = backend.gaps(Some(&set_id))?;
-            Ok((facts, gaps))
+            let analyses = pending.into_iter().filter_map(|id| {
+                backend.analysis(id).ok().map(|a| (id, std::sync::Arc::new(a)))
+            }).collect::<Vec<_>>();
+            Ok((facts, gaps, analyses))
         },
         |s, result| match result {
-            Ok((facts, gaps)) => {
+            Ok((facts, gaps, analyses)) => {
                 if let Some(facts) = facts {
                     s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
                     s.refresh_rows();
                     refresh_suggestions(s);
                 }
                 s.set.gap_list = gaps;
+                if !analyses.is_empty() {
+                    std::sync::Arc::make_mut(&mut s.studio.analyses).extend(analyses);
+                }
             }
             Err(error) => s.notice = Some(error),
         },
@@ -310,6 +324,20 @@ fn move_track(s: &mut State, id: Id, to: usize) {
 
 pub(crate) fn add_track(s: &mut State, track: Id) {
     insert_track(s, track, false);
+}
+
+pub(crate) fn add_tracks(s: &mut State, ids: Vec<Id>) {
+    if !can_switch(s) { return; }
+    let Some(draft) = draft(s) else { return };
+    let fresh: Vec<_> = ids.into_iter().filter(|id| !draft.track_ids.contains(id)).collect();
+    if fresh.is_empty() {
+        s.notice = Some(format!("Already in {}", draft.name));
+    } else if fresh.len() + draft.track_ids.len() > 500 {
+        s.notice = Some("Select fewer tracks. Sets hold up to 500.".into());
+    } else {
+        s.notice = Some(format!("Added {} to {}", fresh.len(), draft.name));
+        edit(s, |draft| draft.track_ids.extend(fresh));
+    }
 }
 
 pub(crate) fn contains_track(s: &State, track: Id) -> bool {

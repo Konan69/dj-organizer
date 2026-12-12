@@ -123,3 +123,7 @@ CREATE TABLE IF NOT EXISTS curves(
   kind TEXT NOT NULL CHECK(kind IN ('waveform','low','mid','high','energy')),
   rate REAL, data BLOB NOT NULL,
   PRIMARY KEY(track_id, source, kind)) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS lessons(
+  id TEXT PRIMARY KEY, video_id TEXT REFERENCES learn_videos(video_id) ON DELETE CASCADE,
+  payload TEXT NOT NULL, updated INTEGER NOT NULL);

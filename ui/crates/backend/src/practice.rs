@@ -87,6 +87,7 @@ pub struct Attempt {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewAttempt {
+    pub started_at: Option<i64>,
     pub set_id: Option<String>,
     pub from_track_id: Option<TrackId>,
     pub to_track_id: Option<TrackId>,
@@ -183,7 +184,7 @@ impl Backend {
                 input.from_track_id,
                 input.to_track_id,
                 input.mode.as_str(),
-                now(),
+                input.started_at.unwrap_or_else(now),
                 input.notes
             ],
             read_attempt,

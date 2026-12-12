@@ -75,21 +75,18 @@ impl Headroom {
         }
         let action = serde_json::from_value::<Action>(Value::Object(arguments))
             .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
-        let rehearsal = matches!(action, Action::RehearseVisual { .. });
         Ok(match self.dispatcher.dispatch(action) {
-            Ok(mut outcome) if rehearsal => {
-                let frames = outcome.data.as_object_mut().and_then(|data| data.remove("images"));
+            Ok(outcome) => {
                 let mut result = CallToolResult::structured(json!(outcome));
-                if let Some(Value::Array(images)) = frames {
-                    for image in images {
-                        if let Value::String(png) = image {
-                            result.content.push(ContentBlock::image(png, "image/png"));
-                        }
-                    }
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                for image in outcome.visual_frames {
+                    result.content.push(ContentBlock::image(STANDARD.encode(image), "image/png"));
+                }
+                if let Some(frames) = outcome.video_frames {
+                    result.content.push(ContentBlock::image(STANDARD.encode(frames), "image/jpeg"));
                 }
                 result
             }
-            Ok(outcome) => CallToolResult::structured(json!(outcome)),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         })
     }

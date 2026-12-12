@@ -44,6 +44,7 @@ pub struct LiveDeckSnapshot {
     pub loop_range: Option<(f64, f64)>,
     pub loop_bars: u8,
     pub loop_active: bool,
+    pub loop_repeated: bool,
     pub sync_enabled: bool,
     pub is_master: bool,
     pub eq: [f32; 3],
@@ -52,7 +53,8 @@ pub struct LiveDeckSnapshot {
     pub trim: f32,
     pub headphone_cue: bool,
     pub echo_send: bool,
-    pub stem_mutes: [bool; 4],
+    pub eq_kills: [bool; 3],
+    pub hot_cues: [Option<f64>; 8],
     pub peak_level: f32,
 }
 
@@ -63,13 +65,14 @@ impl Default for LiveDeckSnapshot {
             playing: false,
             position_sec: 0.0,
             duration_sec: 0.0,
-            bpm: 128.0,
+            bpm: 0.0,
             rate: 1.0,
             pitch_percent: 0.0,
             cue_sec: 0.0,
             loop_range: None,
             loop_bars: 8,
             loop_active: false,
+            loop_repeated: false,
             sync_enabled: false,
             is_master: false,
             eq: [0.5, 0.5, 0.5],
@@ -78,7 +81,8 @@ impl Default for LiveDeckSnapshot {
             trim: 0.5,
             headphone_cue: false,
             echo_send: false,
-            stem_mutes: [false; 4],
+            eq_kills: [false; 3],
+            hot_cues: [None; 8],
             peak_level: 0.0,
         }
     }
@@ -133,6 +137,7 @@ struct Progress {
     playing: bool,
     play_revision: u64,
     peak: f32,
+    loop_repeated: bool,
 }
 
 #[derive(Clone)]
@@ -145,7 +150,6 @@ struct DeckControl {
     play_revision: u64,
     pitch: f32,
     held: bool,
-    hot_cues: [Option<f64>; 8],
     loop_in: Option<f64>,
     shot: Option<(f64, f64)>,
     shot_revision: u64,
@@ -162,7 +166,6 @@ impl Default for DeckControl {
             play_revision: 0,
             pitch: 0.0,
             held: false,
-            hot_cues: [None; 8],
             loop_in: None,
             shot: None,
             shot_revision: 0,
@@ -215,11 +218,13 @@ impl LiveDeckEngine {
 
     pub fn load_deck(&mut self, deck: Deck, track: LiveTrackLoad) -> Result<()> {
         let pcm = decode_pcm(&track.path)?;
+        anyhow::ensure!(!pcm.is_empty(), "The file contains no audio frames");
+        anyhow::ensure!(track.cue_sec < pcm.len() as f64 / SAMPLE_RATE, "Cue is past the end of the track");
         self.install(
             deck,
             track.track_id,
             pcm,
-            track.bpm.unwrap_or(128.0),
+            track.bpm.unwrap_or_default(),
             track.cue_sec,
             track.gain_linear,
         );
@@ -247,7 +252,7 @@ impl LiveDeckEngine {
         state.bpm = if bpm.is_finite() && bpm > 0.0 {
             bpm
         } else {
-            128.0
+            0.0
         };
         state.cue_sec = cue.clamp(0.0, state.duration_sec);
         state.position_sec = state.cue_sec;
@@ -261,15 +266,31 @@ impl LiveDeckEngine {
         control.position_revision += 1;
         control.play_revision += 1;
         control.shot_revision += 1;
-        control.hot_cues = [None; 8];
+        state.hot_cues = [None; 8];
         control.loop_in = None;
         control.shot = None;
         self.publish();
     }
 
+    pub fn apply_analysis(&mut self, deck: Deck, bpm: Option<f64>, cues: &[backend::analysis::Cue]) {
+        let state = &mut self.controls.snapshot.decks[deck.index()];
+        if let Some(bpm) = bpm.filter(|b| b.is_finite() && *b > 0.0) {
+            state.bpm = bpm;
+        }
+        for cue in cues {
+            if cue.kind == backend::analysis::CueKind::Hot
+                && let Some(index @ 1..=8) = cue.index
+                && (0.0..state.duration_sec).contains(&cue.time)
+            {
+                state.hot_cues[usize::from(index - 1)].get_or_insert(cue.time);
+            }
+        }
+        self.publish();
+    }
+
     pub fn set_playing(&mut self, deck: Deck, playing: bool) {
         let i = deck.index();
-        self.controls.snapshot.decks[i].playing = playing;
+        self.controls.snapshot.decks[i].playing = playing && !self.controls.decks[i].pcm.is_empty();
         self.controls.decks[i].play_revision += 1;
         self.publish();
     }
@@ -320,6 +341,7 @@ impl LiveDeckEngine {
 
     pub fn jump_bars(&mut self, deck: Deck, bars: i32) {
         let state = self.deck_state(deck);
+        if state.bpm <= 0.0 { return; }
         self.seek(
             deck,
             state.position_sec + f64::from(bars) * 4.0 * 60.0 / state.bpm,
@@ -331,7 +353,7 @@ impl LiveDeckEngine {
         let current = self.deck_state(deck);
         let bars = bars.max(1);
         self.controls.snapshot.decks[i].loop_bars = bars;
-        if active {
+        if active && current.bpm > 0.0 {
             let start = current
                 .loop_range
                 .filter(|_| current.loop_active)
@@ -393,18 +415,20 @@ impl LiveDeckEngine {
     pub fn set_sync(&mut self, deck: Deck, enabled: bool) {
         let i = deck.index();
         let decks = &mut self.controls.snapshot.decks;
+        let enabled = enabled && decks.iter().all(|d| d.bpm > 0.0);
         decks[i].sync_enabled = enabled;
         if enabled && decks[i].is_master && decks[1 - i].track_id.is_some() {
+            decks[1 - i].sync_enabled = false;
             decks[i].is_master = false;
             decks[1 - i].is_master = true;
         }
         self.publish();
     }
 
-    pub fn set_stem_mute(&mut self, deck: Deck, stem: usize, muted: bool) {
+    pub fn set_eq_kill(&mut self, deck: Deck, band: usize, muted: bool) {
         if let Some(slot) = self.controls.snapshot.decks[deck.index()]
-            .stem_mutes
-            .get_mut(stem)
+            .eq_kills
+            .get_mut(band)
         {
             *slot = muted;
             self.publish();
@@ -443,7 +467,7 @@ impl LiveDeckEngine {
             } => {
                 let on = !self.deck_state(deck).sync_enabled;
                 self.set_sync(deck, on);
-                Some(Flx4Led::BeatSync { deck, on })
+                Some(Flx4Led::BeatSync { deck, on: self.deck_state(deck).sync_enabled })
             }
             HeadphoneCue {
                 deck,
@@ -610,6 +634,9 @@ impl LiveDeckEngine {
         let i = deck.index();
         let slot = usize::from(index);
         let state = self.deck_state(deck);
+        if state.bpm <= 0.0 && mode != PadMode::HotCue {
+            return Vec::new();
+        }
         let beat = 60.0 / state.bpm;
         let mut leds = Vec::new();
         let on = match mode {
@@ -617,12 +644,12 @@ impl LiveDeckEngine {
                 if !pressed || state.track_id.is_none() {
                     return leds;
                 }
-                if let Some(cue) = self.controls.decks[i].hot_cues[slot] {
+                if let Some(cue) = state.hot_cues[slot] {
                     self.seek(deck, cue);
                     self.set_playing(deck, true);
                     leds.push(Flx4Led::Play { deck, on: true });
                 } else {
-                    self.controls.decks[i].hot_cues[slot] = Some(state.position_sec);
+                    self.controls.snapshot.decks[i].hot_cues[slot] = Some(state.position_sec);
                 }
                 true
             }
@@ -644,7 +671,7 @@ impl LiveDeckEngine {
                 if pressed && state.track_id.is_some() {
                     let control = &mut self.controls.decks[i];
                     let start =
-                        control.hot_cues[slot].unwrap_or(state.cue_sec + f64::from(index) * beat);
+                        state.hot_cues[slot].unwrap_or(state.cue_sec + f64::from(index) * beat);
                     let end = (start + beat).min(state.duration_sec);
                     if start >= end {
                         return leds;
@@ -681,6 +708,9 @@ impl LiveDeckEngine {
             .decks
             .each_ref()
             .map(|deck| 1.0 + f64::from(deck.pitch) / 100.0);
+        if decks.iter().any(|d| d.bpm <= 0.0) {
+            decks[follower].sync_enabled = false;
+        }
         decks[lead].rate = rates[lead];
         decks[follower].rate = if decks[follower].sync_enabled {
             decks[lead].bpm * rates[lead] / decks[follower].bpm
@@ -704,6 +734,7 @@ impl LiveDeckEngine {
         if control.position_revision == progress.position_revision {
             deck.position_sec = progress.frame / SAMPLE_RATE;
             deck.peak_level = progress.peak;
+            deck.loop_repeated = deck.loop_active && progress.loop_repeated;
         }
         if control.play_revision == progress.play_revision {
             deck.playing = progress.playing;
@@ -717,6 +748,14 @@ impl LiveDeckEngine {
 
     pub fn stop_capture_to_wav(&mut self, path: &Path) -> Result<f64> {
         self.capture.stop_to_wav(path)
+    }
+
+    pub fn beat_fx(&self) -> Option<f32> {
+        self.controls.beat_fx.then_some(self.controls.beat_fx_level)
+    }
+
+    pub fn deck_pcm(&self, deck: Deck) -> Arc<Vec<[f32; 2]>> {
+        Arc::clone(&self.controls.decks[deck.index()].pcm)
     }
 
     pub fn snapshot(&self) -> LiveEngineSnapshot {

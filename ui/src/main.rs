@@ -27,39 +27,27 @@ use rune_kit::{Button, ButtonVariant, Kit, Placement, TextInput, popover};
 use views::library::Library;
 
 const BG: Color = Color {
-    r: 0.0072,
-    g: 0.0088,
-    b: 0.0155,
+    r: 0.00750,
+    g: 0.00802,
+    b: 0.01033,
     a: 1.0,
 };
 const SURFACE: Color = Color {
-    r: 0.0114,
-    g: 0.0138,
-    b: 0.0242,
+    r: 0.01161,
+    g: 0.01229,
+    b: 0.01600,
     a: 1.0,
 };
 const RAISED: Color = Color {
-    r: 0.0176,
-    g: 0.0216,
-    b: 0.0378,
+    r: 0.01764,
+    g: 0.01938,
+    b: 0.02624,
     a: 1.0,
 };
 const CONTROL: Color = Color {
-    r: 0.0260,
-    g: 0.0320,
-    b: 0.0560,
-    a: 1.0,
-};
-const PANEL_TOP: Color = Color {
-    r: 0.0168,
-    g: 0.0205,
-    b: 0.0365,
-    a: 1.0,
-};
-const PANEL_BOT: Color = Color {
-    r: 0.0096,
-    g: 0.0118,
-    b: 0.0212,
+    r: 0.02956,
+    g: 0.03310,
+    b: 0.04374,
     a: 1.0,
 };
 const INK: Color = Color {
@@ -69,22 +57,22 @@ const INK: Color = Color {
     a: 1.0,
 };
 const MUTED: Color = Color {
-    r: 0.255,
-    g: 0.285,
-    b: 0.385,
+    r: 0.33716,
+    g: 0.36131,
+    b: 0.42327,
     a: 1.0,
 };
 const ACCENT: Color = Color {
     r: 1.0,
-    g: 0.145,
-    b: 0.075,
+    g: 0.18447,
+    b: 0.11444,
     a: 1.0,
 };
 
 const SECONDARY: Color = Color {
-    r: 0.545,
-    g: 0.585,
-    b: 0.705,
+    r: 0.55834,
+    g: 0.57758,
+    b: 0.63076,
     a: 1.0,
 };
 const WARN: Color = Color {
@@ -201,8 +189,10 @@ fn apply_ui_command(s: &mut State, command: UiCommand) {
             switch_tab(s, Tab::Library);
             s.library.select_track(track, s.data.as_ref(), &s.facts);
         }
+        UiCommand::LessonReady { key } => views::learn::generated(s, key),
         UiCommand::OpenSet { id } => views::set::open_set(s, &id),
-        cmd @ (UiCommand::DeckLoad { .. }
+        cmd @ (UiCommand::RecordAttempt { .. }
+        | UiCommand::DeckLoad { .. }
         | UiCommand::DeckTransport { .. }
         | UiCommand::DeckControls { .. }
         | UiCommand::Crossfader { .. }
@@ -325,6 +315,7 @@ impl State {
             s.facts_loading = false;
             if let Ok(facts) = result {
                 s.facts = facts.tracks.into_iter().map(|t| (t.track_id, t)).collect();
+                views::learn::challenge::refresh_grid(s);
                 s.refresh_rows();
             }
             if s.facts_dirty {
@@ -475,11 +466,11 @@ fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = player::poll_state(s, tx);
     changed |= views::studio::poll(s, tx);
     changed |= views::practise::poll(s, tx);
-    changed |= views::learn::challenge::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         update(s);
         changed = true;
     }
+    changed |= views::learn::challenge::poll(s, tx);
     changed
 }
 
@@ -544,12 +535,12 @@ fn duration(seconds: f64) -> String {
 fn top(s: &State) -> El {
     use views::modals::Tool;
     let mut tabs = row().center_y().gap(4.0);
-    for (tab, title, icon) in [
-        (Tab::Library, "Library", "library"),
-        (Tab::Set, "Set", "playlist"),
-        (Tab::Studio, "Studio", "studio"),
-        (views::practise::deck_tab(s), "Decks", "practise"),
-        (Tab::Learn, "Learn", "learn"),
+    for (tab, title) in [
+        (Tab::Library, "Library"),
+        (Tab::Set, "Set"),
+        (Tab::Studio, "Studio"),
+        (views::practise::deck_tab(s), "Decks"),
+        (Tab::Learn, "Learn"),
     ] {
         let active = s.tab == tab;
         let fg = if active { INK } else { SECONDARY };
@@ -557,15 +548,12 @@ fn top(s: &State) -> El {
             .h(57.0)
             .px(12.0)
             .center_y()
-            .gap(7.0)
-            .child(kit::icon(icon, 16.0, if active { ACCENT } else { MUTED }))
             .child(text(title).font(TextStyle::new(14.0, if active { 650.0 } else { 550.0 })).color(fg));
         let bar = if active {
             el().h(3.0)
                 .mx(10.0)
                 .radius(3.0)
                 .fill(ACCENT)
-                .shadow(0.0, 10.0, ACCENT.alpha(0.6))
         } else {
             el().h(3.0).mx(10.0).radius(3.0).fill(Color::TRANSPARENT)
         };
@@ -611,7 +599,7 @@ fn top(s: &State) -> El {
     });
     let switch = clickable(
         row()
-            .min_w(0.0)
+            .shrink()
             .max_w(310.0)
             .h(40.0)
             .pl(6.0)
@@ -620,23 +608,9 @@ fn top(s: &State) -> El {
             .center_y()
             .radius(8.0)
             .hover_fill(RAISED)
-            .child(kit::chip("Set", kit::Tone::Neutral).h(26.0).px(9.0))
-            .child(
-                col()
-                    .min_w(0.0)
-                    .child(
-                        text(name)
-                            .font(TextStyle::new(14.0, 600.0))
-                            .color(INK)
-                            .truncate(),
-                    )
-                    .child(
-                        text(summary)
-                            .font(TextStyle::new(12.0, 500.0))
-                            .color(MUTED)
-                            .truncate(),
-                    ),
-            )
+            .child(kit::icon("playlist", 16.0, MUTED))
+            .help(summary)
+            .child(text(name).font(TextStyle::new(14.0, 550.0)).color(SECONDARY).truncate())
             .child(kit::icon("chevronDown", 16.0, MUTED)),
         "Choose set",
         "top-set-picker",
@@ -651,8 +625,7 @@ fn top(s: &State) -> El {
     );
     row()
         .h(60.0)
-        .fill(PANEL_BOT)
-        .gradient(PANEL_TOP, PANEL_BOT)
+        .fill(SURFACE)
         .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
         .pl(16.0)
         .pr(12.0)
@@ -664,32 +637,18 @@ fn top(s: &State) -> El {
                 .min_w(0.0)
                 .center_y()
                 .gap(12.0)
-                .offset(0.0, -8.0)
                 .child(
                     row()
                         .gap(10.0)
                         .center_y()
-                        .child(
-                            el().size(30.0, 30.0)
-                                .radius(8.0)
-                                .fill(CONTROL)
-                                .border_gradient(1.0, HIGHLIGHT, LINE)
-                                .shadow(2.0, 8.0, Color::BLACK.alpha(0.45))
-                                .center()
-                                .child(kit::icon("logo", 18.0, ACCENT)),
-                        )
+                        .child(kit::icon("logo", 22.0, ACCENT))
                         .child(
                             text("Headroom")
                                 .font(TextStyle::new(15.0, 700.0).tracking(-0.2))
                                 .color(INK),
                         ),
                 )
-                .child(switch)
-                .child(
-                    el().size(7.0, 7.0)
-                        .radius(7.0)
-                        .fill(if views::set::can_switch(s) { ok } else { WARN }),
-                ),
+                .child(switch),
         )
         .child(tabs)
         .child({
@@ -699,6 +658,16 @@ fn top(s: &State) -> El {
                 .justify_end()
                 .center_y()
                 .gap(10.0);
+            if matches!(s.tab, Tab::Library | Tab::Set) && s.player.id.is_none() && s.player.queue.is_empty() {
+                right = right.child(clickable(
+                    el().size(34.0, 34.0).center().radius(6.0).hover_fill(RAISED)
+                        .help("Open player and queue")
+                        .child(kit::icon("queue", 18.0, SECONDARY)),
+                    "Open player and queue",
+                    "preview-expand",
+                    |s| s.player.toggle_expanded(),
+                ));
+            }
             if let Some(secs) = views::practise::recording_secs(s) {
                 let total = secs.max(0.0).floor() as u64;
                 let rec_label = format!("REC {:02}:{:02}", total / 60, total % 60);
@@ -722,8 +691,8 @@ fn top(s: &State) -> El {
                         .px(14.0)
                         .gap(8.0)
                         .center_y()
-                        .radius(100.0)
-                        .fill(if owed { WARN.alpha(0.16) } else { CONTROL })
+                        .radius(6.0)
+                        .hover_fill(RAISED)
                         .child(
                             el().size(7.0, 7.0)
                                 .radius(7.0)
@@ -983,7 +952,7 @@ fn set_picker(s: &State, k: &Kit, mode: SetPicker) -> El {
     )
 }
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = kit();
     let mut layer = Vec::new();
     let body = if s.data.is_none() {
@@ -1006,38 +975,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         }
     } else {
         match s.tab {
-            Tab::Library => views::library::view(s, &k, &mut layer),
-            Tab::Set => views::set::view(s, &k),
+            Tab::Library => views::library::view(s, &k, &mut layer, cx.window_size().0),
+            Tab::Set => views::set::view(s, &k, &mut layer),
             Tab::Studio => views::studio::view(s, &k),
             Tab::Practise | Tab::Perform => views::practise::view(s, &k),
-            Tab::Learn => views::learn::view(s, &k),
+            Tab::Learn => views::learn::view(s, &k, cx.window_size().0),
         }
     };
-    let grain = kit::grain();
-    let ambient = player::ambient_color(s);
-    let mut shell = col()
-        .w_full()
-        .h_full()
-        .fill(BG)
-        .radial_gradient(
-            [0.82, 0.08],
-            [920.0, 560.0],
-            [(0.0, ambient.alpha(0.16)), (1.0, Color::TRANSPARENT)],
-        )
-        .child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .pixels_tile(&grain, [128.0, 128.0])
-                .hover_passes_below()
-                .a11y_hidden(),
-        )
-        .child(top(s));
+    let mut shell = col().w_full().h_full().fill(BG).child(top(s));
     if s.menu {
         shell = shell.child(views::modals::menu(s, &k));
     }
     shell = shell.child(body.grow(1.0).min_h(0.0));
-    if matches!(s.tab, Tab::Library | Tab::Set) {
+    if matches!(s.tab, Tab::Library | Tab::Set) && (s.player.id.is_some() || !s.player.queue.is_empty()) {
         shell = shell.child(player::view(s, &k));
     }
     if let Some(notice) = &s.notice {
@@ -1051,7 +1001,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
                 .child(button("Dismiss", "dismiss-notice", &k, |s| s.notice = None)),
         );
     }
-    if let Some(expanded) = player::expanded_view(s, &k) {
+    if let Some(expanded) = player::expanded_view(s, &k, cx.window_size()) {
         layer.push(expanded);
     }
     if let Some(mode) = s.set_picker {
@@ -1079,12 +1029,6 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
 
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if agent::on_key_capture(s, event, tx) {
-        return true;
-    }
-    if !s.agent.open && !tx.text_focused() && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt
-        && matches!(&event.key, rune::Key::Text(key) if key == " ")
-        && views::learn::challenge::tap(s)
-    {
         return true;
     }
     if s.player.expanded && !s.agent.open && !tx.text_focused() {

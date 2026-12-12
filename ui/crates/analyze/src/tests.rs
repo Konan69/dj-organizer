@@ -371,7 +371,7 @@ fn matches_noisy_excerpt_to_the_correct_library_track_and_offset() -> Result<()>
 }
 
 #[test]
-fn reports_low_clash_and_a_clean_bass_swap() {
+fn reports_low_overlap_without_grading_the_mix() {
     use backend::practice::{AttemptEvent, AttemptRating};
 
     let event = |bar: f64, deck, kind: &str, value| AttemptEvent {
@@ -395,21 +395,21 @@ fn reports_low_clash_and_a_clean_bass_swap() {
         event(13.0, 1, "stop", 0.0),
     ];
     let clash = analyze_attempt_events(&events, 120.0, 16);
-    assert_eq!(clash.rating, AttemptRating::Clash);
+    assert_eq!(clash.rating, AttemptRating::Unrated);
     assert!((clash.low_clash_bars - 4.0).abs() < 0.01);
     assert_eq!(
         clash.summary,
-        "Low clash on bars 5–8. Cut Deck 1 Low at bar 5."
+        "Both LOW controls were up around bars 5–8. Listen for the two kicks."
     );
-    assert_eq!(clash.entry_bar_offset, Some(0.0));
+    assert_eq!(clash.entry_bar_offset, None);
 
     events[4].value = 0.0;
     let mut clean = events.to_vec();
     clean.push(event(9.0, 2, "eq_low", 0.55));
     let landed = analyze_attempt_events(&clean, 120.0, 16);
-    assert_eq!(landed.rating, AttemptRating::Landed);
+    assert_eq!(landed.rating, AttemptRating::Unrated);
     assert_eq!(landed.low_clash_bars, 0.0);
-    assert_eq!(landed.summary, "Clean 16-bar swap.");
+    assert!(landed.summary.is_empty());
 }
 
 #[test]
@@ -634,4 +634,38 @@ fn preserves_rekordbox_layers_and_makes_loudness_upgrade_optional() {
     assert!(beat_this_payload.key.is_none());
     assert_eq!(beat_this_payload.curves.len(), 1);
     assert_eq!(beat_this_payload.curves[0].kind, "energy");
+}
+
+#[test]
+fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Result<()> {
+    use backend::{LearnChapter, LearnKind};
+    let fixture = Fixture::new();
+    let b = Backend::open_in(fixture.0.clone())?;
+    let a = b.register_audio_file(&fixture.wav("La Noche.wav", 2, 1, kick))?;
+    let c = b.register_audio_file(&fixture.wav("Click.wav", 2, 1, kick))?;
+    let chapters = [(0,"Artist - La Noche"),(164,"Other - Click"),(245,"Third - Unknown")]
+        .map(|(start,title)|LearnChapter {start,title:title.into()});
+    b.learn_add_manual("saved_mix","Set",None,Some(300),LearnKind::Set,"",&chapters)?;
+    let passage = fixture.wav("transition.wav", 8, 2, |t| {
+        if (1.0..2.0).contains(&t) { 0.0 } else { (TAU * 440.0 * t).sin() * 0.5 }
+    });
+    assert!(lesson::inspect(&b, "saved_mix", 170, Some((passage.clone(), 0))).is_err());
+    let source=lesson::inspect(&b,"saved_mix",170,Some((passage,164)))?;
+    assert_eq!(source.levels_dbfs[1], (165,-100));
+    let lesson=lesson::save(&b,"saved_mix",source,lesson::Plan {
+        exercise: backend::lessons::Exercise::Echo, title: "Hold the tail".into(),
+        guide: vec![backend::lessons::GuideStep {
+            title: "Start".into(), instruction: "Press PLAY on deck 1".into(), until: vec![backend::lessons::Signal::Hear1],
+        }],
+        pair: [a,c], listen_for: "Hear the gap.".into(), try_it: "Echo the last kick.".into(),
+        reflect: "Was there room for the new kick?".into(), cue_points: None, leave_gap: None,
+    })?;
+    assert_eq!(lesson.exercise, backend::lessons::Exercise::Echo);
+    assert_eq!(lesson.matches,[Some(a),Some(c)]);
+    assert_eq!(lesson.pair,Some([a,c]));
+    assert_eq!(lesson.source,"La Noche → Click");
+    drop(b);
+    let b=Backend::open_in(fixture.0.clone())?;
+    assert_eq!(b.lessons()?[0].moment,170);
+    Ok(())
 }

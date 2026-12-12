@@ -175,6 +175,10 @@ impl StudioEngine {
         let _ = self.decode.as_ref().unwrap().send(request);
     }
 
+    pub fn plan(&self) -> &MixPlan {
+        &self.state.plan
+    }
+
     pub fn position(&self) -> f64 {
         if self.playhead.generation.load(Ordering::Acquire) != self.state.seek_gen {
             to_seconds(self.state.seek_frame)
