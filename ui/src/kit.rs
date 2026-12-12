@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rune::{
@@ -14,7 +14,7 @@ use backend::Id;
 pub(crate) struct Covers {
     pub(crate) cache: Option<Arc<ImageCache>>,
     wake: Option<Waker>,
-    queued: RefCell<HashMap<Id, bool>>,
+    queued: RefCell<HashSet<Id>>,
     loaded: HashMap<Id, (bool, Option<Image>)>,
     accents: HashMap<Id, Color>,
 }
@@ -37,7 +37,8 @@ impl Covers {
         let Some(cache) = s.covers.cache.clone() else {
             return;
         };
-        for (id, full) in std::mem::take(s.covers.queued.get_mut()) {
+        for id in std::mem::take(s.covers.queued.get_mut()) {
+            let full = s.covers.loaded.contains_key(&id);
             s.covers.loaded.entry(id).or_default().0 = full;
             let cache = cache.clone();
             s.request(
@@ -53,13 +54,10 @@ impl Covers {
                 },
                 move |s, result| {
                     if let Ok((image, color)) = result {
-                        let (requested, current) = s.covers.loaded.get_mut(&id).unwrap();
-                        if full || !*requested || current.is_none() {
-                            if let Some(color) = color {
-                                s.covers.accents.insert(id, color);
-                            }
-                            *current = Some(image);
+                        if let Some(color) = color {
+                            s.covers.accents.insert(id, color);
                         }
+                        s.covers.loaded.insert(id, (full, Some(image)));
                     }
                 },
             );
@@ -120,15 +118,12 @@ fn extract_dominant_color(image: &Image) -> Option<Color> {
 pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
     let radius = (size * 0.10).clamp(4.0, 10.0);
     let tile = el().size(size, size).radius(radius).fill(CONTROL);
-    let full = size > 240.0;
     let loaded = s.covers.loaded.get(&track);
-    if loaded.is_none_or(|(original, _)| full && !original) {
-        let mut queued = s.covers.queued.borrow_mut();
-        let first = queued.is_empty();
-        *queued.entry(track).or_default() |= full;
-        if first && let Some(wake) = &s.covers.wake {
-            wake();
-        }
+    if (loaded.is_none() || (size > 240.0 && matches!(loaded, Some((false, Some(_))))))
+        && s.covers.queued.borrow_mut().insert(track)
+        && let Some(wake) = &s.covers.wake
+    {
+        wake();
     }
     if let Some((_, Some(image))) = loaded {
         return tile.pixels_fit(image.pixels(), SurfaceFit::Fill);
