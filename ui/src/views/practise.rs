@@ -1,6 +1,6 @@
 pub(crate) mod sequence;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::TAU;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +28,8 @@ use crate::{State, Tab, clickable, keys, switch_tab};
 
 const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 const LIVE_PUBLISH_INTERVAL: Duration = Duration::from_millis(120);
+const RECENT_CONTROLS: usize = 64;
+const CONTROL_MERGE_MS: u64 = 500;
 
 pub(crate) fn srgb_color(r: u8, g: u8, b: u8) -> Color {
     srgb_alpha(r, g, b, 1.0)
@@ -211,6 +213,7 @@ pub(crate) struct PractiseState {
     active_preset: String,
     active_bars: u8,
     live_coach: Option<(String, AttemptRating)>,
+    recent_controls: VecDeque<Value>,
     last_live_publish: Option<Instant>,
     auto_loaded: bool,
 }
@@ -227,6 +230,7 @@ impl Default for PractiseState {
             SessionMode::Drill,
             false,
             0.0,
+            &VecDeque::new(),
         );
         Self {
             engine: None,
@@ -253,6 +257,7 @@ impl Default for PractiseState {
             active_preset: String::new(),
             active_bars: 16,
             live_coach: None,
+            recent_controls: VecDeque::new(),
             last_live_publish: None,
             auto_loaded: false,
         }
@@ -266,9 +271,12 @@ fn build_live_json(
     session_mode: SessionMode,
     recording: bool,
     recorded_secs: f64,
+    recent_controls: &VecDeque<Value>,
 ) -> Value {
     json!({
         "available": true,
+        "now_unix_ms": unix_ms(),
+        "recent_controls": recent_controls,
         "flx4": flx4,
         "view_mode": "performance",
         "session_mode": match session_mode {
@@ -380,6 +388,7 @@ fn publish_live_state(s: &mut State) {
         s.practise.session_mode,
         rec_secs.is_some(),
         rec_secs.unwrap_or(0.0),
+        &s.practise.recent_controls,
     );
     *s.practise.live_state_shared.lock().unwrap() = value;
     s.practise.last_live_publish = Some(Instant::now());
@@ -1022,11 +1031,57 @@ fn stop_take(s: &mut State) {
     publish_live_state(s);
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn note_recent_control(s: &mut State, event: Flx4Event, snap: &LiveEngineSnapshot) {
+    let now = unix_ms();
+    let control = serde_json::to_value(event).unwrap_or_default();
+    let same_control = |a: &Value, b: &Value| {
+        a.as_object().zip(b.as_object()).is_some_and(|(a, b)| {
+            a.len() == b.len() && a.iter().all(|(k, v)| matches!(k.as_str(), "value" | "delta") || b.get(k) == Some(v))
+        })
+    };
+    let decks: Vec<Value> = snap.decks.iter().zip(s.practise.deck_tracks).enumerate().map(|(i, (d, track))| json!({
+        "deck": i + 1,
+        "track_id": d.track_id.or(track),
+        "playing": d.playing,
+        "position_sec": d.position_sec,
+        "bpm": (d.bpm > 0.0).then_some(d.bpm),
+    })).collect();
+    let recording_sec = snap.recording.then_some(snap.recorded_secs);
+    let recent = &mut s.practise.recent_controls;
+    if let Some(last) = recent.back_mut()
+        && same_control(&last["control"], &control)
+        && last["last_unix_ms"].as_u64().is_some_and(|t| now.saturating_sub(t) <= CONTROL_MERGE_MS)
+    {
+        last["control"] = control;
+        last["last_unix_ms"] = now.into();
+        last["count"] = (last["count"].as_u64().unwrap_or(1) + 1).into();
+        last["decks"] = decks.into();
+        last["recording_sec"] = json!(recording_sec);
+        return;
+    }
+    if recent.len() == RECENT_CONTROLS {
+        recent.pop_front();
+    }
+    recent.push_back(json!({
+        "at_unix_ms": now,
+        "last_unix_ms": now,
+        "count": 1,
+        "control": control,
+        "recording_sec": recording_sec,
+        "decks": decks,
+    }));
+}
+
 fn apply_control(s: &mut State, event: Flx4Event) {
     for led in ensure_engine(s).apply_flx4(event) {
         s.practise.flx4.send_led(led);
     }
     let snap = current_snapshot(s);
+    note_recent_control(s, event, &snap);
     record_flx4_event(s, event, &snap);
     learn::challenge::on_control(s, event, &snap);
     publish_live_state(s);
@@ -1883,6 +1938,27 @@ fn retry_returns_both_decks_to_their_saved_positions_and_transport() {
         midi::Flx4Led::Play { deck: Deck::One, on: true },
         midi::Flx4Led::Play { deck: Deck::Two, on: false }
     ]));
+}
+
+#[test]
+fn live_status_lists_recent_controller_moves_without_recording() {
+    let mut s = State::default();
+    let (mut engine, _mixer) = LiveDeckEngine::offline();
+    engine.load_pcm(Deck::One, 1, vec![[0.0; 2]; 48_000], 120.0);
+    s.practise.engine = Some(engine);
+    for value in [0.2, 0.6, 0.9] {
+        apply_control(&mut s, Flx4Event::ChannelFader { deck: Deck::One, value });
+    }
+    apply_control(&mut s, Flx4Event::PlayPause { deck: Deck::One, pressed: true });
+    let live = s.practise.live_state_shared.lock().unwrap().clone();
+    let recent = live["recent_controls"].as_array().unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["control"], json!({"kind": "channel_fader", "deck": "one", "value": 0.9f32}));
+    assert_eq!(recent[0]["count"], 3);
+    assert_eq!(recent[1]["control"]["kind"], "play_pause");
+    assert_eq!(recent[1]["decks"][0]["playing"], true);
+    assert_eq!(recent[1]["recording_sec"], Value::Null);
+    assert!(live["now_unix_ms"].as_u64().unwrap() >= recent[1]["at_unix_ms"].as_u64().unwrap());
 }
 
 pub(crate) fn retry(s: &mut State) {
