@@ -18,6 +18,7 @@ pub mod ytm;
 pub use ytm::*;
 
 pub use library::*;
+pub use paths::windows_to_wsl;
 
 pub struct Backend {
     store: Mutex<Store>,

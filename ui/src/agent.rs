@@ -1,5 +1,6 @@
 use std::fmt::Write;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use actions::{Action, ActionOutcome, Tab as ActionTab};
 use backend::Id;
 use backend::practice::Attempt;
 use rune::{
-    Color, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, oklch, row, text,
+    Color, El, FileDialogOptions, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, oklch, row, text,
 };
 use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
@@ -94,6 +95,7 @@ struct AgentContext {
 pub(crate) struct AgentState {
     pub open: bool,
     input: TextEdit,
+    screenshot: Option<PathBuf>,
     pub(crate) running: bool,
     native: bool,
     session_id: Option<String>,
@@ -125,6 +127,7 @@ impl AgentState {
         if was_running {
             self.reply = None;
         }
+        self.screenshot = None;
         self.open = false;
     }
 
@@ -132,6 +135,7 @@ impl AgentState {
         self.cancel();
         self.session_id = None;
         self.reply = None;
+        self.screenshot = None;
         self.input = TextEdit::default();
     }
 }
@@ -663,10 +667,10 @@ fn tool_action(tool: &Value, status: &Value) -> Option<String> {
     Some(action)
 }
 
-fn extract_opencode_reply(
-    stdout: &str,
-    stderr: &str,
-    success: bool,
+fn read_opencode_reply(
+    stdout: impl BufRead,
+    mut on_actions: impl FnMut(Vec<String>),
+    finish: impl FnOnce() -> (bool, String),
 ) -> Result<OpenCodeReply, String> {
     let mut session_id = None;
     let mut parts: Vec<(Option<String>, String)> = Vec::new();
@@ -674,7 +678,8 @@ fn extract_opencode_reply(
     let mut actions = Vec::new();
     let mut fatal_error = false;
     let mut last_error = None;
-    for line in stdout.lines() {
+    for line in stdout.lines().map_while(Result::ok) {
+        let line = line.as_str();
         let value = match serde_json::from_str::<Value>(line) {
             Ok(value) if value.is_object() => value,
             _ => {
@@ -721,6 +726,7 @@ fn extract_opencode_reply(
             Some("reasoning" | "retry") => {}
             _ if part_kind == Some("reasoning") => {}
             _ if kind == Some("tool_use") || part_kind == Some("tool") => {
+                let start = actions.len();
                 if let Some(calls) = part
                     .pointer("/state/metadata/metadata/toolCalls")
                     .and_then(Value::as_array)
@@ -731,6 +737,9 @@ fn extract_opencode_reply(
                     }));
                 } else {
                     actions.extend(tool_action(&part["tool"], &part["state"]["status"]));
+                }
+                if actions.len() > start {
+                    on_actions(actions[start..].to_vec());
                 }
             }
             _ if kind == Some("text") || part_kind == Some("text") => {
@@ -750,6 +759,7 @@ fn extract_opencode_reply(
             _ => {}
         }
     }
+    let (success, stderr) = finish();
     if let Some(error) = last_error {
         return Err(error);
     }
@@ -761,7 +771,7 @@ fn extract_opencode_reply(
             .join("\n\n"),
     );
     if fatal_error || !success {
-        let stderr = normalize_reply(stderr);
+        let stderr = normalize_reply(&stderr);
         return Err([text, stderr]
             .into_iter()
             .find(|message| !message.is_empty())
@@ -881,6 +891,11 @@ pub(crate) fn submit(s: &mut State) {
     if !native {
         args.splice(1..1, ["--model".into(), format!("headroom-codex/{}", backend::lessons::ASTRA)]);
     }
+    if let Some(path) = s.agent.screenshot.take() {
+        let path = path.to_string_lossy();
+        let file = if native { path.into_owned() } else { backend::windows_to_wsl(&path) };
+        args.splice(1..1, ["--file".into(), file]);
+    }
     let child_slot = s.agent.child.clone();
     let active_gen = s.agent.generation.clone();
     s.agent.running = true;
@@ -899,6 +914,17 @@ pub(crate) fn submit(s: &mut State) {
             generation,
             &active_gen,
             &child_slot,
+            |actions| {
+                if results.send(Box::new(move |s: &mut State| {
+                    if s.agent.generation.load(Ordering::Acquire) == generation
+                        && let Some(reply) = &mut s.agent.reply
+                    {
+                        reply.actions.extend(actions);
+                    }
+                })).is_ok() {
+                    wake();
+                }
+            },
         );
         if active_gen.load(Ordering::Acquire) != generation {
             return;
@@ -947,6 +973,7 @@ fn run_opencode(
     generation: u64,
     active_gen: &AtomicU64,
     child_slot: &Mutex<Option<(u64, Child)>>,
+    on_actions: impl FnMut(Vec<String>),
 ) -> Result<OpenCodeReply, String> {
     if active_gen.load(Ordering::Acquire) != generation {
         return Err("Cancelled".into());
@@ -994,7 +1021,7 @@ fn run_opencode(
         }
         Err(error) => return Err(format!("Could not start OpenCode: {error}")),
     };
-    let mut stdout = child.stdout.take();
+    let stdout = child.stdout.take().expect("piped OpenCode output");
     let mut stderr = child.stderr.take();
     {
         let mut slot = child_slot.lock().unwrap();
@@ -1006,7 +1033,7 @@ fn run_opencode(
         }
         *slot = Some((generation, child));
     }
-    let (out_text, err_text) = std::thread::scope(|scope| {
+    let reply = std::thread::scope(|scope| {
         let err_reader = scope.spawn(move || {
             let mut buf = String::new();
             if let Some(mut pipe) = stderr.take() {
@@ -1014,30 +1041,24 @@ fn run_opencode(
             }
             buf
         });
-        let mut out_buf = String::new();
-        if let Some(mut pipe) = stdout.take() {
-            let _ = pipe.read_to_string(&mut out_buf);
-        }
-        let err_buf = err_reader.join().unwrap_or_default();
-        (out_buf, err_buf)
+        read_opencode_reply(BufReader::new(stdout), on_actions, || {
+            let stderr = err_reader.join().unwrap_or_default();
+            let child = {
+                let mut slot = child_slot.lock().unwrap();
+                if slot.as_ref().is_some_and(|(stored, _)| *stored == generation) {
+                    slot.take().map(|(_, child)| child)
+                } else {
+                    None
+                }
+            };
+            let status = child.and_then(|mut child| child.wait().ok());
+            (status.is_some_and(|s| s.success()), stderr)
+        })
     });
-    let child = {
-        let mut slot = child_slot.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|(stored, _)| *stored == generation)
-        {
-            slot.take().map(|(_, child)| child)
-        } else {
-            None
-        }
-    };
-    let status = child.and_then(|mut child| child.wait().ok());
     if active_gen.load(Ordering::Acquire) != generation {
         return Err("Cancelled".into());
     }
-    let success = status.is_some_and(|s| s.success());
-    extract_opencode_reply(&out_text, &err_text, success)
+    reply
 }
 
 pub(crate) fn view(s: &State, k: &Kit) -> Option<El> {
@@ -1081,6 +1102,29 @@ pub(crate) fn view(s: &State, k: &Kit) -> Option<El> {
         .child(input);
 
     if !busy {
+        bar_row = bar_row.child(
+            el().key("command-bar-attach")
+                .label("Attach screenshot")
+                .role("button")
+                .focusable(true)
+                .w(26.0).h(26.0).center().radius(6.0)
+                .fill(CONTROL).hover_fill(HIGHLIGHT)
+                .child(kit::icon("plus", 14.0, SECONDARY))
+                .on_press_tx(|_: &mut State, tx| {
+                    let options = FileDialogOptions {
+                        title: "Attach screenshot".into(),
+                        ..FileDialogOptions::default()
+                    }.filter("Images", &["png", "jpg", "jpeg", "webp"]);
+                    tx.open_file(options, |s: &mut State, answer, tx| {
+                        match answer {
+                            Ok(Some(path)) => s.agent.screenshot = Some(path),
+                            Ok(None) => (),
+                            Err(e) => s.agent.reply = Some(Reply::status(e.to_string(), true)),
+                        }
+                        tx.focus("command-bar-input", true);
+                    });
+                }),
+        );
         let route = if s.agent.native { "OpenCode · Native" } else if cfg!(windows) { "Codex · WSL" } else { "Codex · CLIProxy" };
         bar_row = bar_row.child(clickable(
             el().h(26.0).px(8.0).radius(6.0).center().fill(CONTROL).hover_fill(HIGHLIGHT)
@@ -1170,7 +1214,18 @@ pub(crate) fn view(s: &State, k: &Kit) -> Option<El> {
         .on_mount(|_: &mut State, tx| tx.focus("command-bar-input", true))
         .child(bar_row);
 
-    if s.agent.input.text.trim().is_empty() && !busy {
+    if let Some(path) = &s.agent.screenshot {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        panel = panel.child(
+            row().px(14.0).pb(8.0).gap(8.0).center_y()
+                .child(text(name.into_owned()).font(TextStyle::new(12.0, 500.0)).color(SECONDARY).grow(1.0).min_w(0.0).truncate())
+                .child(clickable(
+                    el().px(6.0).h(24.0).center().radius(5.0).hover_fill(CONTROL)
+                        .child(text("Remove").font(TextStyle::new(12.0, 550.0)).color(SECONDARY)),
+                    "Remove screenshot", "command-bar-remove-screenshot", |s| s.agent.screenshot = None,
+                )),
+        );
+    } else if s.agent.input.text.trim().is_empty() && !busy {
         let mut chips = row()
             .px(14.0)
             .py(10.0)
@@ -1301,6 +1356,10 @@ pub(crate) fn view(s: &State, k: &Kit) -> Option<El> {
 mod tests {
     use super::*;
 
+    fn extract_opencode_reply(stdout: &str, stderr: &str, success: bool) -> Result<OpenCodeReply, String> {
+        read_opencode_reply(stdout.as_bytes(), |_| {}, || (success, stderr.to_owned()))
+    }
+
     #[test]
     fn opencode_run_enables_tools_and_resumes_only_a_nonblank_session() {
         let fresh = [
@@ -1344,7 +1403,16 @@ mod tests {
 {"type":"tool_use","part":{"type":"tool","tool":"execute","state":{"status":"completed","metadata":{"metadata":{"toolCalls":[{"tool":"search","status":"completed"},{"tool":"headroom.library_summary","status":"completed"}]}}}}}
 {"type":"text","part":{"text":"Check the next downbeat."}}
 "#;
-        let reply = extract_opencode_reply(stdout, "", true).unwrap();
+        let live = std::cell::RefCell::new(Vec::new());
+        let reply = read_opencode_reply(
+            stdout.as_bytes(),
+            |batch| live.borrow_mut().push(batch),
+            || {
+                assert_eq!(live.borrow().len(), 3);
+                (true, String::new())
+            },
+        ).unwrap();
+        assert_eq!(live.into_inner().concat(), reply.actions);
         assert_eq!(
             reply,
             OpenCodeReply {
