@@ -76,12 +76,13 @@ pub enum Action {
     TrackDetails { track: TrackId },
     #[schemars(description = "Inspect a track's visual score, returning phrases, musical cues, shader interface and active program.")]
     VisualScore { track: TrackId },
-    #[schemars(description = "Render one to six specified seconds on a track and return the images. Omit WGSL to inspect the current live program. A successful rehearsal gives a revision to use with select_visual.")]
+    #[schemars(description = "Rehearse one to six moments. Supply a track-specific direction or a custom global WGSL program, or neither to inspect the current show. Save a successful revision with select_visual.")]
     RehearseVisual {
         track: TrackId,
         seconds: Vec<f64>,
         yaw: Option<f32>,
         wgsl: Option<String>,
+        direction: Option<analyze::visual::Direction>,
     },
     #[schemars(description = "Select a rehearsed revision for the next AV launch, or use 'builtin' to restore Headroom's default. Does not interrupt a show.")]
     SelectVisual { revision: String },

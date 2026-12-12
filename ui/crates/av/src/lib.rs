@@ -1,4 +1,5 @@
 mod gpu;
+mod lettering;
 mod show;
 mod studio;
 
@@ -6,14 +7,19 @@ pub use studio::studio;
 
 use std::path::{Path, PathBuf};
 
-use analyze::visual::{Moment, Score};
+use analyze::visual::{Moment, Score, World};
 use anyhow::{Context, Result, ensure};
 use gpu::Renderer;
 
 const MUSIC: usize = 33 + 513 + 64;
 const SPECTRUM: usize = MUSIC + 2 * 59;
 const ACTIVITY: usize = SPECTRUM + 2 * 128;
-const SIZE: usize = ACTIVITY + 2;
+const MOTION: usize = ACTIVITY + 2;
+const LYRICS: usize = MOTION + 2 * 67;
+const GLYPHS: usize = 128;
+const SHOTS: usize = LYRICS + 2 * (1 + GLYPHS);
+const STRIKES: usize = SHOTS + 8;
+const SIZE: usize = STRIKES + 2 * 64;
 type Frame = [[f32; 4]; SIZE];
 const EMPTY: Frame = [[0.; 4]; SIZE];
 
@@ -26,6 +32,21 @@ fn place(
     eq: [f32; 3],
     filter: f32,
 ) {
+    // A held tableau freezes the entire orchestra in recording time. Words
+    // continue on the playhead, even when scrubbing across a held section.
+    let time = m.clock[0];
+    let mut focus = [1.; 4];
+    let mut m = m;
+    if let Some(plan) = &score.direction {
+        let (sample, shot) = plan.at(time);
+        let out = SHOTS + index * 4;
+        frame[out..out + 4].copy_from_slice(&shot);
+        if sample < time {
+            m = score.at(f64::from(sample));
+        }
+        let [melody, voice, bass, air] = shot[1];
+        focus = [bass, voice.max(air), melody.max(voice), air].map(f32::sqrt);
+    }
     let offset = 1 + index * 8;
     let [bass, mid, high, attack] = m.levels;
     let [lo, body, hi] = eq;
@@ -44,9 +65,11 @@ fn place(
             *dst += gain * src;
         }
     }
-    for (tap, power) in frame[33 + 513..].iter_mut().zip(score.attacks(m.clock[0])) {
-        for ((dst, src), knob) in tap.iter_mut().zip(power).zip([lo, body, hi, 1.]) {
-            *dst += gain * knob * src;
+    for (i, power) in score.attacks(m.clock[0]).enumerate() {
+        for (j, knob) in [lo, body, hi, 1.].into_iter().enumerate() {
+            let value = knob * power[j];
+            frame[33 + 513 + i][j] += gain * value;
+            frame[STRIKES + 64 * index + i][j] = value * focus[[0, 1, 3, 0][j]];
         }
     }
     let cue = 17 + 3 * index;
@@ -67,8 +90,29 @@ fn place(
         score.identity,
     ]);
     let start = MUSIC + 59 * index;
-    let gains = [lo, body, body, hi];
+    let gains: [f32; 4] = std::array::from_fn(|i| [lo, body, body, hi][i] * focus[i]);
     frame[ACTIVITY + index] = m.activity;
+    let at = MOTION + index * 67;
+    frame[at..at + 3].copy_from_slice(&[m.tone, m.path, m.story]);
+    for (out, p) in frame[at + 3..at + 67]
+        .iter_mut()
+        .zip(score.trail(m.clock[0]))
+    {
+        *out = p;
+    }
+    if let Some((begin, end, letters)) = score.lyric(time) {
+        let at = LYRICS + index * (1 + GLYPHS);
+        let len = letters.len().min(GLYPHS);
+        let style = match score.direction.as_ref().map(|plan| plan.world) {
+            Some(World::Garden | World::Sea | World::Tide) => 1.,
+            Some(World::Marquee) => 2.,
+            Some(World::Thread | World::Alloy | World::Iris | World::Portrait) => 3.,
+            None if score.character[0] + score.character[1] < 0.25 => 1.,
+            _ => 0.,
+        };
+        frame[at] = [time - begin, end - begin, len as f32, style];
+        frame[at + 1..at + 1 + len].copy_from_slice(&letters[..len]);
+    }
     frame[start] = std::array::from_fn(|k| m.power[k] * gains[k]);
     for (i, mut note) in score.notes(m.clock[0]).into_iter().enumerate() {
         note[1] *= gains[i / 8];
@@ -92,9 +136,10 @@ fn place(
         for (i, (out, value)) in row.iter_mut().flatten().zip(levels).enumerate() {
             *out = value
                 * match i {
-                    0..3 => lo,
-                    3..13 => body,
-                    _ => hi,
+                    0..3 => gains[0],
+                    3..6 => gains[1],
+                    6..13 => gains[2],
+                    _ => gains[3],
                 };
         }
     }

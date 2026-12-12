@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use wgpu::*;
 use winit::window::Window;
 
-use crate::Frame;
+use crate::{Frame, lettering::Lettering};
 
 pub struct Renderer {
     device: Device,
@@ -12,6 +12,7 @@ pub struct Renderer {
     pipeline: RenderPipeline,
     uniform: Buffer,
     bindings: BindGroup,
+    lettering: Lettering,
     surfaces: Option<RenderPipeline>,
     strands: Option<RenderPipeline>,
     exposure: Option<(Texture, BindGroup, Option<TextureView>)>,
@@ -50,24 +51,47 @@ impl Renderer {
         });
         let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::VERTEX_FRAGMENT,
-                ty: BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: uniform.size().try_into().ok(),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: uniform.size().try_into().ok(),
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX_FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
+        let lettering = Lettering::new(&device);
         let bindings = device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(
+                        &lettering
+                            .texture
+                            .create_view(&TextureViewDescriptor::default()),
+                    ),
+                },
+            ],
         });
         let source = format!("{}\n{}", include_str!("stage.wgsl"), program);
         let module = naga::front::wgsl::parse_str(&source)
@@ -192,6 +216,7 @@ impl Renderer {
             pipeline,
             uniform,
             bindings,
+            lettering,
             surfaces,
             strands,
             exposure: None,
@@ -275,6 +300,7 @@ impl Renderer {
     }
 
     fn draw(&mut self, texture: &Texture, frame: &Frame) -> CommandEncoder {
+        self.lettering.set(&self.queue, frame);
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::cast_slice(frame));
         let mut encoder = self.device.create_command_encoder(&Default::default());
