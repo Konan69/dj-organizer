@@ -165,28 +165,26 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+pub(crate) fn spectrum_color([low, mid, high]: [f32; 3]) -> (Color, f32) {
+    let bass = Color { r: 1.0, g: 0.07, b: 0.22, a: 1.0 };
+    let body = Color { r: 0.49, g: 0.17, b: 1.0, a: 1.0 };
+    let air = Color { r: 0.025, g: 0.46, b: 1.0, a: 1.0 };
+    let (m, h) = (mid * 1.65, high * 3.0);
+    let brightness = h / (low + m + h).max(0.00001);
+    (bass.mix(body, m / (low + m).max(0.00001)).mix(air, brightness), brightness)
+}
+
 pub(crate) fn wave_column(
-    mut shape: Shape, x: f32, width: f32, mid: f32, height: f32,
+    shape: Shape, x: f32, width: f32, mid: f32, height: f32,
     bands: [f32; 3], alpha: f32,
 ) -> Shape {
-    let [bass, mids, highs] = bands.map(|v| v * v);
-    let total = bass + mids + highs;
-    if height < 0.25 || total <= 0.0 {
+    if height < 0.25 {
         return shape;
     }
-    let blue = Color { r: 0.04, g: 0.29, b: 0.92, a: alpha };
-    let amber = Color { r: 1.0, g: 0.42, b: 0.065, a: alpha };
-    for (fraction, color) in [
-        (1.0, blue),
-        ((mids + highs) / total, amber),
-        (highs / total, INK.alpha(alpha)),
-    ] {
-        let half = height * fraction;
-        if half >= 0.25 {
-            shape = shape.rect([x, mid - half, width, half * 2.0], color);
-        }
-    }
-    shape
+    let (color, brightness) = spectrum_color(bands);
+    let inner = height * (0.24 + 0.5 * brightness);
+    shape.rect([x, mid - height, width, height * 2.0], color.alpha(alpha))
+        .rect([x, mid - inner, width, inner * 2.0], color.mix(INK, 0.25 + 0.5 * brightness).alpha(alpha))
 }
 
 pub(crate) fn waveform_canvas(

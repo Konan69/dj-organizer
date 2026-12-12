@@ -1195,9 +1195,6 @@ fn zoomed_wave_lane(
         if let Some(samples) = pcm.as_deref().filter(|v| !v.is_empty()) {
             let rate = f64::from(audio::DEFAULT_SAMPLE_RATE);
             let frame = |x| ((to_t(x).max(0.0) * rate) as usize).min(samples.len());
-            let warm = srgb_color(255, 89, 125);
-            let cool = srgb_color(67, 166, 255);
-            let body = srgb_color(188, 123, 255);
             let limit = mid - 5.0;
             for i in 0..w.ceil() as usize {
                 let x = i as f32;
@@ -1223,12 +1220,7 @@ fn zoomed_wave_lane(
                     let k = (t * b.rate) as usize;
                     Some([*b.low.get(k)?, *b.mid.get(k)?, *b.high.get(k)?])
                 });
-                let (color, brightness) = if let Some([low, mid, high]) = bands {
-                    let (l, m, h) = (low, mid * 1.65, high * 3.0);
-                    let total = (l + m + h).max(0.00001);
-                    let tint = warm.mix(body, m / (l + m).max(0.00001)).mix(cool, h / total);
-                    (tint, h / total)
-                } else { (rb_sec(), 0.0) };
+                let (color, brightness) = bands.map_or((rb_sec(), 0.0), crate::kit::spectrum_color);
                 let outer = (0.52 * peak + 0.65 * rms).min(1.0) * limit;
                 let inner = (rms * (0.50 + 0.52 * brightness)).min(1.0) * limit;
                 shape = shape.rect([x, mid-outer, 1.0, outer*2.0], color)

@@ -310,7 +310,7 @@ fn waveform(
             if let Some(bin) = samples.get(from..to.min(samples.len())).filter(|bin| !bin.is_empty()) {
                 let rms = (bin.iter().map(|v| v * v).sum::<f32>() / bin.len() as f32).sqrt();
                 let y = rms / max * (half - 4.0).max(0.0);
-                shape = kit::wave_column(shape, x, next - x, mid, y, [1.0, 0.0, 0.0], 0.95);
+                shape = shape.rect([x, mid-y, next-x, y*2.0], crate::SECONDARY);
             }
         }
         shape
@@ -322,7 +322,7 @@ fn waveform(
     {
         let len = b.low.len().min(b.mid.len()).min(b.high.len());
         if len > 0 {
-            let step = 2u32;
+            let step = 1u32;
             let mut px = x0.floor() as u32;
             let end_px = x1.ceil() as u32;
             while px < end_px {
