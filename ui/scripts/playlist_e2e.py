@@ -50,6 +50,12 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
     run(source, {"hold": "shift"}, drag, {"hold": ""}, save, {"key": "undo-membership"})
     con = sqlite3.connect(root / "library.db")
     rows = con.execute("SELECT playlist_id,track_id FROM memberships ORDER BY playlist_id,sort").fetchall()
-    con.close()
     assert rows == [(1, 2), (1, 3), (1, 1), (2, 2)], rows
-    print("Playlist order, Decks, Grid queue playback, copy, move and undo passed.")
+    con.execute("INSERT INTO playlists(id,name,kind) VALUES(3,'Last night','history')")
+    con.execute("INSERT INTO tracks(id,path,filename,title) VALUES(4,'Delta.wav','Delta.wav','Delta')")
+    con.execute("INSERT INTO memberships(playlist_id,track_id) VALUES(3,4)")
+    con.commit()
+    con.close()
+    keys = run({"key": "unfiled"})
+    assert [k for k in keys if k.startswith("play-")] == ["play-4"], keys
+    print("Playlist order, Decks, Grid queue playback, copy, move, undo and No playlist passed.")

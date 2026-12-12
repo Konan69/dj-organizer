@@ -233,10 +233,10 @@ pub(super) fn actions(s: &State, k: &Kit, layer: &mut Vec<El>, ids: &[Id]) -> El
     }
     menu = menu.item(item("Analyze", "analyze-selected", |s| s.enqueue_analysis(&s.library.selected())));
     if ids.iter().any(|id| s.facts.get(id).and_then(|f| f.loudness).and_then(|l| l.integrated_lufs).is_none()) {
-        menu = menu.item(item("Measure auto-gain", "measure-selected-loudness", |s| s.enqueue_loudness(&s.library.selected())));
+        menu = menu.item(item("Measure loudness", "measure-selected-loudness", |s| s.enqueue_loudness(&s.library.selected())).description("Optional for auto-gain"));
     }
     let restore = s.library.collection == Collection::Pending;
-    menu.separator().item(MenuItem::new(if restore { "Restore" } else { "Mark for deletion" })
+    menu.separator().item(MenuItem::new(if restore { "Keep files" } else { "Mark for deletion" })
         .key("stage-delete").danger(!restore).on_select(move |s: &mut State| {
             s.library.menu = None;
             stage(s, restore);

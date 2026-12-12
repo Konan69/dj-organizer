@@ -49,6 +49,7 @@ pub struct LibraryTrack {
     pub bitrate: Option<i64>,
     pub favorite: bool,
     pub playlists: Vec<Id>,
+    pub unfiled: bool,
     pub pending_delete: bool,
 }
 
@@ -256,8 +257,10 @@ impl Backend {
             let db = &store.conn;
             let mut memberships: HashMap<Id, Vec<Id>> = HashMap::new();
             let lists = store.playlists()?;
+            let mut filed = HashSet::new();
             for p in &lists {
                 for &id in &p.track_ids {
+                    if p.kind == PlaylistKind::Playlist { filed.insert(id); }
                     memberships.entry(id).or_default().push(p.id);
                 }
             }
@@ -288,6 +291,7 @@ impl Backend {
                         size: row.get(9)?,
                         added_at: row.get(10)?,
                         playlists: memberships.remove(&id).unwrap_or_default(),
+                        unfiled: !filed.contains(&id),
                         pending_delete: pending.contains(&id),
                     })
                 })?
@@ -330,7 +334,7 @@ impl Backend {
             LibraryState {
                 counts: LibraryCounts {
                     tracks: tracks.len(),
-                    unfiled: tracks.iter().filter(|t| t.playlists.is_empty()).count(),
+                    unfiled: tracks.iter().filter(|t| t.unfiled).count(),
                     favorites: tracks.iter().filter(|t| t.favorite).count(),
                     pending_deletes: pending.len(),
                     duplicates: duplicates.count,

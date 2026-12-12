@@ -128,6 +128,12 @@ impl Default for Library {
 
 impl Library {
     pub fn refresh(&mut self, data: &LibraryState, facts: &HashMap<Id, TrackFacts>) {
+        if data.counts.pending_deletes == 0 {
+            self.filters.staged = false;
+            if self.collection == Collection::Pending {
+                self.collection = Collection::All;
+            }
+        }
         self.playlist_names = data
             .playlists
             .iter()
@@ -143,7 +149,7 @@ impl Library {
         let relevant = |t: &Track| match self.collection {
             Collection::All => true,
             Collection::Favourites => t.favorite,
-            Collection::Unfiled => t.playlists.is_empty(),
+            Collection::Unfiled => t.unfiled,
             Collection::Pending => t.pending_delete,
             Collection::Playlist(id) => t.playlists.contains(&id),
         };
@@ -438,7 +444,7 @@ fn stage(s: &mut State, restore: bool) {
 fn track_title(s: &State, track: &Track, compact: bool) -> El {
     let color = if s.player.id == Some(track.id) {
         ACCENT
-    } else if track.pending_delete {
+    } else if track.pending_delete && s.library.collection != Collection::Pending {
         MUTED
     } else {
         INK
@@ -450,7 +456,7 @@ fn track_title(s: &State, track: &Track, compact: bool) -> El {
     let mut title = row().shrink().gap(8.0).center_y().child(if s.library.mode == Mode::Grid {
         name.wrap().max_lines(2).help(track.name())
     } else {
-        name.truncate()
+        name.truncate().help(&track.filename)
     });
     if track.favorite {
         title = title.child(kit::icon("starFill", 14.0, SECONDARY));
@@ -459,8 +465,8 @@ fn track_title(s: &State, track: &Track, compact: bool) -> El {
     if track.ext != "m4a" {
         tags.push(kit::format_badge(&track.ext));
     }
-    if track.pending_delete {
-        tags.push(kit::chip("Deleting", kit::Tone::Danger));
+    if track.pending_delete && s.library.collection != Collection::Pending {
+        tags.push(kit::icon("trash", 15.0, WARN).help("Marked for deletion"));
     }
     title.children(tags)
 }
@@ -637,14 +643,14 @@ fn table(s: &State, k: &Kit) -> El {
             .min(136.0)
             .resizable(false),
     );
-    if !compact {
+    if !compact && s.library.collection != Collection::Pending {
         table = table.column(
             TableColumn::new("shape", "Shape")
                 .width(148.0)
                 .resizable(false),
         );
     }
-    if !matches!(s.library.collection, Collection::Playlist(_)) {
+    if !matches!(s.library.collection, Collection::Playlist(_) | Collection::Unfiled) {
         table = table.column(
             TableColumn::new("playlists", "Playlists")
                 .flex(0.35)
@@ -932,7 +938,6 @@ fn rail_item(
         ACCENT
     } else {
         match dest {
-            Collection::Unfiled => WARN,
             Collection::Pending => rune::oklch(0.78, 0.15, 10.0),
             _ => MUTED,
         }
@@ -1077,18 +1082,24 @@ fn rail(s: &State, k: &Kit, data: &LibraryState) -> El {
             Collection::Unfiled,
             "unfiled",
             "folder",
-            "Unfiled",
+            "No playlist",
             n.unfiled,
         ),
         (
             Collection::Pending,
             "pending-deletes",
             "trash",
-            "Pending deletes",
+            "Files to delete",
             n.pending_deletes,
         ),
     ] {
-        nav = nav.child(rail_item(s, k, dest, key, icon, title, count));
+        if dest == Collection::Pending && count == 0 { continue; }
+        let item = rail_item(s, k, dest, key, icon, title, count);
+        nav = nav.child(match dest {
+            Collection::Unfiled => item.help("Tracks outside your playlists. Smart lists and play history don’t count."),
+            Collection::Pending => item.help("Files marked for deletion are still on disk."),
+            _ => item,
+        });
     }
     let query = s.library.playlist_query.text.trim().to_lowercase();
     nav = nav.child(group("Playlists").mt(12.0))
@@ -1310,10 +1321,11 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             ("2+ playlists", "filter-shared", 0, f.shared, |f| {
                 f.shared = !f.shared
             }),
-            ("Deleting", "filter-deleting", 0, f.staged, |f| {
-                f.staged = !f.staged
-            }),
         ];
+        if data.counts.pending_deletes > 0 || f.staged {
+            pill_specs.push(("Files to delete", "filter-deleting", data.counts.pending_deletes,
+                f.staged, |f| f.staged = !f.staged));
+        }
         if headroom_count > 0 || f.headroom {
             pill_specs.push((
                 "Headroom",
@@ -1334,7 +1346,7 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
         }
         if no_loudness_count > 0 || f.no_loudness {
             pill_specs.push((
-                "No auto-gain",
+                "Missing loudness",
                 "filter-no-loudness",
                 no_loudness_count,
                 f.no_loudness,
@@ -1539,6 +1551,10 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                         s.library.picker = None;
                         s.library.clear_selection()
                     })))
+            .children((s.library.collection == Collection::Pending).then(|| {
+                button("Keep files", "keep-files", k, |s| stage(s, true)).h(34.0).px(14.0)
+                    .help("Remove the selected files from the deletion list")
+            }))
             .child(button(if added { "In set" } else { "Add to set" }, "set-selected", k,
                 |s| set::add_tracks(s, s.library.selected()))
                 .size(96.0, 34.0).fill(if added { RAISED } else { ACCENT.alpha(0.19) })
@@ -1571,8 +1587,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
     let (title, total) = match s.library.collection {
         Collection::All => ("All tracks", data.counts.tracks),
         Collection::Favourites => ("Favourites", data.counts.favorites),
-        Collection::Unfiled => ("Unfiled", data.counts.unfiled),
-        Collection::Pending => ("Pending deletes", data.counts.pending_deletes),
+        Collection::Unfiled => ("Not in a playlist", data.counts.unfiled),
+        Collection::Pending => ("Files to delete", data.counts.pending_deletes),
         Collection::Playlist(id) => data
             .playlists
             .iter()
@@ -1627,19 +1643,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
             move |s| s.library.mode = mode,
         ));
     }
-    let missing_loudness = data
-        .tracks
-        .iter()
-        .filter(|t| {
-            s.facts.get(&t.id).is_some_and(|f| {
-                f.beat_source.is_some()
-                    && f.loudness.and_then(|l| l.integrated_lufs).is_none()
-            })
-        })
-        .count();
-    let loudness_action = if s.analysis_status.pending > 0 {
+    let progress = if s.analysis_status.pending > 0 {
         let label = if s.analysis_status.loudness_only {
-            format!("Measuring auto-gain · {} left", s.analysis_status.pending)
+            format!("Measuring loudness · {} left", s.analysis_status.pending)
         } else {
             format!("Analyzing · {} left", s.analysis_status.pending)
         };
@@ -1650,26 +1656,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
                 .child(kit::chip(&label, kit::Tone::Accent))
                 .child(button("Stop", "stop-analysis", k, |s| s.cancel_analysis())),
         )
-    } else if missing_loudness > 0 {
-        Some(row().center_y().child(clickable(
-            row()
-                .h(32.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
-                .radius(8.0)
-                .fill(RAISED)
-                .border(1.0, LINE)
-                .hover_fill(CONTROL)
-                .child(
-                    text(format!("Measure auto-gain ({missing_loudness})"))
-                        .font(TextStyle::new(13.0, 550.0))
-                        .color(SECONDARY),
-                ),
-            "Optional: measure LUFS so Auto-gain keeps tracks at the same volume (keeps rekordbox beatgrids, phrases, key, and cues)",
-            "upgrade-library-loudness",
-            |s| s.enqueue_missing_loudness(),
-        )))
     } else {
         None
     };
@@ -1710,17 +1696,21 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>, width: f32) -> El {
                 .gap(12.0)
                 .child(name)
                 .child(el().grow(1.0))
-                .children(loudness_action)
+                .children(progress)
                 .children(match s.library.collection {
                     Collection::Playlist(id) if total > 0 => Some(
-                        button("Open in Decks", "playlist-decks", k, move |s| {
+                        button("Browse in Practice", "playlist-decks", k, move |s| {
                             crate::views::practise::open_playlist(s, id);
-                        }).h(32.0).help("Open the whole playlist without changing the loaded tracks")
+                        }).h(32.0).help("Show this playlist below the decks. Loaded tracks stay in place.")
                     ),
                     _ => None,
                 })
                 .child(modes),
         )
+        .children((s.library.collection == Collection::Pending && total > 0).then(|| {
+            text("These files are still on disk. Applying changes moves them to the Recycle Bin.")
+                .font(k.ty.text_small).color(SECONDARY).px(24.0).pb(12.0).wrap()
+        }))
         .child(toolbar(s, k, data, s.library.selected(), layer));
     if let Some(mode) = s.library.picker {
         main = main.child(picker(s, k, data, mode));

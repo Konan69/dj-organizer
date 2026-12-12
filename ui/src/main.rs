@@ -381,13 +381,18 @@ impl State {
         self.sync_analysis_status();
     }
 
-    pub(crate) fn enqueue_missing_loudness(&mut self) {
-        if let Some(queue) = self.analysis_queue.as_ref()
-            && let Err(error) = queue.enqueue_missing_loudness()
-        {
-            self.notice = Some(error.to_string());
-        }
+    pub(crate) fn analyze_missing(&mut self, loudness: bool) {
+        self.menu = false;
+        let Some(queue) = &self.analysis_queue else { return };
+        let result = if loudness { queue.enqueue_missing_loudness() } else { queue.enqueue_missing() };
         self.sync_analysis_status();
+        self.notice = match result {
+            Ok(0) if self.analysis_status.pending > 0 => None,
+            Ok(0) if loudness => Some("Loudness is already measured for all tracks.".into()),
+            Ok(0) => Some("All tracks have beat grids and waveforms.".into()),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        };
     }
 
     pub(crate) fn cancel_analysis(&mut self) {
@@ -531,8 +536,7 @@ fn duration(seconds: f64) -> String {
     }
 }
 
-fn top(s: &State) -> El {
-    use views::modals::Tool;
+fn top(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut tabs = row().center_y().gap(4.0);
     for (tab, title) in [
         (Tab::Library, "Library"),
@@ -563,29 +567,6 @@ fn top(s: &State) -> El {
             move |s| switch_tab(s, tab),
         ));
     }
-    let (status, tool, stale) = s
-        .data
-        .as_ref()
-        .map_or(("".to_owned(), Tool::Ops, false), |d| {
-            if d.pending_rekordbox > 0 {
-                (
-                    format!(
-                        "{}{} to apply",
-                        if d.rekordbox_stale { "About " } else { "" },
-                        d.pending_rekordbox
-                    ),
-                    Tool::Changes,
-                    d.rekordbox_stale,
-                )
-            } else if !d.changes_clean {
-                ("Changes staged".into(), Tool::Changes, d.rekordbox_stale)
-            } else {
-                ("In sync".into(), Tool::Ops, d.rekordbox_stale)
-            }
-        });
-    let ok = oklch(0.8, 0.16, 150.0);
-    let owed = matches!(tool, Tool::Changes);
-    let dot = if owed { WARN } else { ok };
     let set = views::set::summary(s);
     let name = set.as_ref().map_or("Untitled set", |d| d.name.as_str());
     let summary = set.as_ref().map_or("Opening…".into(), |d| {
@@ -683,47 +664,7 @@ fn top(s: &State) -> El {
                         .color(views::practise::rb_green()),
                 );
             }
-            right
-                .child(clickable(
-                    row()
-                        .h(34.0)
-                        .px(14.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(6.0)
-                        .hover_fill(RAISED)
-                        .child(
-                            el().size(7.0, 7.0)
-                                .radius(7.0)
-                                .fill(if stale { Color::TRANSPARENT } else { dot })
-                                .border(if stale { 1.5 } else { 0.0 }, dot),
-                        )
-                        .child(
-                            text(status.clone())
-                                .font(TextStyle::new(13.0, 550.0))
-                                .color(if owed { WARN } else { SECONDARY }),
-                        ),
-                    status,
-                    "sync-status",
-                    move |s| {
-                        s.set_picker = None;
-                        s.modal = Some(tool);
-                        views::modals::on_open(s, tool);
-                    },
-                ))
-                .child(clickable(
-                    el().size(38.0, 38.0)
-                        .radius(8.0)
-                        .center()
-                        .hover_fill(CONTROL)
-                        .child(kit::icon("more", 18.0, SECONDARY)),
-                    "Library tools",
-                    "library-tools",
-                    |s| {
-                        s.set_picker = None;
-                        s.menu = !s.menu;
-                    },
-                ))
+            right.children((s.tab == Tab::Library).then(|| views::modals::menu(s, k, layer)))
         })
 }
 
@@ -986,10 +927,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if matches!(s.tab, Tab::Library | Tab::Set) && !s.player.expanded {
         shell = shell.child(player::backdrop(s, motion, None));
     }
-    shell = shell.child(top(s));
-    if s.menu {
-        shell = shell.child(views::modals::menu(s, &k));
-    }
+    shell = shell.child(top(s, &k, &mut layer));
     shell = shell.child(body.grow(1.0).min_h(0.0));
     if matches!(s.tab, Tab::Library | Tab::Set) && (s.player.id.is_some() || !s.player.queue.is_empty()) {
         shell = shell.child(player::view(s, &k));

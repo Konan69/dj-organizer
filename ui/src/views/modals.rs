@@ -28,7 +28,7 @@ impl Tool {
             Self::Staging => "Pull new music",
             Self::Upstream => "Compare with YouTube Music",
             Self::Stores => "Compare rekordbox and disk",
-            Self::Changes => "Changes to apply",
+            Self::Changes => "Review changes",
             Self::Duplicates => "Duplicates",
             Self::Ops => "Change log",
         }
@@ -54,29 +54,46 @@ pub(crate) struct ToolsState {
     duplicates: changes::Duplicates,
 }
 
-pub(crate) fn menu(s: &State, k: &Kit) -> El {
-    let mut menu = row().fill(SURFACE).padding(8.0).gap(6.0);
-    for tool in [
-        Tool::Staging,
-        Tool::Upstream,
-        Tool::Stores,
-        Tool::Changes,
-        Tool::Duplicates,
-        Tool::Ops,
-    ] {
-        let n = s.data.as_ref().map_or(0, |d| d.counts.duplicates);
-        let label = if tool == Tool::Duplicates && n > 0 {
-            format!("Duplicates ({n})")
-        } else {
-            tool.label().into()
-        };
-        menu = menu.child(button(label, tool.label(), k, move |s| {
+pub(crate) fn menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    use rune_kit::{Menu, MenuItem, Placement};
+    let trigger = crate::clickable(
+        row().h(34.0).px(10.0).gap(7.0).radius(6.0).center_y().hover_fill(RAISED)
+            .child(text("Tools").font(TextStyle::new(14.0, 550.0)).color(crate::SECONDARY))
+            .child(kit::icon("chevronDown", 16.0, MUTED)),
+        "Library tools", "library-tools", |s| {
+            s.set_picker = None;
+            s.menu = !s.menu;
+        },
+    );
+    let mut menu = Menu::new("tools").trigger(trigger).open(s.menu)
+        .placement(Placement::BottomEnd).min_width(270.0).surface_fill(RAISED)
+        .on_close(|s: &mut State| s.menu = false);
+    for tool in [Tool::Staging, Tool::Upstream, Tool::Duplicates, Tool::Stores, Tool::Changes, Tool::Ops] {
+        if tool == Tool::Stores { menu = menu.separator(); }
+        let mut item = MenuItem::new(tool.label()).key(tool.label());
+        if let Some(data) = &s.data {
+            if tool == Tool::Duplicates && data.counts.duplicates > 0 {
+                item = item.badge(data.counts.duplicates.to_string());
+            } else if tool == Tool::Changes && data.pending_rekordbox > 0 {
+                let n = data.pending_rekordbox;
+                let count = if data.rekordbox_stale { format!("About {n}") } else { n.to_string() };
+                item = item.description(format!("{count} pending for Rekordbox"));
+            }
+        }
+        menu = menu.item(item.on_select(move |s: &mut State| {
             s.menu = false;
             s.modal = Some(tool);
             on_open(s, tool);
         }));
     }
-    menu
+    menu.separator().group_label("Library analysis")
+        .item(MenuItem::new("Analyze tracks").key("analyze-missing")
+            .description("Fill in missing beat grids and waveforms")
+            .on_select(|s: &mut State| s.analyze_missing(false)))
+        .item(MenuItem::new("Measure loudness").key("upgrade-library-loudness")
+            .description("Optional for auto-gain")
+            .on_select(|s: &mut State| s.analyze_missing(true)))
+        .build(k, layer)
 }
 
 pub(crate) fn on_open(s: &mut State, tool: Tool) {
