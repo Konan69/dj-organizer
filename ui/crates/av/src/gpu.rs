@@ -12,8 +12,9 @@ pub struct Renderer {
     pipeline: RenderPipeline,
     uniform: Buffer,
     bindings: BindGroup,
+    surfaces: Option<RenderPipeline>,
     strands: Option<RenderPipeline>,
-    exposure: Option<(Texture, BindGroup)>,
+    exposure: Option<(Texture, BindGroup, Option<TextureView>)>,
     surface: Option<Surface<'static>>,
     format: TextureFormat,
 }
@@ -72,7 +73,8 @@ impl Renderer {
         let module = naga::front::wgsl::parse_str(&source)
             .map_err(|error| anyhow::anyhow!(error.emit_to_string(&source)))?;
         let draws_strands = module.entry_points.iter().any(|ep| ep.name == "strand");
-        let light_layout = draws_strands.then(|| {
+        let draws_surfaces = module.entry_points.iter().any(|ep| ep.name == "skin");
+        let light_layout = (draws_strands || draws_surfaces).then(|| {
             device.create_bind_group_layout(&BindGroupLayoutDescriptor {
                 label: None,
                 entries: &[
@@ -81,7 +83,11 @@ impl Renderer {
                         visibility: ShaderStages::FRAGMENT,
                         ty: BindingType::Texture {
                             sample_type: TextureSampleType::Float { filterable: true },
-                            view_dimension: TextureViewDimension::D2,
+                            view_dimension: if draws_surfaces {
+                                TextureViewDimension::D2Array
+                            } else {
+                                TextureViewDimension::D2
+                            },
                             multisampled: false,
                         },
                         count: None,
@@ -132,7 +138,13 @@ impl Renderer {
                     ..Default::default()
                 },
                 multisample: Default::default(),
-                depth_stencil: None,
+                depth_stencil: (draws_surfaces && vs != "vertex").then_some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(vs == "skin"),
+                    depth_compare: Some(CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multiview_mask: None,
                 cache: None,
             })
@@ -143,6 +155,14 @@ impl Renderer {
             PrimitiveTopology::TriangleList,
             format.into(),
         );
+        let surfaces = draws_surfaces.then(|| {
+            build(
+                "skin",
+                "shade",
+                PrimitiveTopology::TriangleStrip,
+                TextureFormat::Rgba16Float.into(),
+            )
+        });
         let strands = draws_strands.then(|| {
             let additive = BlendComponent {
                 src_factor: BlendFactor::One,
@@ -172,6 +192,7 @@ impl Renderer {
             pipeline,
             uniform,
             bindings,
+            surfaces,
             strands,
             exposure: None,
             surface,
@@ -201,7 +222,7 @@ impl Renderer {
         }
     }
 
-    fn expose(&self, size: Extent3d) -> (Texture, BindGroup) {
+    fn expose(&self, size: Extent3d) -> (Texture, BindGroup, Option<TextureView>) {
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("filament radiance"),
             size,
@@ -233,37 +254,70 @@ impl Renderer {
                 },
             ],
         });
-        (texture, group)
+        let depth = self.surfaces.as_ref().map(|_| {
+            self.device
+                .create_texture(&TextureDescriptor {
+                    label: Some("stage depth"),
+                    size: Extent3d {
+                        depth_or_array_layers: 1,
+                        ..size
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Depth32Float,
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        (texture, group, depth)
     }
 
     fn draw(&mut self, texture: &Texture, frame: &Frame) -> CommandEncoder {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::cast_slice(frame));
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if let Some(pipeline) = &self.strands {
+        if self.strands.is_some() || self.surfaces.is_some() {
+            let mut size = texture.size();
+            if self.surfaces.is_some() {
+                size.depth_or_array_layers = 2;
+            }
             if self
                 .exposure
                 .as_ref()
-                .is_none_or(|(t, _)| t.size() != texture.size())
+                .is_none_or(|(t, ..)| t.size() != size)
             {
-                self.exposure = Some(self.expose(texture.size()));
+                self.exposure = Some(self.expose(size));
             }
-            let view = self
-                .exposure
-                .as_ref()
-                .unwrap()
-                .0
-                .create_view(&Default::default());
-            let mut pass = begin(&mut encoder, &view);
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.bindings, &[]);
-            pass.draw(0..513, 0..1536);
+            let (film, _, depth) = self.exposure.as_ref().unwrap();
+            for deck in 0..size.depth_or_array_layers {
+                let view = film.create_view(&TextureViewDescriptor {
+                    dimension: Some(TextureViewDimension::D2),
+                    base_array_layer: deck,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let mut pass = begin(&mut encoder, &view, depth.as_ref());
+                if self.surfaces.is_some() && frame[8 + 8 * deck as usize][0] <= 0. {
+                    continue;
+                }
+                pass.set_bind_group(0, &self.bindings, &[]);
+                if let Some(pipeline) = &self.surfaces {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(0..130, deck * 2048..(deck + 1) * 2048);
+                }
+                if let Some(pipeline) = &self.strands {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(0..513, deck * 1536..(deck + 1) * 1536);
+                }
+            }
         }
         let view = texture.create_view(&Default::default());
-        let mut pass = begin(&mut encoder, &view);
+        let mut pass = begin(&mut encoder, &view, None);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
-        if let Some((_, group)) = &self.exposure {
+        if let Some((_, group, _)) = &self.exposure {
             pass.set_bind_group(1, group, &[]);
         }
         pass.draw(0..3, 0..1);
@@ -361,7 +415,11 @@ impl Renderer {
     }
 }
 
-fn begin<'a>(encoder: &'a mut CommandEncoder, view: &TextureView) -> RenderPass<'a> {
+fn begin<'a>(
+    encoder: &'a mut CommandEncoder,
+    view: &TextureView,
+    depth: Option<&TextureView>,
+) -> RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
         color_attachments: &[Some(RenderPassColorAttachment {
             view,
@@ -372,6 +430,14 @@ fn begin<'a>(encoder: &'a mut CommandEncoder, view: &TextureView) -> RenderPass<
                 store: StoreOp::Store,
             },
         })],
+        depth_stencil_attachment: depth.map(|view| RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(1.),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
         ..Default::default()
     })
 }

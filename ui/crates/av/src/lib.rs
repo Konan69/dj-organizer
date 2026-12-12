@@ -10,8 +10,12 @@ use analyze::visual::{Moment, Score};
 use anyhow::{Context, Result, ensure};
 use gpu::Renderer;
 
-type Frame = [[f32; 4]; 33 + 513 + 64];
-const EMPTY: Frame = [[0.; 4]; 33 + 513 + 64];
+const MUSIC: usize = 33 + 513 + 64;
+const SPECTRUM: usize = MUSIC + 2 * 59;
+const ACTIVITY: usize = SPECTRUM + 2 * 128;
+const SIZE: usize = ACTIVITY + 2;
+type Frame = [[f32; 4]; SIZE];
+const EMPTY: Frame = [[0.; 4]; SIZE];
 
 fn place(
     frame: &mut Frame,
@@ -62,6 +66,38 @@ fn place(
         m.focus,
         score.identity,
     ]);
+    let start = MUSIC + 59 * index;
+    let gains = [lo, body, body, hi];
+    frame[ACTIVITY + index] = m.activity;
+    frame[start] = std::array::from_fn(|k| m.power[k] * gains[k]);
+    for (i, mut note) in score.notes(m.clock[0]).into_iter().enumerate() {
+        note[1] *= gains[i / 8];
+        frame[start + i + 1] = note;
+    }
+    frame[start + 33] = score.character;
+    frame[start + 34..start + 50].copy_from_slice(&score.pattern);
+    if let Some(refrain) = score.refrain(m.clock[0]) {
+        frame[start + 50] = refrain;
+        let lead = score.notes(refrain[2]);
+        for (out, n) in frame[start + 51..start + 59].iter_mut().zip(&lead[16..24]) {
+            *out = *n;
+            out[1] *= body;
+        }
+    }
+    let start = SPECTRUM + 128 * index;
+    for (row, levels) in frame[start..start + 128]
+        .chunks_exact_mut(4)
+        .zip(score.spectrum(m.clock[0]))
+    {
+        for (i, (out, value)) in row.iter_mut().flatten().zip(levels).enumerate() {
+            *out = value
+                * match i {
+                    0..3 => lo,
+                    3..13 => body,
+                    _ => hi,
+                };
+        }
+    }
 }
 
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {

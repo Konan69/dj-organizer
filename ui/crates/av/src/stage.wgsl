@@ -18,6 +18,17 @@ struct Parts {
     focus: vec4f,
     identity: vec4f,
 }
+struct Performance {
+    power: vec4f,
+    bass: array<vec4f,8>,
+    body: array<vec4f,8>,
+    melody: array<vec4f,8>,
+    air: array<vec4f,8>,
+    character: vec4f,
+    pattern: array<vec4f,16>,
+    refrain: vec4f,
+    original: array<vec4f,8>,
+}
 struct Frame {
     view: vec4f,
     decks: array<Voice, 2>,
@@ -25,6 +36,9 @@ struct Frame {
     parts: array<Parts, 2>,
     trace: array<vec4f, 513>,
     attacks: array<vec4f, 64>,
+    music: array<Performance, 2>,
+    spectrum: array<array<vec4f,128>,2>,
+    activity: array<vec4f,2>,
 }
 @group(0) @binding(0) var<uniform> stage: Frame;
 
