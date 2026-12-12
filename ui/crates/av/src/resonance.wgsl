@@ -223,7 +223,9 @@ fn plain(ro:vec3f,rd:vec3f,m:Music,v:Vista)->vec4f {
         t=min(water,t+max(0.015,0.32*d));
     }
     let p=ro+rd*t;
-    let atmosphere=weather(ro,rd,v);
+    // The volumetric layer is visible only beyond the fog or above the ridge.
+    var atmosphere=vec3f(0.);
+    if t>40. || (p.y>10. && rd.y>0.) {atmosphere=weather(ro,rd,v);}
     let fog=mix(v.horizon*0.47,v.zenith,0.56)+v.light*(0.49*exp(-4.*length(rd-v.sun)));
     if t>110. || (p.y>10. && rd.y>0.) {return vec4f(atmosphere,115.);}
     if t<water && p.y-hit>0.001*t {return vec4f(mix(fog,atmosphere,smoothstep(40.,88.,t)),t);}
@@ -369,11 +371,12 @@ fn valley(point:vec2f,m:Music)->vec3f {
     let turn=rotate(vec2f(ray.x,tilt.y),-stage.view.z);
     let rd=vec3f(turn.x,tilt.x,turn.y);
     let b=anatomy(m,ro);
-    let specimen=insect(ro,rd,b,v);
+    var specimen=vec4f(0.);
+    if m.focus.x>0.38 {specimen=insect(ro,rd,b,v);}
     let base=plain(ro,rd,m,v);
     var setting=base.rgb;
     let bodyWeight=1.-smoothstep(0.23,0.62,1.-m.focus.x);
-    if rd.y<0. && abs(ro.y+base.a*rd.y)<0.008 {
+    if bodyWeight>0. && rd.y<0. && abs(ro.y+base.a*rd.y)<0.008 {
         let reflected=normalize(vec3f(rd.x,-rd.y+0.068*(vapour(point*vec2f(5.,107.)+m.flow)-0.5),rd.z));
         let under=insect(vec3f(ro.x,-ro.y,ro.z),reflected,b,v);
         if under.a>0. {setting=mix(setting,under.rgb,bodyWeight*0.67);}
@@ -503,16 +506,17 @@ fn city(ro:vec3f,rd:vec3f,m:Music,arrival:f32)->vec4f {
     return vec4f(light,max(visible,smoothstep(0.66,0.97,arrival)));
 }
 
-fn vault(point:vec2f,m:Music,arrival:f32,background:vec3f)->vec3f {
+fn vault(point:vec2f,m:Music,arrival:f32)->vec3f {
     let p=m.flow*0.29;
     let ro=vec3f(sin(p)*0.31,cos(p*1.21)*0.24,0.);
     let ray=normalize(vec3f(rotate(point,0.36*sin(p)+m.sweep),0.66-0.19*m.arc.z-0.087*echoAt(0.).x));
     let turn=rotate(ray.xz,-stage.view.z+arrival*(0.71+0.77*sin(p*0.46)+0.5*m.signature.y)*(1.-smoothstep(0.71,0.96,m.memory)));
     let rd=vec3f(turn.x,ray.y,turn.y);
     let film=city(ro,rd,m,arrival);
-    var under=background;
-    if film.a<0.999 && arrival>0.999 && m.memory>0.71 {
-        under=valley(point,m)*0.67+0.42*film.rgb;
+    var under=vec3f(0.);
+    if film.a<0.999 {
+        under=valley(point,m);
+        if arrival>0.999 {under=under*0.67+0.42*film.rgb;}
     }
     return mix(under,pow(1.-exp(-film.rgb*1.9),vec3f(1.26)),film.a);
 }
@@ -528,12 +532,22 @@ struct Melt {
     teeth:f32,
     depth:f32,
     separation:f32,
+    lattice:f32,
 }
 
 fn melt(m:Music)->Melt {
     return Melt(m.flow*1.04,m.voices.x,m.voices.y,
         m.form.y,m.form.x,0.31*m.flow+0.45*m.sweep,
-        0.28*sin(0.77*m.flow)+0.27*m.form.w,m.voices.z,2.+round(8.*m.signature.z),m.signature.w,smoothstep(0.76,0.96,m.memory));
+        0.28*sin(0.77*m.flow)+0.27*m.form.w,m.voices.z,2.+round(8.*m.signature.z),m.signature.w,smoothstep(0.76,0.96,m.memory),smoothstep(0.29,0.64,m.pose.z));
+}
+
+// Unroll the surface along a torsion axis as the balance of overtones changes.
+fn ribbon(p:vec3f,g:Melt,neck:f32,bow:f32)->f32 {
+    let span=abs(p.y-bow);
+    let warp=p.z-0.31*sin(5.4*p.x+g.drift*0.31)*sin(2.9*p.y-g.drift);
+    let f=abs(fract(2.69*span+0.5)-0.5);
+    let body=abs(warp)-0.042-g.crest*0.04;
+    return max(max(body,(0.081-f)*0.21),span-neck-0.31);
 }
 
 fn pool(world:vec3f,g:Melt)->vec3f {
@@ -560,7 +574,18 @@ fn pool(world:vec3f,g:Melt)->vec3f {
     let cage=max(string-0.035,abs(p.y)-0.82+0.17*wave);
     let metric=mix(0.126,0.51,smoothstep(0.0,0.72,min(d,cage)));
     let pieces=max(min(d,cage),blades-0.174-pow(1.-g.separation,2.));
-    return vec3f(pieces*metric,flute,wave);
+    if g.lattice==0. {return vec3f(pieces*metric,flute,wave);}
+    let twist=rotate(world.yz-vec2f(0.17,0.),g.drift*0.48+0.88*world.x);
+    let split=vec3f(world.x,twist.x,twist.y);
+    let neck=0.31+0.29*g.pinch;
+    let bow=1.15*sin(2.1*split.x+0.61*g.drift)+0.31*cos(g.drift-split.x*g.teeth);
+    let sheet=max(ribbon(split,g,neck,bow),length(world)-2.97);
+    let inner=pieces+0.63*pow(g.lattice,4.);
+    let outer=sheet+0.34*pow(1.-g.lattice,4.);
+    let join=0.03+0.11*g.lattice*(1.-g.lattice);
+    let amount=clamp(0.5+0.5*(inner-outer)/join,0.,1.);
+    let skin=mix(inner,outer,amount)-amount*(1.-amount)*join;
+    return vec3f(skin*mix(metric,0.15,amount),flute,wave);
 }
 
 fn stripLight(r:vec3f,m:Music)->vec3f {
@@ -612,15 +637,18 @@ fn confluence(p:vec3f,s:Confluence)->vec4f {
 fn lacquer(ro:vec3f,rd:vec3f,m:Music)->vec4f {
     let s=streams(m);
     let b=dot(ro,rd);
-    let disc=b*b-dot(ro,ro)+10.;
-    var dist=max(0.035,-b-sqrt(max(0.,disc)));
+    let distance=length(s.axis);
+    let reach=max(3.16,max(distance*s.w+3.*sqrt(1.-s.w),distance*(1.-s.w)+3.*sqrt(s.w)));
+    let disc=b*b-dot(ro,ro)+reach*reach;
+    if disc<0. || b>reach {return vec4f(0.);}
+    var dist=max(0.035,-b-sqrt(disc));
     var h=vec4f(0.);
     for (var i=0;i<134;i++) {
         h=confluence(ro+rd*dist,s);
-        if h.x<dist*0.00065 || dist> -b+3.16 {break;}
+        if h.x<dist*0.00065 || dist> -b+reach {break;}
         dist+=h.x;
     }
-    if disc<0. || h.x>=dist*0.00065 || dist> -b+3.16 {return vec4f(0.);}
+    if h.x>=dist*0.00065 || dist> -b+reach {return vec4f(0.);}
     let p=ro+dist*rd;
     let e=vec2f(0.001,-0.001)*dist;
     let n=normalize(e.xyy*confluence(p+e.xyy,s).x+
@@ -664,24 +692,26 @@ fn dust(point:vec2f,m:Music)->vec3f {
     return sparkle;
 }
 
-fn fluid(point:vec2f,m:Music,under:vec3f,amount:f32)->vec3f {
+fn fluid(point:vec2f,m:Music,amount:f32)->vec4f {
     let f=m.flow;
     let spin=stage.view.z+0.36*sin(f*0.39);
     let pair=stage.decks[0].mixer.x*stage.decks[1].mixer.x;
-    let d=(3.51+0.61*cos(0.58*f)+0.12*pair)/(0.31+0.69*amount);
+    let d=(3.57+0.59*cos(0.58*f)+0.12*pair-0.55*smoothstep(0.33,0.72,m.pose.z))/(0.31+0.69*amount);
     let eye=rotate(vec2f(0.,-d),spin);
     let ro=vec3f(eye.x,d*(0.19+0.31*sin(f*0.35)),eye.y);
     let front=normalize(vec3f(0.,-0.24,0.)-ro);
     let right=normalize(cross(vec3f(0.,1.,0.),front));
     let up=cross(front,right);
     let ray=normalize(front*0.79+right*point.x+up*point.y);
-    let matter=lacquer(ro,ray,m);
+    let t=(-1.06-ro.y)/min(-0.0001,ray.y);
+    let poolEdge=1.-smoothstep(d-0.9,d+0.15,t);
+    var matter=vec4f(0.);
+    if poolEdge<1. {matter=lacquer(ro,ray,m);}
     let sky=dust(point,m);
     let space=smoothstep(0.42,0.88,amount);
-    var film=matter.rgb+sky*space*(1.-matter.a);
+    var film=matter.rgb+sky*space*(1.-matter.a)*(1.-smoothstep(0.36,0.63,m.pose.z));
     var coverage=mix(matter.a,1.,space);
-    if ray.y<0. {
-        let t=(-1.06-ro.y)/ray.y;
+    if poolEdge>0. {
         let p=ro+ray*t;
         let ripples=sin(29.*length(p.xz)-m.flow*10.)+0.44*sin(p.z*59.+m.flow*6.);
         let micro=noise(p.xz*vec2f(9.,34.)+m.flow*2.)-0.5;
@@ -690,12 +720,11 @@ fn fluid(point:vec2f,m:Music,under:vec3f,amount:f32)->vec3f {
         let wave=stripLight(reflection,m)*pow(abs(ripples)*0.6,5.);
         let crest=echoAt(0.19*length(p.xz));
         let water=reflected.rgb*0.63+wave*(0.33+3.46*crest.x);
-        let poolEdge=1.-smoothstep(d-0.9,d+0.15,t);
         film=mix(film,water,poolEdge);
         coverage=mix(coverage,max(space,reflected.a*0.5),poolEdge);
     }
     let wax=pow(1.-exp(-3.2*film),vec3f(1.15));
-    return mix(under*(1.-0.54*amount),wax,coverage*smoothstep(0.,0.18,amount));
+    return vec4f(wax,coverage*smoothstep(0.,0.18,amount));
 }
 fn camera(flow:f32, grade:f32, width:f32)->vec3f {
     let thrust=smoothstep(0.35,0.93,sin(flow*0.63+grade*9.));
@@ -1051,11 +1080,13 @@ fn scene(point:vec2f,weights:vec2f)->vec3f {
     let movement=smoothstep(0.04,0.93,f.z/max(0.0001,field));
     var color=vec3f(0.);
     if ink<0.999 {
-        if solid<0.999 {
-            if movement<0.999 {color=valley(point,m);}
-            if movement>0.001 {color=vault(point,m,movement,color);}
+        var glass=vec4f(0.);
+        if solid>0.001 {glass=fluid(point,m,solid);}
+        if glass.a<0.999 {
+            if movement>0.001 {color=vault(point,m,movement);}
+            else {color=valley(point,m);}
         }
-        if solid>0.001 {color=fluid(point,m,color,solid);}
+        color=mix(color*(1.-0.54*solid),glass.rgb,glass.a);
     }
     if ink>0.001 {
         let stroke=graphite(point,m);
