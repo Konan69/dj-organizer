@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rune::{
@@ -14,8 +14,8 @@ use backend::Id;
 pub(crate) struct Covers {
     pub(crate) cache: Option<Arc<ImageCache>>,
     wake: Option<Waker>,
-    queued: RefCell<HashSet<Id>>,
-    loaded: HashMap<Id, Option<Image>>,
+    queued: RefCell<HashMap<Id, bool>>,
+    loaded: HashMap<Id, (bool, Option<Image>)>,
     accents: HashMap<Id, Color>,
 }
 
@@ -37,22 +37,29 @@ impl Covers {
         let Some(cache) = s.covers.cache.clone() else {
             return;
         };
-        for id in std::mem::take(s.covers.queued.get_mut()) {
-            s.covers.loaded.insert(id, None);
+        for (id, full) in std::mem::take(s.covers.queued.get_mut()) {
+            s.covers.loaded.entry(id).or_default().0 = full;
             let cache = cache.clone();
             s.request(
                 move |backend| {
-                    let image = cache.load(backend.art(id)?);
+                    let image = if full {
+                        cache.load(backend.art(id)?)
+                    } else {
+                        cache.load_scaled(backend.cover_thumbnail(id)?, 240.0, 2.0)
+                    };
                     image.wait().map_err(|error| anyhow::anyhow!("{error}"))?;
                     let color = extract_dominant_color(&image);
                     Ok((image, color))
                 },
                 move |s, result| {
                     if let Ok((image, color)) = result {
-                        if let Some(color) = color {
-                            s.covers.accents.insert(id, color);
+                        let (requested, current) = s.covers.loaded.get_mut(&id).unwrap();
+                        if full || !*requested || current.is_none() {
+                            if let Some(color) = color {
+                                s.covers.accents.insert(id, color);
+                            }
+                            *current = Some(image);
                         }
-                        s.covers.loaded.insert(id, Some(image));
                     }
                 },
             );
@@ -113,16 +120,18 @@ fn extract_dominant_color(image: &Image) -> Option<Color> {
 pub(crate) fn cover(s: &State, track: Id, size: f32) -> El {
     let radius = (size * 0.10).clamp(4.0, 10.0);
     let tile = el().size(size, size).radius(radius).fill(CONTROL);
-    match s.covers.loaded.get(&track) {
-        Some(Some(image)) => return tile.pixels_fit(image.pixels(), SurfaceFit::Fill),
-        Some(None) => {}
-        None => {
-            if s.covers.queued.borrow_mut().insert(track) {
-                if let Some(wake) = &s.covers.wake {
-                    wake();
-                }
-            }
+    let full = size > 240.0;
+    let loaded = s.covers.loaded.get(&track);
+    if loaded.is_none_or(|(original, _)| full && !original) {
+        let mut queued = s.covers.queued.borrow_mut();
+        let first = queued.is_empty();
+        *queued.entry(track).or_default() |= full;
+        if first && let Some(wake) = &s.covers.wake {
+            wake();
         }
+    }
+    if let Some((_, Some(image))) = loaded {
+        return tile.pixels_fit(image.pixels(), SurfaceFit::Fill);
     }
     tile.center().child(icon("logo", (size * 0.45).min(64.0), MUTED))
 }

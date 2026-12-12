@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use midi::Deck;
-use backend::analysis::{Analysis, Cue, CueKind};
+use backend::analysis::{Analysis, AnalysisBands, Cue, CueKind};
 use backend::{Backend, Id, loudness_gain::AutoGain};
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, Waker, col, el, row, text};
 use rune_kit::{Button, ControlSize, Kit, Slider};
@@ -66,6 +66,7 @@ pub struct Preview {
     ended_handled: bool,
     analysis: Option<(Id, Arc<Analysis>)>,
     analysis_loading: Option<Id>,
+    smoke: [rune::Live<[f32; 4]>; 9],
 }
 
 impl Default for Preview {
@@ -89,6 +90,7 @@ impl Default for Preview {
             ended_handled: false,
             analysis: None,
             analysis_loading: None,
+            smoke: std::array::from_fn(|_| rune::Live::new([0.0; 4])),
         }
     }
 }
@@ -269,6 +271,13 @@ impl Preview {
         let status = Some(clip.state());
         let duration = clip.duration().unwrap_or(0.0);
         let position = clip.time();
+        if clip.is_playing() && let Some((id, analysis)) = &self.analysis
+            && self.id == Some(*id) && let Some(bands) = &analysis.bands
+        {
+            for (i, sample) in self.smoke.iter().enumerate() {
+                sample.set(smoke_sample(bands, position - 0.065 * i as f64));
+            }
+        }
         let changed = self.status != status
             || self.duration != duration
             || (self.position - position).abs() > 0.04;
@@ -472,24 +481,41 @@ fn cue_slot_label(cue: &Cue, fallback_idx: usize) -> String {
     }
 }
 
+fn smoke_sample(bands: &AnalysisBands, time: f64) -> [f32; 4] {
+    if time < 0.0 || bands.rate <= 0.0 { return [0.0; 4]; }
+    let frame = time * bands.rate;
+    let i = frame as usize;
+    let attack = |band: &[f32], release: f32| {
+        let at = |end: usize| {
+            let mut peak = 0.0_f32;
+            for j in end.saturating_sub((release * bands.rate as f32) as usize)..=end {
+                let Some(&level) = band.get(j) else { continue };
+                let prev = j.checked_sub(1).map_or(0.0, |n| band[n]);
+                let age = (end - j) as f32 / bands.rate as f32;
+                peak = peak.max((level - prev) * (1.0 - age / release).max(0.0).powi(2));
+            }
+            (peak / 46.0).clamp(0.0, 1.0)
+        };
+        let a = at(i);
+        a + (at(i + 1) - a) * frame.fract() as f32
+    };
+    let bass = bands.low.get(i.saturating_sub((bands.rate * 0.22) as usize)..=i)
+        .map_or(0.0, |w| w.iter().sum::<f32>() / (w.len() as f32 * 100.0));
+    [attack(&bands.low, 0.36), attack(&bands.mid, 0.24), attack(&bands.high, 0.18), bass]
+}
+
 pub(crate) fn backdrop(s: &State, motion: bool, artwork: Option<El>) -> El {
     static SMOKE: std::sync::LazyLock<rune::ShaderSpec> =
         std::sync::LazyLock::new(|| rune::ShaderSpec::new(include_str!("smoke.wgsl")));
     let p = &s.player;
     let tint = p.id.and_then(|id| s.covers.accent(id)).unwrap_or(ACCENT);
-    let mut levels = [0.0; 2];
+    let mut shader = rune::ElementShader::new(&*SMOKE).clock(motion)
+        .uniform_color(tint).uniform_vec4([if artwork.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
     if motion && let Some((id, analysis)) = &p.analysis
-        && p.is_playing(*id) && let Some(bands) = &analysis.bands
+        && p.is_playing(*id) && analysis.bands.is_some()
     {
-        let index = (p.position * bands.rate) as usize;
-        let start = index.saturating_sub((bands.rate * 0.16) as usize);
-        levels = [&bands.low, &bands.high].map(|band| {
-            let Some(window) = band.get(start..=index) else { return 0.0 };
-            (window.iter().sum::<f32>() / window.len() as f32 / 100.0).clamp(0.0, 1.0)
-        });
+        for sample in &p.smoke { shader = shader.live_vec4(sample); }
     }
-    let shader = rune::ElementShader::new(&*SMOKE).clock(motion)
-        .uniform_color(tint).uniform_vec2(levels).uniform_f32(if artwork.is_some() { 1.0 } else { 0.0 });
     el().key("music-background").absolute(0.0, 0.0).w_full().h_full()
         .hover_passes_below().a11y_hidden().fill(BG)
         .gradient(tint.alpha(0.12), Color::TRANSPARENT)
@@ -1353,6 +1379,22 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_responds_to_attacks_in_the_band_that_changed() {
+        let mut music = AnalysisBands {
+            rate: 25.0,
+            low: vec![20.0; 50],
+            mid: vec![20.0; 50],
+            high: vec![20.0; 50],
+        };
+        music.low[25] = 80.0;
+        music.high[35] = 80.0;
+        assert_eq!(smoke_sample(&music, 0.8)[..3], [0.0; 3]);
+        assert_eq!(smoke_sample(&music, 1.0)[..3], [1.0, 0.0, 0.0]);
+        assert!((0.0..1.0).contains(&smoke_sample(&music, 1.16)[0]));
+        assert_eq!(smoke_sample(&music, 1.4)[..3], [0.0, 0.0, 1.0]);
+    }
 
     #[test]
     fn repeat_mode_cycles_through_off_all_one() {

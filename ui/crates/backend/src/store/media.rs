@@ -126,6 +126,11 @@ impl Art {
         }
     }
 
+    pub(crate) fn cached(&self, id: &str) -> Option<Vec<u8>> {
+        if !valid_video_id(id) { return None; }
+        fs::read(self.dir.join(format!("{id}.jpg"))).ok()
+    }
+
     pub fn get(&self, id: &str) -> anyhow::Result<Vec<u8>> {
         ensure!(valid_video_id(id), "no art");
         let jpg = self.dir.join(format!("{id}.jpg"));
@@ -136,7 +141,9 @@ impl Art {
             Err(e) => return Err(e.into()),
         }
         ensure!(!miss.is_file(), "no art");
-        let client = reqwest::blocking::Client::builder().build()?;
+        static CLIENT: std::sync::LazyLock<reqwest::Result<reqwest::blocking::Client>> =
+            std::sync::LazyLock::new(|| reqwest::blocking::Client::builder().build());
+        let client = CLIENT.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         fs::create_dir_all(&self.dir)?;
         for quality in ["maxresdefault", "hqdefault", "mqdefault"] {
             if let Ok(response) = client

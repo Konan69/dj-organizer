@@ -21,6 +21,13 @@ pub(crate) fn master_db() -> anyhow::Result<PathBuf> {
     }
 }
 
+pub(crate) fn artwork(location: &str) -> Option<Vec<u8>> {
+    let share = master_db().ok()?.parent()?.join("share");
+    let analysis = anlz::resolve(&share, location).ok()?;
+    let key = analysis.parent()?.strip_prefix(share.join("PIONEER/USBANLZ")).ok()?;
+    std::fs::read(share.join("PIONEER/Artwork").join(key).join("artwork.jpg")).ok()
+}
+
 fn open_read_only(path: &Path) -> anyhow::Result<MasterDb> {
     let options = ConnectionOptions {
         open_mode: OpenMode::ReadOnly,

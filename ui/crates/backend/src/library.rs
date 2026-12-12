@@ -765,6 +765,22 @@ impl Backend {
         path.is_file().then_some(path)
     }
 
+    pub fn cover_thumbnail(&self, id: Id) -> Result<Vec<u8>> {
+        let (analysis, video) = self.store.lock().unwrap().conn.query_row(
+            "SELECT i.analysis_path, t.video_id FROM tracks t
+             LEFT JOIN track_info i ON i.track_id=t.id AND i.source='rekordbox' WHERE t.id=?",
+            [id],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
+        if let Some(bytes) = analysis.as_deref().and_then(crate::rekordbox::artwork) {
+            return Ok(bytes);
+        }
+        if let Some(bytes) = video.as_deref().and_then(|v| media::Art::new(&self.data_dir).cached(v)) {
+            return Ok(bytes);
+        }
+        self.art(id)
+    }
+
     pub fn art(&self, id: Id) -> Result<Vec<u8>> {
         let track = self.store.lock().unwrap().track(id)?.context("no track")?;
         if let Ok(file) = Probe::open(local_path(&track.path)).and_then(|probe| {
