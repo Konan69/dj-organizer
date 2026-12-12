@@ -29,6 +29,7 @@ pub(super) struct Challenge {
     change: f64,
     last_lead: Option<(f64, Instant)>,
     cut_played: bool,
+    bass_ready: bool,
     analyses: Option<[Arc<Analysis>; 2]>,
     short: Option<f64>,
     step: Option<Step>,
@@ -279,6 +280,7 @@ fn prepare(s: &mut State, drill: bool) {
         g.take = None;
         g.last_lead = None;
         g.cut_played = false;
+        g.bass_ready = false;
         g.step = Some(g.start());
     }
 }
@@ -406,6 +408,7 @@ pub(crate) fn restart(s: &mut State) {
         g.take = None;
         g.last_lead = None;
         g.cut_played = false;
+        g.bass_ready = false;
         g.step = Some(g.start());
     }
 }
@@ -477,6 +480,12 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
     let left = a.playing && a.fader > 0.05 && snap.crossfader < 0.95;
     let right = b.playing && b.fader > 0.05 && snap.crossfader > 0.05;
     let heard = |signal| met(signal, snap, fx, event);
+    if skill == Exercise::Bass && !g.bass_ready {
+        if !heard(Signal::Low1Center) {
+            return false;
+        }
+        g.bass_ready = heard(Signal::Hear1) && heard(Signal::Low2Cut);
+    }
     if skill == Exercise::Cut && !g.cut_played && !matches!(g.step, Some(Step::RetryCut | Step::ListenBack)) {
         if left && (g.last_lead.is_some() || heard(Signal::Hear1)) {
             g.last_lead = Some((a.position_sec, Instant::now()));
@@ -526,7 +535,7 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
             if left
                 && b.fader <= 0.08
                 && heard(Signal::TemposMatched)
-                && (skill != Exercise::Bass || b.eq[0] < 0.15) =>
+                && (skill != Exercise::Bass || (g.bass_ready && heard(Signal::Low2Cut))) =>
         {
             Step::Enter
         }
@@ -538,7 +547,7 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
                 Step::Finish
             }
         }
-        Some(Step::Exchange) if left && right && b.eq[0] >= 0.4 && a.eq[0] < 0.15 => Step::Finish,
+        Some(Step::Exchange) if left && right && heard(Signal::Low2Center) && heard(Signal::Low1Cut) => Step::Finish,
         Some(Step::Effect) if left && (a.echo_send || fx.is_some_and(|v| v > 0.05)) => Step::Tail,
         Some(Step::Tail) if !left => Step::Dry,
         Some(Step::Dry) if !a.echo_send && fx.is_none() => Step::Switch,
@@ -547,6 +556,10 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
         _ => return false,
     };
     if next == Step::ListenBack && skill == Exercise::Cut && !g.cut_played {
+        return false;
+    }
+    if next == Step::ListenBack && skill == Exercise::Bass
+        && !(g.bass_ready && heard(Signal::Low1Cut) && heard(Signal::Low2Center)) {
         return false;
     }
     g.step = Some(next);
@@ -571,6 +584,42 @@ fn advance(s: &mut State, snap: &LiveEngineSnapshot, event: Option<Flx4Event>) -
         }
     }
     true
+}
+
+#[test]
+fn recall_needs_the_outgoing_bass_back_before_a_second_swap() {
+    let mut s = State::default();
+    s.tab = Tab::Practise;
+    let mut lesson = Lesson::course(Exercise::Bass);
+    lesson.stars = 1;
+    lesson.completed = true;
+    s.learn.game.lesson = Some(lesson);
+    s.learn.game.step = Some(Step::ListenBack);
+    restart(&mut s);
+    let mut mix = LiveEngineSnapshot::default();
+    for deck in &mut mix.decks {
+        deck.bpm = 125.0;
+        deck.peak_level = 0.4;
+    }
+    mix.decks[0].playing = true;
+    mix.decks[0].eq[0] = 0.;
+    mix.decks[1].eq[0] = 0.;
+    mix.decks[1].fader = 0.;
+    assert!(!observe(&mut s, &mix));
+    assert_eq!(s.learn.game.stars(), 1);
+    mix.decks[0].eq[0] = 0.5;
+    assert!(observe(&mut s, &mix));
+    assert!(observe(&mut s, &mix));
+    mix.decks[1].playing = true;
+    assert!(observe(&mut s, &mix));
+    mix.decks[1].fader = 1.;
+    assert!(observe(&mut s, &mix));
+    mix.decks[0].eq[0] = 0.;
+    mix.decks[1].eq[0] = 0.5;
+    assert!(observe(&mut s, &mix));
+    mix.decks[0].fader = 0.;
+    assert!(observe(&mut s, &mix));
+    assert_eq!(s.learn.game.stars(), 2);
 }
 
 #[test]

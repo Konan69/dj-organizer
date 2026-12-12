@@ -323,6 +323,13 @@ pub(super) fn instruction<'a>(s: &'a State, snap: &LiveEngineSnapshot, step: Ste
     if snap.master_level <= 0.001 && step != Step::ListenBack {
         return (Master, "Bring up the master", "Start low and raise MASTER LEVEL until you can hear the music.");
     }
+    if g.exercise() == Exercise::Bass && !g.bass_ready && !met(Signal::Low1Center, snap, None, None) {
+        return (Low1, "Bring the bass back", if a.eq_kills[0] {
+            "Release the LOW cut on deck 1, then turn LOW to noon."
+        } else {
+            "Return LOW on deck 1 to noon so the first track carries the bass."
+        });
+    }
     match step {
         Step::Guided(i) => {
             let stage = &g.lesson.as_ref().unwrap().guide[i];
@@ -562,7 +569,7 @@ pub(crate) fn guide(s: &State, snap: &LiveEngineSnapshot) -> El {
     let target = if hidden && g.round==2 {Target::Listen} else {target};
     let title = if done && !g.drill && !g.revealed {
         ["Guided round cleared", "Recall round cleared", "Solo round cleared"][g.round as usize]
-    } else if hidden && g.round==2 { name(g.exercise()) } else {title};
+    } else if hidden { name(g.exercise()) } else {title};
     let hint = if hidden && g.round==2 { "Play from memory. Bring the guide back whenever you need it." }
         else if hidden { "Follow the light on your FLX4." } else {hint};
     let hint = g.lesson.as_ref().and_then(|l| (step == Step::ListenBack).then_some(l.reflect.as_deref()).flatten()).unwrap_or(hint);
