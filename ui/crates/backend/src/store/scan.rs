@@ -165,9 +165,14 @@ impl Store {
                         .filter(|seconds| *seconds > 0.0)
                         .or(fallback.duration)
                         .map(|seconds| (seconds * 100.0).round() / 100.0);
-                    let bitrate = duration
-                        .filter(|seconds| *seconds > 0.0)
-                        .map(|seconds| (size as f64 * 8.0 / seconds / 1000.0).round() as i64);
+                    let bitrate = audio
+                        .as_ref()
+                        .and_then(|file| file.properties().audio_bitrate())
+                        .filter(|&kbps| kbps > 0)
+                        .map(i64::from)
+                        .or_else(|| {
+                            duration.filter(|&s| s > 0.0).map(|s| (size as f64 * 8.0 / s / 1000.0).round() as i64)
+                        });
                     let video_id = video_id.or(fallback.video_id);
                     let id = tx.query_row(
                         "INSERT INTO tracks(id,path,filename,folder,ext,title,artist,album,genre,duration,
