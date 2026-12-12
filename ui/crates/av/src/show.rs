@@ -1,7 +1,7 @@
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use analyze::visual::Score;
 use anyhow::{Context, Result};
@@ -30,6 +30,7 @@ struct Channel {
 
 #[derive(Deserialize)]
 struct Mix {
+    captured_at: Option<SystemTime>,
     decks: [Channel; 2],
     crossfader: f32,
 }
@@ -85,6 +86,7 @@ impl Feed {
             place(
                 frame,
                 i,
+                &track.score,
                 moment,
                 gain,
                 channel.eq.map(|v| v * 2.),
@@ -149,7 +151,13 @@ fn follow(backend: Backend, shared: Live) {
                 }
             }
             let mut previous = shared.lock().unwrap();
-            let now = Instant::now();
+            // Start interpolation at capture. Resetting it at receipt makes
+            // the picture step backwards when the next poll takes longer.
+            let age = mix
+                .captured_at
+                .and_then(|stamp| stamp.elapsed().ok())
+                .unwrap_or_default();
+            let now = Instant::now() - age.min(Duration::from_millis(160));
             let clocks = std::array::from_fn(|i| {
                 let ch = mix.decks[i];
                 if let Some(old) = previous.as_ref() {
@@ -220,7 +228,7 @@ impl Source {
                 let deck = player.snapshot().decks[0];
                 let moment = score.at(deck.position_sec);
                 frame[0][3] = moment.clock[3];
-                place(frame, 0, moment, 1., [1.; 3], 0.);
+                place(frame, 0, score, moment, 1., [1.; 3], 0.);
             }
         }
     }
@@ -298,7 +306,7 @@ impl ApplicationHandler for Show {
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
-                let mut frame = Frame::default();
+                let mut frame = crate::EMPTY;
                 frame[0] = [size.width as f32, size.height as f32, 0., 0.];
                 self.source.sample(&mut frame);
                 let presented = self.last_frame != Some(frame)

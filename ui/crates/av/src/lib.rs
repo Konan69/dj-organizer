@@ -7,9 +7,18 @@ use analyze::visual::{Moment, Score};
 use anyhow::{Context, Result, ensure};
 use gpu::Renderer;
 
-type Frame = [[f32; 4]; 23];
+type Frame = [[f32; 4]; 33 + 513 + 64];
+const EMPTY: Frame = [[0.; 4]; 33 + 513 + 64];
 
-fn place(frame: &mut Frame, index: usize, m: Moment, gain: f32, eq: [f32; 3], filter: f32) {
+fn place(
+    frame: &mut Frame,
+    index: usize,
+    score: &Score,
+    m: Moment,
+    gain: f32,
+    eq: [f32; 3],
+    filter: f32,
+) {
     let offset = 1 + index * 8;
     let [bass, mid, high, attack] = m.levels;
     let [lo, body, hi] = eq;
@@ -23,8 +32,28 @@ fn place(frame: &mut Frame, index: usize, m: Moment, gain: f32, eq: [f32; 3], fi
         m.pitch[8..12].try_into().unwrap(),
         [gain, filter, lo, hi],
     ]);
+    for (point, sample) in frame[33..].iter_mut().zip(score.trace(m.clock[0])) {
+        for (dst, src) in point.iter_mut().zip(sample) {
+            *dst += gain * src;
+        }
+    }
+    for (tap, power) in frame[33 + 513..].iter_mut().zip(score.attacks(m.clock[0])) {
+        for ((dst, src), knob) in tap.iter_mut().zip(power).zip([lo, body, hi, 1.]) {
+            *dst += gain * knob * src;
+        }
+    }
     let cue = 17 + 3 * index;
     frame[cue..cue + 3].copy_from_slice(&[m.from, m.to, m.motion]);
+    let part = 23 + 5 * index;
+    let [kick, snap, tick, impact] = m.drums;
+    let [bass, lead, bed, accent] = m.voices;
+    frame[part..part + 5].copy_from_slice(&[
+        [kick * lo, snap * body, tick * hi, impact],
+        [bass * lo, lead * body, bed * body, accent * hi],
+        m.arc,
+        m.focus,
+        score.identity,
+    ]);
 }
 
 pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
@@ -69,11 +98,11 @@ pub fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         );
         let mut renderer = Renderer::new(None, &program)?;
         for i in 0..count {
-            let mut frame = Frame::default();
+            let mut frame = EMPTY;
             frame[0] = [1280., 720., yaw.to_radians(), 0.];
             let moment = score.at(start + f64::from(i) / 30.);
             frame[0][3] = moment.clock[3];
-            place(&mut frame, 0, moment, 1., [1.; 3], 0.);
+            place(&mut frame, 0, &score, moment, 1., [1.; 3], 0.);
             let dest = if count == 1 {
                 output.clone()
             } else {

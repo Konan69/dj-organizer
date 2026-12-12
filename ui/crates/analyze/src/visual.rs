@@ -1,3 +1,5 @@
+mod layers;
+
 use std::path::Path;
 
 use anyhow::Result;
@@ -7,6 +9,7 @@ use serde::Serialize;
 use crate::{BeatEngine, beats, decode, iron_grid::Spectrum};
 
 const RATE: usize = 22_050;
+const TRACE_RATE: usize = 8000;
 const HOP: usize = 441;
 const FFT: usize = 2048;
 const HZ: f64 = RATE as f64 / HOP as f64;
@@ -20,6 +23,9 @@ struct Frame {
     impact: f32,
     width: f32,
     travel: f32,
+    drums: [f32; 4],
+    voices: [f32; 4],
+    arc: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -29,6 +35,7 @@ pub struct Motif {
     pub source: f64,
     pub similarity: f32,
     pub shape: [f32; 4],
+    pub focus: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -37,10 +44,14 @@ pub struct Score {
     pub bpm: Option<f64>,
     pub motifs: Vec<Motif>,
     pub cues: Vec<Cue>,
+    pub separated_stems: bool,
+    pub identity: [f32; 4],
     #[serde(skip)]
     beats: Vec<f64>,
     #[serde(skip)]
     frames: Vec<Frame>,
+    #[serde(skip)]
+    trace: Vec<[i16; 2]>,
 }
 
 #[derive(Default, Clone, Copy, Serialize)]
@@ -48,11 +59,15 @@ pub struct Moment {
     pub clock: [f32; 4],
     pub levels: [f32; 4],
     pub shape: [f32; 4],
+    pub focus: [f32; 4],
     pub change: [f32; 4],
     pub pitch: [f32; 12],
     pub from: [f32; 4],
     pub to: [f32; 4],
     pub motion: [f32; 4],
+    pub drums: [f32; 4],
+    pub voices: [f32; 4],
+    pub arc: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -68,7 +83,7 @@ impl Score {
         let pcm = decode::decode(path)?;
         let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
         let mono = decode::resample(&pcm.mono, pcm.rate, RATE as u32);
-        let frames = extract(&mono, &pcm.stereo, pcm.rate);
+        let (mut frames, spectra) = extract(&mono, &pcm.stereo, pcm.rate);
         let (grid, bpm) = if grid.len() > 1 {
             (grid.to_vec(), Some(grid[0].bpm))
         } else {
@@ -81,15 +96,83 @@ impl Score {
                 _ => (beats, bpm),
             }
         };
-        let motifs = score_motifs(&frames, &grid, duration);
+        let mut motifs = score_motifs(&frames, &grid, duration);
+        let separated_stems =
+            layers::perform(&mut frames, &spectra, path, models, duration, &mut motifs);
+        let identity = layers::identity(&frames, &grid);
         let cues = direct(&frames, &motifs, bpm);
+        // Box-filter the stereo waveform before reducing it to scope bandwidth.
+        let trace = (0..(duration * TRACE_RATE as f64) as usize)
+            .map(|i| {
+                let sample =
+                    |n: usize| (n * pcm.rate as usize / TRACE_RATE * 2).min(pcm.stereo.len());
+                let a = sample(i);
+                let b = sample(i + 1).max(a + 2).min(pcm.stereo.len());
+                let mut pair = [0.; 2];
+                for frame in pcm.stereo[a..b].chunks_exact(2) {
+                    pair[0] += frame[0];
+                    pair[1] += frame[1];
+                }
+                pair.map(|v| (v * (2. * 32767.) / (b - a).max(2) as f32) as i16)
+            })
+            .collect();
         Ok(Self {
             duration,
             bpm,
             motifs,
             cues,
+            separated_stems,
+            identity,
+            trace,
             beats: grid.iter().map(|b| b.time).collect(),
             frames,
+        })
+    }
+
+    // The X and Y coordinates come from the stereo pair. Give mono sources
+    // depth with a short delayed copy and preserve a separate bass contour.
+    pub fn trace(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
+        let end = (f64::from(seconds) * TRACE_RATE as f64) as usize;
+        let window =
+            &self.trace[end.saturating_sub(577).min(self.trace.len())..end.min(self.trace.len())];
+        let mut bass = 0.;
+        window
+            .iter()
+            .enumerate()
+            .map(move |(i, &[l, r])| {
+                let [l, r] = [l, r].map(|v| f32::from(v) / 32768.);
+                bass += 0.105 * ((l + r) * 0.5 - bass);
+                let delay = window[i.saturating_sub(29)];
+                [
+                    l,
+                    r,
+                    (f32::from(delay[0]) + f32::from(delay[1])) / 65536.,
+                    bass,
+                ]
+            })
+            .skip(64)
+    }
+
+    // Read the attack history at the deck playhead, including after a seek.
+    // Each sample carries the change in energy since the preceding 60 ms.
+    pub fn attacks(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
+        let position = seconds * HZ as f32;
+        (0..64).map(move |i| {
+            let t = position - i as f32;
+            if t < 0.0 {
+                return [0.; 4];
+            }
+            let k = (t as usize).min(self.frames.len() - 1);
+            let strike = |j: usize| {
+                let now = self.frames[j];
+                let prior = self.frames[j.saturating_sub(3)];
+                let [bass, body, air, _] =
+                    std::array::from_fn(|d| (now.drums[d] - prior.drums[d]).max(0.));
+                [bass, body, air, now.impact]
+            };
+            let a = strike(k);
+            let b = strike((k + 1).min(self.frames.len() - 1));
+            std::array::from_fn(|d| a[d] + (b[d] - a[d]) * t.fract())
         })
     }
 
@@ -116,11 +199,22 @@ impl Score {
         let target = self.motifs.get(m + 1).unwrap_or(current);
         let progress =
             ((t - current.time) / (current.end - current.time).max(0.001)).clamp(0., 1.) as f32;
+        // Start bending the current material early. Hold the incoming view
+        // until the attack, with a longer dissolve on soft entrances.
         let blend = ((progress - 0.75) * 4.).max(0.);
         let blend = blend * blend * (3. - 2. * blend);
         let shape = std::array::from_fn(|i| {
             current.shape[i] + (target.shape[i] - current.shape[i]) * blend
         });
+        let boundary = ((current.end * HZ).round() as usize).min(self.frames.len() - 1);
+        let arrival = self.frames
+            [boundary.saturating_sub(3)..=(boundary + 3).min(self.frames.len() - 1)]
+            .iter()
+            .map(|f| f.impact.max(f.arc[2]))
+            .fold(0., f32::max);
+        let reveal = 0.09 + 0.92 * (1. - arrival).powi(4);
+        let reveal = (1. - (current.end - t) as f32 / reveal).clamp(0., 1.);
+        let reveal = reveal * reveal * (3. - 2. * reveal);
         let level = |i| interpolate(frame.bands[i], next.bands[i]);
         let cue = self
             .cues
@@ -134,6 +228,12 @@ impl Score {
         let morph = x * x * (3. - 2. * x);
         let decay = (-8.0 * (t - from.time)).exp() as f32;
         Moment {
+            focus: std::array::from_fn(|k| {
+                current.focus[k] + (target.focus[k] - current.focus[k]) * reveal
+            }),
+            drums: std::array::from_fn(|k| interpolate(frame.drums[k], next.drums[k])),
+            voices: std::array::from_fn(|k| interpolate(frame.voices[k], next.voices[k])),
+            arc: std::array::from_fn(|k| interpolate(frame.arc[k], next.arc[k])),
             from: from.form,
             to: to.form,
             motion: [
@@ -305,9 +405,13 @@ fn check_triplet_grid(frames: &[Frame], bpm: f64) -> Option<(Vec<AnalysisBeat>, 
     Some((grid, Some(bpm)))
 }
 
-fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> Vec<Frame> {
+fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::Spectrum>) {
     let mut spectrum = Spectrum::new(FFT);
     let mut frames = Vec::with_capacity(mono.len().div_ceil(HOP));
+    let mut spectra = Vec::with_capacity(frames.capacity());
+    let edges: [usize; layers::BINS + 1] = std::array::from_fn(|k| {
+        (k + 2).max((2.25 * 400f32.powf(k as f32 / layers::BINS as f32)).round() as usize)
+    });
     let bins = EDGES.map(|hz| (hz * FFT).div_ceil(RATE));
     let mut padded = vec![0.; FFT / 2];
     padded.extend_from_slice(mono);
@@ -315,6 +419,10 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> Vec<Frame> {
     let mut travel = 0.;
     for start in (0..mono.len()).step_by(HOP) {
         let transform = spectrum.frame(&padded[start..]);
+        spectra.push(std::array::from_fn(|k| {
+            let slice = &transform[edges[k]..edges[k + 1]];
+            (slice.iter().map(|x| x.norm_sqr()).sum::<f32>() / slice.len() as f32).sqrt()
+        }));
         let mut f = Frame::default();
         for (i, edge) in bins.windows(2).enumerate() {
             let band = &transform[edge[0]..edge[1]];
@@ -372,7 +480,7 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> Vec<Frame> {
         f.travel = travel;
         previous = *f;
     }
-    frames
+    (frames, spectra)
 }
 
 const SLICES: usize = 64;
@@ -459,6 +567,7 @@ fn score_motifs(frames: &[Frame], beats: &[AnalysisBeat], duration: f64) -> Vec<
                     time
                 },
                 similarity,
+                focus: [0.; 4],
                 shape: shape.map(|x| x / samples.len() as f32),
             }
         })

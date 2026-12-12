@@ -11,10 +11,20 @@ struct Direction {
     next: vec4f,
     motion: vec4f,
 }
+struct Parts {
+    drums: vec4f,
+    voices: vec4f,
+    arc: vec4f,
+    focus: vec4f,
+    identity: vec4f,
+}
 struct Frame {
     view: vec4f,
     decks: array<Voice, 2>,
     direction: array<Direction, 2>,
+    parts: array<Parts, 2>,
+    trace: array<vec4f, 513>,
+    attacks: array<vec4f, 64>,
 }
 @group(0) @binding(0) var<uniform> stage: Frame;
 

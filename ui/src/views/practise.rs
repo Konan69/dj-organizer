@@ -302,6 +302,7 @@ fn build_live_json(
 ) -> Value {
     json!({
         "available": true,
+        "captured_at": SystemTime::now(),
         "flx4": flx4,
         "view_mode": "performance",
         "session_mode": match session_mode {

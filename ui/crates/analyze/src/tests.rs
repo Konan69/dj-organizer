@@ -75,6 +75,23 @@ fn kick(t: f64) -> f64 {
 }
 
 #[test]
+fn visual_score_keeps_the_sustained_note_under_a_drum_hit() -> Result<()> {
+    let files = Fixture::new();
+    let audio = files.wav("two-parts.wav", 8, 2, |t| {
+        0.18 * (TAU * 440. * t).sin() + kick(t)
+    });
+    let score = visual::Score::read(&audio, &files.0, &[])?;
+    let hit = KICK_START + 8. * PERIOD;
+    let before = score.at(hit - 0.14);
+    let during = score.at(hit + 0.02);
+    assert!(during.drums[0] > before.drums[0] + 0.25);
+    assert!(before.voices[1] > 0.5 && during.voices[1] > 0.5);
+    let trail = score.attacks((hit + 0.20) as f32).collect::<Vec<_>>();
+    assert!(trail[8..=11].iter().any(|v| v[0] > 0.25));
+    Ok(())
+}
+
+#[test]
 fn visual_score_recognizes_a_return_even_when_the_first_entry_is_off_grid() -> Result<()> {
     let files = Fixture::new();
     let audio = files.wav("return.wav", 24, 2, |time| {
