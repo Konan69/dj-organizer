@@ -151,8 +151,6 @@ fn follow(backend: Backend, shared: Live) {
                 }
             }
             let mut previous = shared.lock().unwrap();
-            // Start interpolation at capture. Resetting it at receipt makes
-            // the picture step backwards when the next poll takes longer.
             let age = mix
                 .captured_at
                 .and_then(|stamp| stamp.elapsed().ok())

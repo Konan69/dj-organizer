@@ -74,16 +74,16 @@ pub enum Action {
     },
     #[schemars(description = "Read a track's metadata and analysis summary.")]
     TrackDetails { track: TrackId },
-    /// Inspect a track's visual score, returning phrases, musical cues, shader interface and active program.
+    #[schemars(description = "Inspect a track's visual score, returning phrases, musical cues, shader interface and active program.")]
     VisualScore { track: TrackId },
-    /// Render one to six specified seconds on a track and return the images. Omit WGSL to inspect the current live program. A successful rehearsal gives a revision to use with select_visual.
+    #[schemars(description = "Render one to six specified seconds on a track and return the images. Omit WGSL to inspect the current live program. A successful rehearsal gives a revision to use with select_visual.")]
     RehearseVisual {
         track: TrackId,
         seconds: Vec<f64>,
         yaw: Option<f32>,
         wgsl: Option<String>,
     },
-    /// Select a rehearsed revision for the next AV launch, or use 'builtin' to restore Headroom's default. Does not interrupt a show.
+    #[schemars(description = "Select a rehearsed revision for the next AV launch, or use 'builtin' to restore Headroom's default. Does not interrupt a show.")]
     SelectVisual { revision: String },
     #[schemars(description = "Queue selected tracks or all tracks missing analysis.")]
     AnalyzeTracks { tracks: Option<Vec<TrackId>> },
@@ -433,7 +433,6 @@ impl AnalysisEnqueuer for NoopAnalysis {
     }
 }
 
-// The app supplies the GPU implementation, so the action layer stays independent of wgpu.
 type VisualStudio = fn(&Backend, &Action, &mut Vec<Vec<u8>>) -> Result<Value>;
 
 pub struct Dispatcher {

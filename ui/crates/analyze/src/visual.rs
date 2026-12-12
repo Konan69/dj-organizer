@@ -101,7 +101,6 @@ impl Score {
             layers::perform(&mut frames, &spectra, path, models, duration, &mut motifs);
         let identity = layers::identity(&frames, &grid);
         let cues = direct(&frames, &motifs, bpm);
-        // Box-filter the stereo waveform before reducing it to scope bandwidth.
         let trace = (0..(duration * TRACE_RATE as f64) as usize)
             .map(|i| {
                 let sample =
@@ -129,8 +128,6 @@ impl Score {
         })
     }
 
-    // The X and Y coordinates come from the stereo pair. Give mono sources
-    // depth with a short delayed copy and preserve a separate bass contour.
     pub fn trace(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
         let end = (f64::from(seconds) * TRACE_RATE as f64) as usize;
         let window =
@@ -153,8 +150,6 @@ impl Score {
             .skip(64)
     }
 
-    // Read the attack history at the deck playhead, including after a seek.
-    // Each sample carries the change in energy since the preceding 60 ms.
     pub fn attacks(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
         let position = seconds * HZ as f32;
         (0..64).map(move |i| {
@@ -199,8 +194,6 @@ impl Score {
         let target = self.motifs.get(m + 1).unwrap_or(current);
         let progress =
             ((t - current.time) / (current.end - current.time).max(0.001)).clamp(0., 1.) as f32;
-        // Start bending the current material early. Hold the incoming view
-        // until the attack, with a longer dissolve on soft entrances.
         let blend = ((progress - 0.75) * 4.).max(0.);
         let blend = blend * blend * (3. - 2. * blend);
         let shape = std::array::from_fn(|i| {
@@ -316,8 +309,6 @@ fn direct(frames: &[Frame], motifs: &[Motif], bpm: Option<f64>) -> Vec<Cue> {
                 .0;
             let harmonic = (root * 7) % 12;
             let [sub, low, _, body, _, vocal, edge, _, high] = signature.bands;
-            // Compare the part of the sound that arrived, independent of loudness
-            // and of notes that were already sustaining underneath it.
             let before = frames[i.saturating_sub(3)].bands;
             let attack: [f32; BANDS] = std::array::from_fn(|k| (f.bands[k] - before[k]).max(0.));
             let level = attack.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -449,8 +440,6 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             mid += (p[0] + p[1]).powi(2);
             side += (p[0] - p[1]).powi(2);
         }
-        // Hold exposure through short rests. A quiet tremolo should move
-        // the geometry without switching the entire picture on and off.
         let samples = (sample(start + HOP) - sample(start)).max(2) as f32;
         let rms = ((mid + side) / (2. * samples)).sqrt();
         let input = (rms * 32.).min(1.);

@@ -68,8 +68,6 @@ fn genome(path: &Path, models: &Path, duration: f64) -> Option<Genome> {
     Some(g)
 }
 
-// A horizontal ridge in the spectrogram tends to sustain. A vertical one tends
-// to be a hit. Compare the two medians before combining bins into envelopes.
 pub(super) const BINS: usize = 48;
 pub(super) type Spectrum = [f32; BINS];
 
@@ -168,8 +166,6 @@ pub(super) fn perform(
     g.is_some()
 }
 
-// Compare the body of each phrase with its neighbours. Start accumulating
-// tension on the approach, hold the release at the actual boundary.
 fn arrange(frames: &mut [Frame], motifs: &[Motif], sections: Option<&Sections>) {
     let index = |t: f64| (t * HZ).round() as usize;
     let power: Vec<_> = motifs
@@ -228,8 +224,6 @@ fn arrange(frames: &mut [Frame], motifs: &[Motif], sections: Option<&Sections>) 
     }
 }
 
-// Measure each phrase against the same performance. A quiet lead can take
-// over the picture even on a recording with very little midrange energy.
 fn compose(frames: &[Frame], motifs: &mut [Motif]) {
     let mut voices: Vec<[f32; 10]> = motifs
         .iter()
@@ -263,8 +257,6 @@ fn compose(frames: &[Frame], motifs: &mut [Motif]) {
     for (v, motif) in voices.into_iter().zip(motifs) {
         let [kick, snap, tick, bass, lead, bed, accent, drive, width, air] = v;
         let build = frames[((motif.time + motif.end) * 0.5 * HZ) as usize].arc[1];
-        // Scenography, line work, architecture and reflective surfaces can
-        // share a shot. Avoid spending a whole section in the same framing.
         let mut focus = [
             0.56 * width + 0.71 * (1. - air) + 0.36 * bed + 0.58 * (1. - drive),
             0.72 * air + 0.39 * tick + 0.57 * (1. - bass) + 0.55 * build + 0.42 * (1. - drive),
@@ -289,9 +281,6 @@ fn compose(frames: &[Frame], motifs: &mut [Motif]) {
     }
 }
 
-// A circular mean keeps adjacent fifths close, including across the wrap.
-// The other pair measures how tightly the low and high attacks lock to a
-// particular point of the beat, even when the beat grid has a phase offset.
 pub(super) fn identity(frames: &[Frame], beats: &[backend::analysis::AnalysisBeat]) -> [f32; 4] {
     use std::f32::consts::TAU;
     let mut notes = [0.; 12];

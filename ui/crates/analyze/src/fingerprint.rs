@@ -198,8 +198,6 @@ fn similarity(
 
 pub(crate) type WindowHit = (TrackId, f32, f64);
 
-// Look up four-second mix windows by dominant pitches, then verify the full
-// chroma and onset patterns. Each second keeps its strongest covering window.
 pub(crate) fn scan_mix(backend: &Backend, pcm: &decode::Pcm) -> Result<Vec<Option<WindowHit>>> {
     let mix = compute_fingerprint_pcm(0, &pcm.mono, pcm.rate)?;
     let library = backend.list_track_fingerprints()?;
