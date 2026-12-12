@@ -472,6 +472,30 @@ fn cue_slot_label(cue: &Cue, fallback_idx: usize) -> String {
     }
 }
 
+pub(crate) fn backdrop(s: &State, motion: bool, artwork: Option<El>) -> El {
+    static SMOKE: std::sync::LazyLock<rune::ShaderSpec> =
+        std::sync::LazyLock::new(|| rune::ShaderSpec::new(include_str!("smoke.wgsl")));
+    let p = &s.player;
+    let tint = p.id.and_then(|id| s.covers.accent(id)).unwrap_or(ACCENT);
+    let mut levels = [0.0; 2];
+    if motion && let Some((id, analysis)) = &p.analysis
+        && p.is_playing(*id) && let Some(bands) = &analysis.bands
+    {
+        let index = (p.position * bands.rate) as usize;
+        let start = index.saturating_sub((bands.rate * 0.16) as usize);
+        levels = [&bands.low, &bands.high].map(|band| {
+            let Some(window) = band.get(start..=index) else { return 0.0 };
+            (window.iter().sum::<f32>() / window.len() as f32 / 100.0).clamp(0.0, 1.0)
+        });
+    }
+    let shader = rune::ElementShader::new(&*SMOKE).clock(motion)
+        .uniform_color(tint).uniform_vec2(levels).uniform_f32(if artwork.is_some() { 1.0 } else { 0.0 });
+    el().key("music-background").absolute(0.0, 0.0).w_full().h_full()
+        .hover_passes_below().a11y_hidden().fill(BG)
+        .gradient(tint.alpha(0.12), Color::TRANSPARENT)
+        .children(artwork).shader(shader)
+}
+
 pub fn view(s: &State, k: &Kit) -> El {
     let p = &s.player;
     let track = s
@@ -550,7 +574,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         "Play preview"
     };
     let play_icon = if playing { "pause" } else { "play" };
-    let toggle = if idle {
+    let toggle = if idle && p.queue.is_empty() {
         el().role("button")
             .label(toggle_label)
             .disabled(true)
@@ -564,7 +588,9 @@ pub fn view(s: &State, k: &Kit) -> El {
     } else {
         Button::new(toggle_label)
             .label_with(move |_, _| kit::icon(play_icon, 19.0, BG))
-            .on_press(|s: &mut State| s.player.toggle())
+            .on_press(|s: &mut State| {
+                if s.player.id.is_some() { s.player.toggle(); } else { next_track(s); }
+            })
             .build(k)
             .key("preview-toggle")
             .size(44.0, 44.0)
@@ -735,6 +761,10 @@ pub fn view(s: &State, k: &Kit) -> El {
         .key("player")
         .h(82.0)
         .fill(SURFACE)
+        .radial_gradient([0.03, 0.5], [460.0, 190.0], [
+            (0.0, p.id.and_then(|id| s.covers.accent(id)).unwrap_or(ACCENT).alpha(0.16)),
+            (1.0, Color::TRANSPARENT),
+        ])
         .border_sides([1.0, 0.0, 0.0, 0.0], LINE)
         .pl(14.0)
         .pr(18.0)
@@ -808,7 +838,7 @@ pub fn view(s: &State, k: &Kit) -> El {
     player
 }
 
-pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<El> {
+pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bool) -> Option<El> {
     if !s.player.expanded {
         return None;
     }
@@ -1140,12 +1170,10 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
                 .child(big_volume),
         );
 
-    let mut left_stage = col().grow(1.0).min_w(0.0).fill(BG);
-    if let Some(id) = current_id {
+    let artwork = current_id.map(|id| {
         let art_height = (height * 0.76).max(220.0);
         let side = stage_width.max(art_height);
-        left_stage = left_stage.child(
-            el().absolute(0.0, 0.0).w_full().h(art_height)
+        el().absolute(0.0, 0.0).w_full().h(art_height)
                 .clip_soft(0.0).hover_passes_below().a11y_hidden()
                 .child(kit::cover(s, id, side).absolute((stage_width-side)*0.5, (art_height-side)*0.38).radius(0.0))
                 .child(el().absolute(0.0, 0.0).w_full().h_full()
@@ -1156,9 +1184,10 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32)) -> Option<
                         (0.72, Color::BLACK.alpha(0.80)),
                         (1.0, BG),
                     ]))
-        );
-    }
-    let left_stage = left_stage.child(top_bar)
+    });
+    let left_stage = col().grow(1.0).min_w(0.0).fill(BG)
+        .child(backdrop(s, motion, artwork))
+        .child(top_bar)
         .child(col()
             .grow(1.0)
             .min_h(0.0)

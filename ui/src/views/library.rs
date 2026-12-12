@@ -78,7 +78,7 @@ pub struct Library {
     table: TableState,
     grid_selection: HashSet<String>,
     mode: Mode,
-    grid_columns: usize,
+    grid_width: f32,
     sort_open: bool,
     quality_open: bool,
     filters_open: bool,
@@ -107,7 +107,7 @@ impl Default for Library {
             table,
             grid_selection: HashSet::new(),
             mode: Mode::List,
-            grid_columns: 5,
+            grid_width: 960.0,
             sort_open: false,
             quality_open: false,
             filters_open: false,
@@ -443,13 +443,15 @@ fn track_title(s: &State, track: &Track, compact: bool) -> El {
     } else {
         INK
     };
-    let mut title = row().shrink().gap(8.0).center_y().child(
-        text(track.name())
-            .font(TextStyle::new(if compact { 14.0 } else { 15.0 }, 600.0))
-            .color(color)
-            .truncate()
-            .shrink(),
-    );
+    let name = text(track.name())
+        .font(TextStyle::new(if compact { 14.0 } else { 15.0 }, 600.0))
+        .color(color)
+        .shrink();
+    let mut title = row().shrink().gap(8.0).center_y().child(if s.library.mode == Mode::Grid {
+        name.wrap().max_lines(2).help(track.name())
+    } else {
+        name.truncate()
+    });
     if track.favorite {
         title = title.child(kit::icon("starFill", 14.0, SECONDARY));
     }
@@ -511,7 +513,9 @@ fn track_add(s: &State, track: &Track) -> El {
         .size(32.0, 32.0)
         .center()
         .radius(8.0)
-        .fill(if added {
+        .fill(if s.library.mode == Mode::Grid {
+            BG.alpha(0.86)
+        } else if added {
             ACCENT.alpha(0.16)
         } else {
             Color::TRANSPARENT
@@ -864,15 +868,15 @@ fn table(s: &State, k: &Kit) -> El {
 }
 
 fn grid(s: &State) -> El {
-    let columns = s.library.grid_columns;
+    let columns = (s.library.grid_width / 192.0).floor().max(1.0) as usize;
+    let width = (s.library.grid_width / columns as f32 - 16.0).floor().clamp(142.0, 226.0);
+    let cover = width - 20.0;
     let rows = s.library.rows.len().div_ceil(columns);
     col()
         .key("track-grid")
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .on_layout(|s: &mut State, [_, _, width, _]| {
-            s.library.grid_columns = ((width - 8.0) / 184.0).floor().max(1.0) as usize;
-        })
+        .on_layout(|s: &mut State, [_, _, width, _]| s.library.grid_width = width)
         .child(
             col()
                 .key("grid-rows")
@@ -880,56 +884,32 @@ fn grid(s: &State) -> El {
                 .virtual_overscan(0.5, 0.25)
                 .virtual_rows(
                     rows,
-                    266.0,
+                    cover + 134.0,
                     move |_: &State, i| format!("grid-row-{columns}-{i}").into(),
                     move |s: &State, index| {
-                        let mut items = row().gap(8.0).px(8.0).py(6.0);
+                        let mut items = row().gap(16.0).padding(8.0);
                         for i in index * columns..((index + 1) * columns).min(s.library.rows.len())
                         {
                             let track = track_at(s, i);
                             let id = track.id;
                             let facts = s.facts.get(&id);
-                            let selected = s.library.is_selected(&s.library.rows[i].1);
-                            let card = col()
-                                    .w(176.0)
-                                    .gap(5.0)
-                                    .radius(6.0)
-                                    .fill(if selected {
-                                        ACCENT.alpha(0.16)
-                                    } else {
-                                        Color::TRANSPARENT
-                                    })
-                                    .child(track_play(s, track, 176.0, false))
-                                    .child(track_add(s, track).absolute(134.0, 8.0))
+                            let artist = track.artist.as_deref().unwrap_or("");
+                            let card = col().w(width).padding(10.0).gap(10.0).radius(10.0)
+                                .child(track_play(s, track, cover, false))
+                                .child(track_add(s, track).absolute(width - 50.0, 18.0))
+                                .child(col().h(58.0).gap(3.0)
                                     .child(track_title(s, track, false))
-                                    .child(
-                                        text(track.artist.as_deref().unwrap_or(""))
-                                            .font(TextStyle::new(13.0, 500.0))
-                                            .color(MUTED)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        row()
-                                            .center_y()
-                                            .gap(8.0)
-                                            .child(kit::key_badge(
-                                                facts.and_then(|f| f.key.as_deref()),
-                                                true,
-                                            ))
-                                            .child(
-                                                text(keys::bpm(facts.and_then(|f| f.bpm)))
-                                                    .font(TextStyle::new(13.0, 550.0))
-                                                    .color(INK),
-                                            )
-                                            .child(el().grow(1.0))
-                                            .child(
-                                                text(player::time(track.duration.unwrap_or(0.0)))
-                                                    .font(TextStyle::new(13.0, 500.0))
-                                                    .color(MUTED),
-                                            ),
-                                    )
-                                    .key(format!("grid-track-{id}")).label(track.name()).role("button").focusable(true)
-                                    .on_press_tx(move |s: &mut State, tx| s.library.select_card(id, tx.mods()));
+                                    .child(text(artist).font(TextStyle::new(13.0, 500.0))
+                                        .color(SECONDARY).truncate().help(artist)))
+                                .child(row().center_y().gap(10.0)
+                                    .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), true))
+                                    .child(text(keys::bpm(facts.and_then(|f| f.bpm)))
+                                        .font(TextStyle::new(13.0, 600.0)).color(INK))
+                                    .child(el().grow(1.0))
+                                    .child(text(player::time(track.duration.unwrap_or(0.0)))
+                                        .font(TextStyle::new(13.0, 500.0).features("'tnum' 1")).color(SECONDARY)))
+                                .key(format!("grid-track-{id}")).label(track.name()).role("button").focusable(true)
+                                .on_press_tx(move |s: &mut State, tx| s.library.select_card(id, tx.mods()));
                             items = items.child(draggable(s, card, Item::Track(id), track.name()));
                         }
                         items
@@ -1227,11 +1207,12 @@ fn picker(s: &State, k: &Kit, data: &LibraryState, mode: Picker) -> El {
         .child(col().max_h(152.0).scroll(ScrollSpec::default()).child(items))
         .child(
             row()
-                .gap(8.0)
+                .gap(12.0)
                 .child(button("Cancel", "cancel-picker", k, |s| {
                     s.library.picker = None
-                }))
+                }).h(32.0).px(14.0))
                 .child(button(label, "apply-playlist-picker", k, apply_picker)
+                    .h(32.0).px(14.0)
                     .disabled(s.library.targets.is_empty() || s.library.busy)),
         )
 }
@@ -1547,31 +1528,40 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 },
             )));
     } else {
-        tools = tools
-            .child(text(format!("{} selected", selected.len())).color(MUTED))
-            .child(button("Add to set", "set-selected", k, |s| set::add_tracks(s, s.library.selected()))
-                .disabled(!set::can_switch(s)));
+        let ready = set::can_switch(s);
+        let added = ready && selected.iter().all(|&id| set::contains_track(s, id));
+        tools = tools.gap(12.0)
+            .child(row().center_y().gap(2.0).mr(6.0)
+                .child(text(format!("{} selected", selected.len())).color(SECONDARY))
+                .child(clickable(el().size(30.0, 34.0).center().radius(6.0).hover_fill(CONTROL)
+                    .help("Clear selection (Esc)").child(kit::icon("x", 15.0, SECONDARY)),
+                    "Clear selection", "clear-selection", |s| {
+                        s.library.picker = None;
+                        s.library.clear_selection()
+                    })))
+            .child(button(if added { "In set" } else { "Add to set" }, "set-selected", k,
+                |s| set::add_tracks(s, s.library.selected()))
+                .size(96.0, 34.0).fill(if added { RAISED } else { ACCENT.alpha(0.19) })
+                .disabled(!ready || added))
+            .child(button("Queue in player", "queue-selected", k, |s| s.player.enqueue(&s.library.selected()))
+                .h(34.0).px(14.0).mr(8.0));
         if editable(s).is_some() {
             tools = tools
-                .child(button("Copy to…", "copy-to-playlist", k, |s| s.library.pick(Picker::Copy)))
-                .child(button("Move to…", "move-to-playlist", k, |s| s.library.pick(Picker::Move)));
+                .child(button("Copy to…", "copy-to-playlist", k, |s| s.library.pick(Picker::Copy))
+                    .h(34.0).px(14.0))
+                .child(button("Move to…", "move-to-playlist", k, |s| s.library.pick(Picker::Move))
+                    .h(34.0).px(14.0));
         } else {
-            tools = tools.child(button("Add to playlist…", "add-to-playlist", k, |s| s.library.pick(Picker::Add)));
+            tools = tools.child(button("Add to playlist…", "add-to-playlist", k, |s| {
+                s.library.pick(Picker::Add)
+            }).h(34.0).px(14.0));
         }
-        tools = tools
-            .child(button("Add to queue", "queue-selected", k, |s| s.player.enqueue(&s.library.selected())))
-            .child(organize::actions(s, k, layer, &selected));
-        tools = tools.child(button("Clear", "clear-selection", k, |s| {
-            s.library.picker = None;
-            s.library.clear_selection()
-        }));
+        tools = tools.child(organize::actions(s, k, layer, &selected));
     }
     if s.library.busy {
-        tools = tools.child(el().grow(1.0)).child(text("Saving…").color(MUTED));
+        tools = tools.child(text("Saving…").color(MUTED));
     } else if !s.library.undo.is_empty() {
-        tools = tools
-            .child(el().grow(1.0))
-            .child(button("Undo", "undo-membership", k, undo));
+        tools = tools.child(button("Undo", "undo-membership", k, undo).h(34.0).px(14.0));
     }
     col().px(24.0).pb(12.0).gap(12.0).child(tools).children(filters)
 }
@@ -1767,6 +1757,7 @@ pub fn on_escape(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.set_picker.take().is_some()
         || s.modal.take().is_some()
         || std::mem::take(&mut s.menu)
+        || (s.tab == Tab::Library && s.library.menu.take().is_some())
         || s.library.picker.take().is_some()
     {
         return true;

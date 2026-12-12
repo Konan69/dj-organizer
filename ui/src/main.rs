@@ -981,7 +981,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Tab::Learn => views::learn::view(s, &k, cx.window_size().0),
         }
     };
-    let mut shell = col().w_full().h_full().fill(BG).child(top(s));
+    let motion = !cx.is_reduced_motion() && !cx.system_reduced_motion();
+    let mut shell = col().w_full().h_full().fill(BG);
+    if matches!(s.tab, Tab::Library | Tab::Set) && !s.player.expanded {
+        shell = shell.child(player::backdrop(s, motion, None));
+    }
+    shell = shell.child(top(s));
     if s.menu {
         shell = shell.child(views::modals::menu(s, &k));
     }
@@ -1000,7 +1005,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(button("Dismiss", "dismiss-notice", &k, |s| s.notice = None)),
         );
     }
-    if let Some(expanded) = player::expanded_view(s, &k, cx.window_size()) {
+    if let Some(expanded) = player::expanded_view(s, &k, cx.window_size(), motion) {
         layer.push(expanded);
     }
     if let Some(mode) = s.set_picker {

@@ -335,7 +335,6 @@ pub(crate) fn add_tracks(s: &mut State, ids: Vec<Id>) {
     } else if fresh.len() + draft.track_ids.len() > 500 {
         s.notice = Some("Select fewer tracks. Sets hold up to 500.".into());
     } else {
-        s.notice = Some(format!("Added {} to {}", fresh.len(), draft.name));
         edit(s, |draft| draft.track_ids.extend(fresh));
     }
 }

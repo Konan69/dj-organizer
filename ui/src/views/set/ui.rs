@@ -314,7 +314,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     );
     row()
         .key("set-view")
-        .fill(BG)
+        .fill(BG.alpha(0.40))
         .h_full()
         .min_h(0.0)
         .child(main)

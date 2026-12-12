@@ -192,7 +192,9 @@ pub(super) enum MenuPosition {
 
 pub(super) fn actions(s: &State, k: &Kit, layer: &mut Vec<El>, ids: &[Id]) -> El {
     use rune_kit::{Menu, MenuItem};
-    let trigger = button("More", "more-track-actions", k, |s| s.library.menu = Some(MenuPosition::Toolbar));
+    let trigger = clickable(el().size(36.0, 34.0).radius(6.0).center().hover_fill(CONTROL)
+        .help("More track actions").child(kit::icon("more", 18.0, SECONDARY)),
+        "More track actions", "more-track-actions", |s| s.library.menu = Some(MenuPosition::Toolbar));
     let Some(position) = &s.library.menu else { return trigger };
     let item = |label: &str, key: &str, f: fn(&mut State)| {
         MenuItem::new(label).key(key).on_select(move |s: &mut State| {
@@ -207,7 +209,7 @@ pub(super) fn actions(s: &State, k: &Kit, layer: &mut Vec<El>, ids: &[Id]) -> El
         if set::can_switch(s) {
             menu = menu.item(item("Add to set", "menu-set", |s| set::add_tracks(s, s.library.selected())));
         }
-        menu = menu.item(item("Add to queue", "menu-queue", |s| s.player.enqueue(&s.library.selected())))
+        menu = menu.item(item("Queue in player", "menu-queue", |s| s.player.enqueue(&s.library.selected())))
             .item(item("Add to playlist…", "menu-add", |s| s.library.pick(Picker::Add)));
         if editable(s).is_some() {
             menu = menu.item(item("Move to playlist…", "menu-move", |s| s.library.pick(Picker::Move)));

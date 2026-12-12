@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import wave
 
 
 binary = Path(sys.argv[1]).resolve()
@@ -24,9 +25,12 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
         return [el.get("key", "") for el in json.loads((root / "tree.json").read_text())["elements"]]
 
     run()
+    with wave.open(str(root / "Bravo.wav"), "wb") as clip:
+        clip.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        clip.writeframes(bytes(48000 * 4 * 10))
     con = sqlite3.connect(root / "library.db")
     con.executemany("INSERT INTO tracks(id,path,filename,title) VALUES(?,?,?,?)",
-                    [(i, name, name, name) for i, name in enumerate(["Zulu", "Bravo", "Alpha"], 1)])
+                    [(i, name + ".wav", name + ".wav", name) for i, name in enumerate(["Zulu", "Bravo", "Alpha"], 1)])
     con.execute("INSERT INTO playlists(id,name,sort) VALUES(1,'Source',1),(2,'Destination',2)")
     con.execute("INSERT INTO memberships(playlist_id,track_id,sort) VALUES(1,1,1),(1,2,2),(1,3,3)")
     con.commit()
@@ -36,6 +40,11 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
     run(source, {"type": "drag", "x": 480, "y": 250, "dy": 150}, save)
     keys = run(source, {"key": "playlist-decks"}, {"focus_key": "crate-search"})
     assert [k for k in keys if k.startswith("crate-load1-")] == ["crate-load1-2", "crate-load1-3", "crate-load1-1"]
+    run(source, {"key": "library-mode-Grid"}, {"hold": "ctrl"}, {"key": "play-2"}, {"hold": ""},
+        {"key": "more-track-actions"}, {"type": "key", "name": "Escape"},
+        {"key": "queue-selected"}, {"key": "preview-toggle"})
+    labels = {el.get("key"): el.get("label") for el in json.loads((root / "tree.json").read_text())["elements"]}
+    assert labels.get("play-2") == "Pause Bravo", labels.get("play-2")
     drag = {"type": "drag", "x": 480, "y": 250, "to": "playlist-2"}
     run(source, drag, save)
     run(source, {"hold": "shift"}, drag, {"hold": ""}, save, {"key": "undo-membership"})
@@ -43,4 +52,4 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
     rows = con.execute("SELECT playlist_id,track_id FROM memberships ORDER BY playlist_id,sort").fetchall()
     con.close()
     assert rows == [(1, 2), (1, 3), (1, 1), (2, 2)], rows
-    print("Playlist order, Decks, copy, move and undo passed.")
+    print("Playlist order, Decks, Grid queue playback, copy, move and undo passed.")
