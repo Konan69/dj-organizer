@@ -320,6 +320,31 @@ fn matches_noisy_excerpt_to_the_correct_library_track_and_offset() -> Result<()>
     )?;
     assert_eq!(segments[0].matched_track_id, Some(ids[1]));
     assert!((segments[0].match_offset_sec.unwrap() - start).abs() < 0.4);
+
+    let unlisted = fixture.wav("unlisted.wav", 12, 1, |time| {
+        if time < 6.0 {
+            music(0, time + 1.3)
+        } else {
+            music(1, time - 6.0 + start)
+        }
+    });
+    backend.learn_add_manual("unlisted", "Set", None, None, backend::LearnKind::Set, "", &[])?;
+    let segments = decompose_mix(
+        &backend,
+        "unlisted",
+        &DecomposeOptions {
+            audio_path: Some(unlisted),
+            use_audio_match: true,
+        },
+    )?;
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    assert_eq!(segments[0].matched_track_id, Some(ids[0]));
+    assert_eq!(segments[0].end_sec, Some(6.0));
+    assert_eq!(segments[1].matched_track_id, Some(ids[1]));
+    assert_eq!(segments[1].start_sec, 6.0);
+    assert!((segments[1].match_offset_sec.unwrap() - start).abs() < 0.4);
+    assert!(segments[1].coaching_note.contains("Low/mid/high"));
+    assert_eq!(backend.get_mix_decomposition("unlisted")?, segments);
     Ok(())
 }
 
@@ -413,8 +438,8 @@ fn decomposes_saved_chapters_and_timestamped_notes_against_library() -> Result<(
     assert_eq!(segments[1].matched_track_id, Some(second));
     assert_eq!(segments[1].bpm, Some(128.0));
     assert_eq!(segments[1].key_label.as_deref(), Some("9A"));
-    assert_eq!(segments[1].transition_kind, "16-bar bass swap");
-    assert_eq!(segments[1].transition_bars, Some(16));
+    assert!(segments[1].transition_kind.is_empty());
+    assert_eq!(segments[1].transition_bars, None);
     assert_eq!(segments[2].matched_track_id, None);
     assert_eq!(segments[2].end_sec, Some(360.0));
     assert_eq!(backend.get_mix_decomposition(&video.video_id)?, segments);

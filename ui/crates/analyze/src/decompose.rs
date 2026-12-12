@@ -35,6 +35,51 @@ pub fn decompose_mix(
     };
     entries.sort_by_key(|&(start, _)| start);
 
+    let decoded_audio = options
+        .audio_path
+        .as_deref()
+        .filter(|_| options.use_audio_match)
+        .map(decode::decode)
+        .transpose()?;
+    if entries.is_empty() {
+        let Some(pcm) = &decoded_audio else {
+            return backend.get_mix_decomposition(video_id);
+        };
+        let hits = crate::fingerprint::scan_mix(backend, pcm)?;
+        let tracks = backend.state()?.tracks;
+        let mut segments: Vec<MixSegment> = Vec::new();
+        let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
+        for (second, hit) in hits.into_iter().enumerate() {
+            let matched_track_id = hit.map(|(id, _, _)| id);
+            if let Some(previous) = segments.last_mut() {
+                if previous.matched_track_id == matched_track_id {
+                    continue;
+                }
+                previous.end_sec = Some(second as f64);
+            }
+            let track = matched_track_id.and_then(|id| tracks.iter().find(|t| t.id == id));
+            let info = matched_track_id
+                .map(|id| backend.track_info(id))
+                .transpose()?
+                .unwrap_or_default();
+            segments.push(MixSegment {
+                idx: segments.len(),
+                start_sec: second as f64,
+                end_sec: Some(duration),
+                title: track.map_or("Unidentified", |t| t.name()).to_owned(),
+                artist: track.and_then(|t| t.artist.clone()).unwrap_or_default(),
+                transition_kind: String::new(),
+                transition_bars: None,
+                coaching_note: boundary_evidence(pcm, second as f64),
+                matched_track_id,
+                match_score: hit.map(|(_, score, _)| score),
+                match_offset_sec: hit.map(|(_, _, offset)| offset),
+                bpm: info.bpm,
+                key_label: info.key,
+            });
+        }
+        return backend.replace_mix_decomposition(video_id, &segments);
+    }
     let tracks: Vec<_> = backend
         .state()?
         .tracks
@@ -45,12 +90,6 @@ pub fn decompose_mix(
             (track.id, title, artist)
         })
         .collect();
-    let decoded_audio = options
-        .audio_path
-        .as_deref()
-        .filter(|path| options.use_audio_match && path.is_file())
-        .map(decode::decode)
-        .transpose()?;
     let mut segments: Vec<MixSegment> = Vec::with_capacity(entries.len());
     for (idx, &(start_sec, label)) in entries.iter().enumerate() {
         let start_sec = start_sec as f64;
@@ -107,18 +146,18 @@ pub fn decompose_mix(
             .map(|id| backend.track_info(id))
             .transpose()?
             .unwrap_or_default();
-        let (kind, bars, note) = segments.last().map_or(("", None, ""), |previous| {
-            transition(previous, info.bpm, info.key.as_deref())
-        });
         segments.push(MixSegment {
             idx,
             start_sec,
             end_sec,
             title: title.to_owned(),
             artist: artist.to_owned(),
-            transition_kind: kind.to_owned(),
-            transition_bars: bars,
-            coaching_note: note.to_owned(),
+            transition_kind: String::new(),
+            transition_bars: None,
+            coaching_note: decoded_audio
+                .as_ref()
+                .map(|pcm| boundary_evidence(pcm, start_sec))
+                .unwrap_or_default(),
             matched_track_id,
             match_score,
             match_offset_sec,
@@ -200,52 +239,20 @@ fn similarity(left: &[String], right: &[String]) -> f32 {
     2.0 * overlap as f32 / (left.len() + right.len()) as f32
 }
 
-fn transition(
-    previous: &MixSegment,
-    bpm: Option<f64>,
-    key: Option<&str>,
-) -> (&'static str, Option<u8>, &'static str) {
-    let Some((from, to)) = previous.bpm.zip(bpm) else {
-        return ("", None, "");
+fn boundary_evidence(pcm: &decode::Pcm, second: f64) -> String {
+    let rate = pcm.rate as usize;
+    let at = (second * f64::from(pcm.rate)) as usize;
+    if at < rate || at.saturating_add(rate) > pcm.mono.len() {
+        return String::new();
+    }
+    let bands = crate::waveform::curves(&pcm.mono[at - rate..at + rate], pcm.rate);
+    let peaks = |start: usize| {
+        let peak = |band: usize| bands[band].data[start..start + 25].iter().max().unwrap();
+        format!("{}/{}/{}", peak(0), peak(1), peak(2))
     };
-    if (from - to).abs() >= 6.0 {
-        return (
-            "Tempo bridge",
-            None,
-            "Use a breakdown to move into the new tempo.",
-        );
-    }
-    match previous.key_label.as_deref().zip(key) {
-        Some((from, to)) if compatible_keys(from, to) => (
-            "16-bar bass swap",
-            Some(16),
-            "Bring in the next track with the Low down. Swap the lows on the phrase.",
-        ),
-        Some(_) => (
-            "Echo + cut",
-            None,
-            "Echo out on the last beat and bring the next track in on the one.",
-        ),
-        None => (
-            "8-bar blend",
-            Some(8),
-            "Bring the next track in on the phrase and listen for the swap.",
-        ),
-    }
-}
-
-fn compatible_keys(left: &str, right: &str) -> bool {
-    fn camelot(key: &str) -> Option<(u8, u8)> {
-        let (&mode, digits) = key.as_bytes().split_last()?;
-        let number = std::str::from_utf8(digits).ok()?.parse().ok()?;
-        (matches!(mode, b'A' | b'B') && (1..=12).contains(&number)).then_some((number, mode))
-    }
-    if left == right {
-        return true;
-    }
-    camelot(left)
-        .zip(camelot(right))
-        .is_some_and(|((left, a), (right, b))| {
-            left == right || (a == b && matches!(left.abs_diff(right), 1 | 11))
-        })
+    format!(
+        "Low/mid/high peaks (%), one second before and after {second:.1}s: {} → {}",
+        peaks(0),
+        peaks(25)
+    )
 }

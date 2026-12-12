@@ -173,17 +173,108 @@ fn align(query: &TrackFingerprint, candidate: &TrackFingerprint) -> (isize, f32)
         } else {
             (shift, 0)
         };
-        let chroma = cosine(
-            &query.chroma[q * PITCH_CLASSES..(q + count) * PITCH_CLASSES],
-            &candidate.chroma[c * PITCH_CLASSES..(c + count) * PITCH_CLASSES],
-        );
-        let flux = cosine(&query.flux[q..q + count], &candidate.flux[c..c + count]);
-        let score = 0.85 * chroma + 0.15 * flux;
+        let score = similarity(query, q, candidate, c, count);
         if score > best.1 {
             best = (c as isize - q as isize, score);
         }
     }
     best
+}
+
+fn similarity(
+    query: &TrackFingerprint,
+    q: usize,
+    candidate: &TrackFingerprint,
+    c: usize,
+    count: usize,
+) -> f32 {
+    let chroma = cosine(
+        &query.chroma[q * PITCH_CLASSES..(q + count) * PITCH_CLASSES],
+        &candidate.chroma[c * PITCH_CLASSES..(c + count) * PITCH_CLASSES],
+    );
+    let flux = cosine(&query.flux[q..q + count], &candidate.flux[c..c + count]);
+    0.85 * chroma + 0.15 * flux
+}
+
+pub(crate) type WindowHit = (TrackId, f32, f64);
+
+// Look up four-second mix windows by dominant pitches, then verify the full
+// chroma and onset patterns. Each second keeps its strongest covering window.
+pub(crate) fn scan_mix(backend: &Backend, pcm: &decode::Pcm) -> Result<Vec<Option<WindowHit>>> {
+    let mix = compute_fingerprint_pcm(0, &pcm.mono, pcm.rate)?;
+    let library = backend.list_track_fingerprints()?;
+    anyhow::ensure!(
+        !library.is_empty(),
+        "Index library fingerprints before matching a mix"
+    );
+    const SECOND: usize = RATE as usize / HOP;
+    const WINDOW: usize = 4 * SECOND - 1;
+    let pitches = |fp: &TrackFingerprint| {
+        fp.chroma
+            .chunks_exact(PITCH_CLASSES)
+            .map(|frame| {
+                frame
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, power)| **power)
+                    .unwrap()
+                    .0 as u8
+            })
+            .collect::<Vec<_>>()
+    };
+    let signature = |notes: &[u8], i: usize| [0, 1, 2, 3].map(|n| notes[i + n * SECOND]);
+    let notes = pitches(&mix);
+    let mut windows = HashMap::new();
+    for q in (0..mix.frame_count)
+        .step_by(SECOND)
+        .take_while(|q| q + WINDOW <= mix.frame_count)
+    {
+        for phase in [2, 7] {
+            windows
+                .entry(signature(&notes, q + phase))
+                .or_insert_with(Vec::new)
+                .push(q + phase);
+        }
+    }
+    let mut hits = vec![None; pcm.mono.len().div_ceil(pcm.rate as usize)];
+    for candidate in library {
+        if candidate.version != mix.version
+            || candidate.hop_sec != mix.hop_sec
+            || candidate.frame_count != candidate.flux.len()
+            || candidate.frame_count.saturating_mul(PITCH_CLASSES) != candidate.chroma.len()
+        {
+            continue;
+        }
+        let notes = pitches(&candidate);
+        for anchor in 0..notes.len().saturating_sub(3 * SECOND) {
+            let Some(starts) = windows.get(&signature(&notes, anchor)) else {
+                continue;
+            };
+            for &start in starts {
+                let q = start / SECOND * SECOND;
+                let Some(c) = anchor.checked_sub(start - q) else {
+                    continue;
+                };
+                if c + WINDOW > candidate.frame_count {
+                    continue;
+                }
+                let score = similarity(&mix, q, &candidate, c, WINDOW);
+                if score < 0.92 {
+                    continue;
+                }
+                for (i, hit) in hits[q / SECOND..q / SECOND + 4].iter_mut().enumerate() {
+                    if hit.is_none_or(|(_, best, _)| score > best) {
+                        *hit = Some((
+                            candidate.track_id,
+                            score,
+                            (c + i * SECOND) as f64 * mix.hop_sec,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
 
 fn cosine(left: &[u8], right: &[u8]) -> f32 {
