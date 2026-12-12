@@ -282,7 +282,7 @@ impl LiveDeckEngine {
                 && let Some(index @ 1..=8) = cue.index
                 && (0.0..state.duration_sec).contains(&cue.time)
             {
-                state.hot_cues[usize::from(index - 1)].get_or_insert(cue.time);
+                state.hot_cues[usize::from(index - 1)] = Some(cue.time);
             }
         }
         self.publish();

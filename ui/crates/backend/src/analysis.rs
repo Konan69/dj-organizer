@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -327,6 +327,67 @@ impl Backend {
         }))
     }
 
+    pub fn set_cue(
+        &self,
+        track: TrackId,
+        time: f64,
+        hot_slot: Option<u8>,
+        memory_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let (kind, default_label) = match hot_slot {
+            Some(slot @ 1..=8) if memory_id.is_none() => {
+                ("hot", format!("Hot cue {}", char::from(b'A' + slot - 1)))
+            }
+            Some(_) => anyhow::bail!("Use a hot slot from 1 to 8 or a memory cue ID"),
+            None => ("memory", "Memory cue".to_owned()),
+        };
+        let mut store = self.store.lock().unwrap();
+        let item = store
+            .track(track)?
+            .filter(|t| !t.missing)
+            .ok_or_else(|| anyhow!("track not found"))?;
+        ensure!(
+            time.is_finite() && time >= 0.0 && !item.duration.is_some_and(|d| d > 0.0 && time >= d),
+            "Cue must be within the track"
+        );
+        let tx = store.conn.transaction()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO cues(track_id,source,idx,source_id,kind,slot,start,end,label,comment,color)
+                 SELECT track_id,?2,idx,source_id,kind,slot,start,end,label,comment,color FROM cues
+                 WHERE track_id=?1 AND source<>?2 AND source={}",
+                winning_source("cues", "?1", "")
+            ),
+            params![track, Source::UserEdit],
+        )?;
+        let moved = tx.execute(
+            "UPDATE cues SET start=?3, end=NULL, label=COALESCE(?4,label)
+             WHERE track_id=?1 AND source=?2 AND kind=?5
+               AND (slot=?6 OR COALESCE(source_id,CAST(idx AS TEXT))=?7)",
+            params![track, Source::UserEdit, time, label, kind, hot_slot, memory_id],
+        )?;
+        if moved == 0 {
+            ensure!(memory_id.is_none(), "Memory cue not found");
+            tx.execute(
+                "INSERT INTO cues(track_id,source,idx,source_id,kind,slot,start,label)
+                 SELECT ?1,?2,COALESCE(MAX(idx)+1,0),?3,?4,?5,?6,?7 FROM cues
+                 WHERE track_id=?1 AND source=?2",
+                params![
+                    track,
+                    Source::UserEdit,
+                    uuid::Uuid::new_v4().to_string(),
+                    kind,
+                    hot_slot,
+                    time,
+                    label.unwrap_or(&default_label)
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn edit_sections(&self, track: TrackId, sections: Vec<AnalysisPhrase>) -> Result<()> {
         let mut store = self.store.lock().unwrap();
         let tx = store.conn.transaction()?;
@@ -587,6 +648,27 @@ mod tests {
             },
             id,
         )
+    }
+
+    #[test]
+    fn moving_a_hot_pad_preserves_other_cues_and_their_ids() -> Result<()> {
+        let (backend, track) = test_backend();
+        backend.store.lock().unwrap().conn.execute(
+            "INSERT INTO cues(track_id,source,idx,kind,slot,start)
+             VALUES (?1,'rekordbox',0,'hot',1,12), (?1,'rekordbox',1,'hot',2,32)",
+            [track],
+        )?;
+        backend.set_cue(track, 145.0, None, None, Some("Wordplay"))?;
+        let memory = backend.analysis(track)?.cues.pop().unwrap();
+        backend.set_cue(track, 16.0, Some(1), None, Some("Mix in"))?;
+        backend.set_cue(track, 144.5, None, Some(&memory.id), None)?;
+        let cues = backend.analysis(track)?.cues;
+        assert_eq!(cues.len(), 3);
+        assert_eq!((cues[0].index, cues[0].time), (Some(1), 16.0));
+        assert_eq!((cues[1].index, cues[1].time), (Some(2), 32.0));
+        assert_eq!((cues[2].id.as_str(), cues[2].time), (memory.id.as_str(), 144.5));
+        assert_eq!(cues[2].label, "Wordplay");
+        Ok(())
     }
 
     #[test]
