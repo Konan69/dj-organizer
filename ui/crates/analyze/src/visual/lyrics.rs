@@ -61,11 +61,11 @@ pub(super) fn parse(data: &str, duration: f32) -> Vec<Line> {
         let stop = entries
             .get(i + 1)
             .map_or(duration, |next| next.0 - offset)
-            .min(start + 6.);
+            .min(duration);
         if stop <= start {
             continue;
         }
-        let mut end = stop;
+        let mut end = stop.min(start + 6.);
         let mut pieces = Vec::new();
         let mut begin = start;
         for part in s.split('<') {
@@ -75,9 +75,11 @@ pub(super) fn parse(data: &str, duration: f32) -> Vec<Line> {
             {
                 begin = (at - offset).clamp(begin, stop);
                 text = after;
-                if after.is_empty() {
-                    end = begin;
-                }
+                end = if after.is_empty() {
+                    begin
+                } else {
+                    stop.min(begin + 6.)
+                };
             }
             if !text.is_empty() {
                 pieces.push((begin, text));
