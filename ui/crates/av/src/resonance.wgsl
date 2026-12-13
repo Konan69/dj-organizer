@@ -24,11 +24,7 @@ fn cloud(p:vec2f)->f32 {
     return mix(mix(dust(i),dust(i+vec2f(1.,0.)),u.x),mix(dust(i+vec2f(0.,1.)),dust(i+1.),u.x),u.y);
 }
 fn centre(p:vec3f,m:Music)->vec3f {
-    let reprise=smoothstep(.63,.93,m.memory);
-    let phase=.5-.5*cos(TAU*m.progress);
-    let rise=smoothstep(.62,.96,m.score.z)*smoothstep(.29,.68,m.arc.x)*(1.-.74*wings(m))*(1.-.93*storm(m))*(1.-.87*street(m))*(1.-.94*fault(m)*visage(m));
-    let earlier=mix(m.bow.xy,m.story.zw,reprise);
-    let yaw=stage.view.z+m.yaw+(1.-m.written)*rise*phase*(.21+.47*reprise)*sin(.18*m.flow+.34*earlier.x);
+    let yaw=stage.view.z+m.yaw;
     var point=p;
     if m.form==BOTANY && m.lens.x>1.13 {
         let visit=smoothstep(1.13,2.23,m.lens.x)*m.score.x*smoothstep(.05,.34,m.lens.y);
@@ -37,11 +33,10 @@ fn centre(p:vec3f,m:Music)->vec3f {
         point.z+=visit*(.78-.49*firstBud.z);
     }
     let v=turn(point.xz,yaw);
-    let pitch=(1.-m.written)*rise*(.09+.28*reprise)*phase*sin(m.flow*.13+.31*earlier.y);
-    let up=turn(vec2f(point.y,v.y),pitch);
-    let z=up.y-(1.-m.written)*.85*phase*phase*rise*reprise;
-    let water=select(.0,-.234*(4.35-z)/1.135,m.form==SEA);
-    let y=(up.x-water)*m.lens.x+water;
+    let z=v.y;
+    let horizon=select(select(.0,-.234,m.form==SEA),-.221,m.form==FLIGHT);
+    let water=horizon*(4.35-z)/1.135;
+    let y=(point.y-water)*m.lens.x+water;
     return vec3f(v.x*m.lens.x,y,z);
 }
 
@@ -58,7 +53,6 @@ struct Music {
     memory:f32,
     flow:f32,
     turntable:f32,
-    voice:vec4f,
     progress:f32,
     activity:vec4f,
     deck:u32,
@@ -68,7 +62,6 @@ struct Music {
     story:vec4f,
     cue:vec4f,
     words:vec4f,
-    written:f32,
     yaw:f32,
     lens:vec4f,
     lead:vec4f,
@@ -76,49 +69,31 @@ struct Music {
 fn music(deck:u32)->Music {
     let parts=stage.parts[deck];
     let p=stage.decks[deck];
-    let sharp=parts.focus*parts.focus*parts.focus;
     let cue=stage.direction[deck];
     let path=stage.trajectory[deck].path;
     let story=stage.trajectory[deck].story;
+    // A returning phrase borrows the first performance's posture.
+    // Keep the present pitch and attacks in charge of the articulation.
+    let reprise=smoothstep(.65,.92,p.change.y)*sin(PI*p.clock.z);
+    let posture=vec4f(mix(path.xy,story.zw,.38*reprise),path.zw);
     let formAt=mix(cue.previous,cue.next,cue.motion.x);
     let shot=stage.shot[deck];
-    var m=Music(sharp/max(.0001,dot(sharp,vec4f(1.))),stage.music[deck].power,
-        parts.arc,parts.identity,p.shape,p.change.y,p.clock.w,p.mixer.y,
-        stage.music[deck].character,p.clock.z,stage.activity[deck],deck,
-        form(stage.music[deck].character,parts.identity),
-        stage.trajectory[deck].tone,path,story,formAt,stage.lyrics[deck].timing,
-        .0,.0,vec4f(1.,1.,1.,0.),vec4f(1.));
-    if shot.cue.x>.5 {
-        m.form=u32(shot.cue.x)-1u;
-        m.written=1.;
-        m.score=shot.act;
-        m.yaw=shot.cue.y;
-        m.lens=shot.image;
-        m.lead=shot.lead;
-        m.tone.z*=shot.lead.x;
-        m.tone.w*=shot.lead.y;
-        if m.form==SEA {
-            m.score=vec4f(shot.act.x+shot.act.y,.0,.0,shot.act.z+shot.act.w);
-        }
-        if m.form==BOTANY {
-            m.phrase.z=mix(m.phrase.z,smoothstep(.13,.34,m.phrase.z),shot.act.z);
-        }
-        if m.form==THREAD {
-            m.score=select(vec4f(0.,1.,0.,0.),vec4f(0.,0.,1.,0.),shot.act.z+shot.act.w>.5);
-        }
-        return m;
+    let family=u32(shot.cue.x)-1u;
+    let act=shot.act;
+    var score=act;
+    var phrase=p.shape;
+    if family==SEA {score=vec4f(act.x+act.y,.0,.0,act.z+act.w);}
+    if family==FLIGHT || family==TIDE {score=vec4f(act.x+act.y,.0,act.z+act.w,.0);}
+    if family==ALLOY {score=vec4f(.0,.0,.0,1.);}
+    if family==BOTANY {phrase.z=mix(phrase.z,smoothstep(.13,.34,phrase.z),act.z);}
+    if family==THREAD {
+        // These two meshes have unrelated topology. Cut on the change.
+        score=select(vec4f(0.,1.,0.,0.),vec4f(0.,0.,1.,0.),act.z+act.w>.5);
     }
-    // A vocal pickup cuts straight to the biting downbeat. The two meshes
-    // have different topology, so the intervening poses have no physical shape.
-    if cut(m)>.71 && street(m)<.44 && parts.focus.z>.009 && parts.arc.z>.56 {
-        m.score=vec4f(.0,.0,1.,.0);
-    }
-    if m.form==SEA {
-        m.score=vec4f(m.score.x+m.score.y,.0,.0,m.score.z+m.score.w);
-    }else if m.form==FLIGHT || m.form==TIDE {
-        m.score=vec4f(1.-m.score.z,.0,m.score.z,.0);
-    }
-    return m;
+    let tone=stage.trajectory[deck].tone*vec4f(1.,1.,shot.lead.xy);
+    return Music(score,stage.music[deck].power,parts.arc,parts.identity,phrase,
+        p.change.y,p.clock.w,p.mixer.y,p.clock.z,stage.activity[deck],deck,family,
+        tone,posture,story,formAt,stage.lyrics[deck].timing,shot.cue.y,shot.image,shot.lead);
 }
 
 fn history(deck:u32,age:f32)->vec4f {
@@ -136,13 +111,7 @@ fn band(deck:u32,bin:u32,age:f32)->f32 {
     let t=mix(stage.spectrum[deck][i],stage.spectrum[deck][i+4u],fract(strip));
     return min(1.,t[bin%4u]);
 }
-fn tide(m:Music)->f32 {
-    return smoothstep(.035,.44,m.power.x+.16*m.power.y);
-}
-// Flux, high-band level, stereo width and sub level are record-wide means.
-// The first two identity coordinates are a circular pitch profile. The last
-// two measure how tightly the lows and highs lock to the grid. Pick one
-// physical construction for a record, then phrase and play its parts below.
+// The ordering is shared with the score’s World enum.
 const SEA=0u;
 const BOTANY=1u;
 const THREAD=2u;
@@ -155,22 +124,6 @@ const PORTRAIT=8u;
 const PRISM=9u;
 const TIDE=10u;
 
-fn form(sound:vec4f,identity:vec4f)->u32 {
-    let flux=sound.x;
-    let treble=sound.y;
-    let width=sound.z;
-    let pitch=length(identity.xy);
-    if flux+treble<.25 && treble<.055 {return select(SEA,BOTANY,width>.41);}
-    if flux>.31 && (width<.28 || (identity.w>.59 && width<.34)) {return NIGHT;}
-    if flux>.34 && identity.w>.34 {return THREAD;}
-    if identity.w>.32 && identity.z<.62 && treble>.046 && flux<.34 {return PORTRAIT;}
-    if width>.415 && treble>.043 && flux<.32 && pitch<.32 {return IRIS;}
-    if flux<.3 && identity.z>.31 && (pitch>.19 || identity.z>.64) && treble<.077 {return MARQUEE;}
-    if treble<.059 && (width>.39 || pitch>.31) {return FLIGHT;}
-    if treble>.067 || (treble>.056 && width>.36) {return ALLOY;}
-    if treble>.046 {return PRISM;}
-    return TIDE;
-}
 fn lyric(m:Music)->f32 {return f32(m.form==SEA || m.form==BOTANY);}
 fn garden(m:Music)->f32 {return f32(m.form==BOTANY);}
 fn cut(m:Music)->f32 {return f32(m.form==THREAD);}
@@ -184,11 +137,9 @@ fn fault(m:Music)->f32 {return f32(m.form==PRISM || m.form==PORTRAIT);}
 fn duet(m:Music)->f32 {return f32(m.form==TIDE);}
 
 fn exchange(m:Music)->f32 {
-    return smoothstep(3.45,5.1,m.activity.w)*smoothstep(1.69,3.17,m.activity.z);
+    return stage.shot[m.deck].act.w*duet(m);
 }
-fn storm(m:Music)->f32{
-    return duet(m)*smoothstep(.33,.62,m.phrase.y)*m.score.z;
-}
+fn storm(m:Music)->f32 {return duet(m)*m.score.z;}
 fn keyLight(deck:u32,key:u32)->f32 {
     let i=key%12u;
     return smoothstep(.055,.243,stage.decks[deck].pitch[i/4u][i%4u]);
@@ -202,6 +153,10 @@ fn flame(m:Music)->vec3f {
     let red=mix(vec3f(1.38,.46,.07),vec3f(1.49,.009,.031),smoothstep(-.08,.16,m.mark.y));
     let staticColor=mix(vec3f(1.23,.063,.43),vec3f(1.39,.47,.034),smoothstep(-.05,.26,m.mark.x));
     return mix(mix(red,vec3f(.46,1.5,.043),silver(m)),staticColor,vault(m));
+}
+fn singer(m:Music)->f32 {
+    let vowel=stage.parts[m.deck].voices.y;
+    return clamp(.76*vowel*m.lead.y+.46*m.tone.w,.0,1.);
 }
 fn bridge(m:Music)->f32 {
     return smoothstep(.12,.41,m.power.y+.65*m.power.z);
@@ -293,11 +248,7 @@ fn foliage(b:u32,j:u32,u:f32,h:f32,m:Music)->Facet {
     return Facet(base+vec3f(leaf.x,y,leaf.y),ink,vec3f(.33,.23+.17*lift,.2));
 }
 fn emergence(m:Music)->f32 {
-    let choir=smoothstep(.51,1.,m.arc.x);
-    let visit=smoothstep(.47,1.52,m.activity.z+.46*m.activity.w);
-    let held=smoothstep(.044,.41,m.arc.y+.89*m.arc.z);
-    let wing=clamp(.31*choir+.61*visit+.97*held+.61*m.score.w+m.score.z,.0,1.);
-    return mix(wing,clamp(m.score.w+m.score.z+.32*m.score.y,.0,1.),m.written);
+    return clamp(m.score.w+m.score.z+.32*m.score.y,.0,1.);
 }
 fn luna(id:u32,u:f32,h:f32,m:Music)->Facet {
     let s=select(-1.,1.,(id%512u)>=256u);
@@ -308,7 +259,7 @@ fn luna(id:u32,u:f32,h:f32,m:Music)->Facet {
     let joy=m.score.z-torn;
     let flutter=rhythm(m.deck,.021);
     let stretch=smoothstep(.0,.91,flying);
-    let arrival=mix(.49,.082+.61*m.lens.y,m.written);
+    let arrival=.082+.61*m.lens.y;
     let reach=clamp(arrival*m.score.w+max(.87*m.arc.y+.78*m.arc.z,.91*m.score.z),.0,1.);
     let open=clamp(.24+.67*bridge(m)+.29*flutter.z,.0,1.);
     let x=(.79*m.bow.x+.11*sin(.29*t))*(1.-reach)+.079*m.bow.x;
@@ -409,7 +360,8 @@ fn blossom(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let open=max(hymn(deck,.012*k+.1*u),.67*m.tone.z+.16*m.tone.y);
     let sap=band(deck,rank,.051*k+.26*u);
     let breath=band(deck,4u+(b%7u),.49*u+.053*k);
-    let song=clamp(.13+open*.21+bridge(m)*.39+breath*.66,.0,1.);
+    let say=singer(m);
+    let song=clamp(.13+open*.21+bridge(m)*.39+breath*.66+.21*say,.0,1.);
     let impact=m.score.z;
     let bloom=impact*smoothstep(.2,.38,m.phrase.z);
     let tear=impact-bloom;
@@ -456,37 +408,51 @@ fn blossom(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let recapitulation=smoothstep(.49,.87,m.memory);
     let glass=mix(vec3f(.004,.12,.38),vec3f(.97,.043,.011),recapitulation);
     let pigment=mix(core,glass*(.13+1.33*gold+.29*key),.98*bloom);
-    let light=.019+.19*open+.32*lamina+.38*pow(1.-u,6.)+.37*sap*sap+.22*key+.73*bloom*gold;
+    let syllable=say*exp(-10.*abs(u-.86*say));
+    let light=.019+.19*open+.32*lamina+.38*pow(1.-u,6.)+.37*sap*sap+.22*key+.73*bloom*gold+.91*syllable;
     return Facet(p,pigment*(.19+.69*first+.094*lamina),vec3f(2.11,light,.27+.36*layer));
 }
 
 fn chimes(m:Music)->f32 {
-    return wings(m)*(1.-smoothstep(.553,.68,m.phrase.y));
+    return wings(m)*stage.shot[m.deck].act.z/max(.0001,m.score.z);
 }
 fn murmur(m:Music)->f32 {
     return m.score.z*(wings(m)-chimes(m));
+}
+fn keyFor(note:vec4f,m:Music)->u32 {
+    let width=floor(3.99*m.lens.y);
+    let dial=clamp(note.z+note.z*(1.-note.z)*.48,.0,1.);
+    return u32(round(3.5+(2.*dial-1.)*(width+.5)));
 }
 fn resonator(b:u32,m:Music)->vec4f{
     let d=m.deck;
     let strike=stage.music[d].melody[b];
     let wood=stage.music[d].body[b];
-    let pearl=stage.music[d].air[b];
-    let key=hammer(strike,0.)*smoothstep(.41,.88,strike.y);
+    var key=.0;
+    var bright=.0;
+    for(var i=0u;i<8u;i++) {
+        let tone=stage.music[d].melody[i];
+        let tick=stage.music[d].air[i];
+        if keyFor(tone,m)==b {key=max(key,hammer(tone,.0));}
+        if keyFor(tick,m)==b {bright=max(bright,hammer(tick,.0));}
+    }
     let push=hammer(wood,0.);
-    let bright=hammer(pearl,0.);
     let swing=sin(strike.x*13.)*exp(-4.3*strike.x)*strike.y;
     let pluck=sin(wood.x*15.)*exp(-6.*wood.x)*wood.y;
-    let voice=.93*key+.49*push+.27*bright;
     let k=f32(b);
+    let pitch=clamp(3.5+3.03*m.bow.y,.0,7.);
+    let sung=singer(m)*exp(-.93*abs(pitch-k));
+    let voice=1.37*key+.39*push+.79*bright+1.68*sung;
     let t=m.flow;
-    let height=.41+.56*sin(3.64*k+.23*t)+.19*cos(1.66*k-.32*t);
-    let x=(k-3.5)*.92+.22*sin(.28*t+1.7*k)+.12*swing;
-    let y=height+.21*swing-.3*pluck;
+    let phrase=history(d,.097*k);
+    let height=.41+.49*sin(3.64*k+.23*t)+.26*phrase.y+.15*cos(1.66*k-.32*t);
+    let x=(k-3.5)*.92+.13*sin(.28*t+1.7*k)+.12*swing+.09*phrase.x;
+    let y=height+.21*swing-.3*pluck+.49*sung;
     let z=-.75+1.22*cos(2.15*k+.17*t)+.16*push;
-    let answer=smoothstep(.37,.551,m.phrase.y);
+    let answer=smoothstep(.5,.85,m.lens.y);
     let theta=TAU*k/8.+.173*t;
     let wreath=turn(vec2f(1.31+.23*push,.0),theta);
-    let swirl=vec3f(wreath*vec2f(1.81,.84),-.71+1.19*sin(theta*2.))+vec3f(.21*swing,.45-.31*pluck,.24*key);
+    let swirl=vec3f(wreath*vec2f(1.81,.84),-.71+1.19*sin(theta*2.))+vec3f(.21*swing,.45-.31*pluck+.58*sung,.24*key+.64*sung);
     return vec4f(mix(vec3f(x,y,z),swirl,answer),min(1.44,voice));
 }
 fn bellScale(b:u32)->f32 {
@@ -501,14 +467,14 @@ fn boxKey(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet {
     let crack=hammer(stage.music[deck].body[b],.08*(1.-u));
     let sizzle=band(deck,u32(round(q*15.)),.29*u);
     let t=m.flow;
-    let swing=.31*t+.69*k+.36*lift;
+    let swing=.24*t+.69*k+.36*lift+.21*m.tone.z;
     let h=clamp(u,0.,1.);
     let a=TAU*(15.*q+.5)/16.+swing;
     let r=sin(PI*h);
     let rose=smoothstep(.0,.086,h)*(1.-smoothstep(.88,.99,h));
     let crystal=mix(.016+.31*min(1.,h*3.3),.28*max(0.,1.-2.*(h-.52)),step(.52,h));
     let cage=(.092+.32*r+.23*r*lift+.26*ping*r+.24*sizzle*r);
-    let d=select(cage,crystal*(.91+.19*ping),ice);
+    let d=select(cage,crystal*(.87+.22*lift+.12*ping),ice);
     let rim=select(.0,1.,abs(fract(q*7.5)-.5)>.43);
     let neck=exp(-abs(.16-u)*53.)+exp(-abs(.85-u)*53.);
     let radius=d+.047*neck+.009*cos(PI*v)*rose;
@@ -525,7 +491,7 @@ fn boxKey(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet {
     let color=mix(vec3f(.003,.019,.069),palette,.53+.34*cos(1.6*k));
     let ink=mix(color,warm,select(.71,.0,ice));
     let edge=.016+.073*pow(abs(v),7.);
-    let hit=clamp(.78*lift+.71*ping+.34*crack+.08*sizzle,.0,1.56);
+    let hit=clamp(1.54*lift+.21*ping+.22*crack+.08*sizzle,.0,1.56);
     return Facet(c.xyz+p,ink,vec3f(select(.72,.02,ice),hit+edge,rim+.48*neck));
 }
 fn suspension(b:u32,row:u32,u:f32,v:f32,m:Music)->Facet{
@@ -548,11 +514,15 @@ fn formation(b:u32,m:Music)->vec4f {
     let t=m.flow;
     let alt=clamp(.58+1.62*m.mark.x-.63*m.mark.y,.17,1.2);
     let k=f32(b);
-    let lead=vec4f(1.73*sin(t*.121-2.45+.59*alt),
-             .15+.31*sin(t*.21+1.83*alt),-.22+.31*cos(t*.093),.858+.081*cos(t*.113));
+    let response=history(m.deck,.17);
+    let curve=.38*response+.62*history(m.deck,.43);
+    let swoop=stage.shot[m.deck].act.y;
+    let lead=vec4f(1.14*sin(t*.121-2.45+.59*alt)+.76*curve.x,
+             .33+.24*sin(t*.21+1.83*alt)+.42*curve.y-.41*swoop,
+             -.26+.38*curve.z+.81*swoop,.829+.081*cos(t*.113));
     let x=6.39*sin(.088*t+k*4.3);
     let flock=vec4f(x,1.64+1.77*sin(k*4.93+.124*t),-1.66-4.*seed(41u+b),.22+.29*seed(17u+b));
-    let angle=k*2.39996+.28*t;
+    let angle=k*2.39996+.19*t+.24*m.bow.w+.21*curve.y;
     let pulse=sin(m.progress*PI);
     let turnIn=smoothstep(.57,.84,m.memory);
     let orbit=turn(vec2f(2.16+.37*sin(k*3.64)-.69*pulse-.17*m.arc.z,.0),angle);
@@ -565,7 +535,7 @@ fn flightPoint(b:u32,p:vec3f,m:Music)->vec3f{
     let f=formation(b,m);
     let t=m.flow;
     let k=f32(b);
-    let roll=.23+.32*sin(.141*t+2.12*k)+.2*m.turntable+murmur(m)*(.91*sin(k*2.39996+.28*t)+.51);
+    let roll=.14+.24*sin(.141*t+2.12*k)+.21*history(m.deck,.074*k).x+.2*m.turntable+murmur(m)*(.91*sin(k*2.39996+.28*t)+.51);
     let xy=turn(p.xy,roll);
     let xz=turn(vec2f(xy.x,p.z),-.24+.56*sin(k+.091*t));
     return f.xyz+vec3f(xz.x,xy.y,xz.y)*f.w;
@@ -575,7 +545,10 @@ fn feather(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let t=m.flow;
     let response=hymn(deck,q*.12+u*.08+.041*k);
     let strike=hammer(stage.music[deck].air[b],.13*q);
-    let glide=.41*sin(.92*t+.63*k+.17*s-.73*q)+.19*m.arc.y+.72*response-.32*strike;
+    let bow=history(deck,.23*q+.057*k);
+    let bend=m.bow.y-bow.y;
+    let call=singer(m)*sin(PI*q);
+    let glide=.26*sin(.92*t+.63*k+.17*s-.73*q)+.12*m.arc.y+.75*response-.37*strike+.29*bend+.32*m.tone.z-.38*call;
     let chord=band(deck,u32(round(15.*q)),.12*k+.18*u);
     let flare=glide+.33*s;
     let elbow=smoothstep(.36,.84,q);
@@ -603,49 +576,10 @@ fn feather(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let primary=mix(dark,pearl,smoothstep(.14,.48,q+.19*u));
     let hue=mix(primary,sunset,red);
     let plumeColor=mix(hue,dark,.91*zenith*(1.-.52*response));
-    let lift=chord*.37+.47*response+strike*(.39+1.21*q);
+    let lift=chord*.37+.47*response+strike*(.39+1.21*q)+1.29*call;
     return Facet(p,plumeColor,vec3f(2.46,lift,.27+.67*q));
 }
 
-fn inkwell(n:vec4f,s:f32,q:f32,u:f32)->vec3f {
-    let band=2.*n.z-1.;
-    let p=2.*u-1.;
-    let snap=(1.-exp(-14.*n.x));
-    let angle=TAU*u;
-    let time=.12+.81*snap+.51*n.x;
-    let bend=angle*(2.+round(3.*n.z));
-    let width=(.30+.56*n.y)*(1.-.24*min(1.,n.w));
-    let sheet=sin(bend+2.55*q+time);
-    let height=cos(2.*angle-s*1.6*q-.7*time);
-    let wire=vec3f(1.26*sin(angle+.58*sheet+time)+.28*height,
-        .75*height+.28*sin(2.*bend+time+s*q),.69*sheet+.7*q);
-    let x=1.65*p;
-    let slash=vec3f(x+.38*sin(bend+q*1.31),.46*sin(3.*angle+.65*q+time)+.57*q+.62*x*band,
-        .64*cos(bend-time+q)+.24*height);
-    let r=.62+.17*cos(bend+1.3*q+time)+.27*sin(2.*angle+time);
-    let arc=vec3f(turn(vec2f(r+.54*q,.16*height),angle),.82*sheet);
-    let stroke=mix(mix(slash,wire,smoothstep(.10,.34,n.z)),arc,smoothstep(.45,.78,n.z));
-    let a=turn(stroke.xy,-.28+band*.49+.25*s*q);
-    let shift=vec2f(1.26*band,.41*sin(3.6*n.z+1.78));
-    return vec3f(shift+width*(.63+.44*snap)*a,stroke.z*width-.69*n.x);
-}
-
-fn script(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet {
-    let note=stage.music[deck].melody[b];
-    let t=note.x;
-    let life=smoothstep(.0,.05,t+.006)*exp(-3.8*max(0.,t-note.w))*smoothstep(.3,.95,note.y);
-    let sweep=min(1.,.16+t*6.4);
-    let a=u*sweep;
-    let h=s*sin(PI*u)*v;
-    let p=inkwell(note,s,q-.5,a);
-    let lift=vec3f(.008*h,h*.019,.022*v);
-    let width=mix(1.,.12+.87*life,cut(m));
-    let c=mix(vec3f(1.45,.011,.135),vec3f(1.,.29,.022),smoothstep(.15,.83,note.z));
-    let ink=select(c,vec3f(.61,.89,1.),s<0.);
-    let veins=pow(abs(2.*q-1.),7.);
-    let color=mix(c*.016,ink,veins)*(.28+.74*sin(u*PI));
-    return Facet(p*width+lift,life*color,vec3f(.63,.16*life,life));
-}
 fn showtime(m:Music)->f32 {
     return smoothstep(.31,.82,m.score.z+.83*m.score.w);
 }
@@ -666,12 +600,10 @@ fn comet(m:Music,age:f32,k:f32,spread:f32)->vec3f {
     let route=vec3f(1.89*line.x,.11+.91*line.y,-.037+.71*line.z);
     let angle=k*2.39996+1.18*line.y+.36*line.w;
     let orbit=turn(vec2f(.84+.163*k,.0),angle);
-    let fan=vec3f(orbit*vec2f(1.51,.69)+.41*route.xy,-.92+.84*cos(angle*2.)+line.z);
+    let old=.37*smoothstep(.62,.9,m.memory)*sin(PI*m.progress);
+    let center=mix(.41*route.xy,m.story.zw,old);
+    let fan=vec3f(orbit*vec2f(1.51,.69)+center,-.92+.84*cos(angle*2.)+line.z);
     return mix(route,fan,spread);
-}
-fn constellationSize(m:Music)->f32 {
-    let returnTrip=smoothstep(.61,.93,m.memory)*smoothstep(.0,.38,m.progress)*(1.-smoothstep(.72,.999,m.progress));
-    return mix(returnTrip,m.score.w,m.written);
 }
 fn jewel(id:u32,u:f32,h:f32,m:Music)->Facet {
     let b=id/128u;
@@ -680,7 +612,7 @@ fn jewel(id:u32,u:f32,h:f32,m:Music)->Facet {
     let slot=f32(id%128u)+h;
     let p=slot/128.;
     let g=showtime(m);
-    let rise=mix(smoothstep(.036,.24,m.arc.y+.71*m.arc.z),m.score.y,m.written);
+    let rise=m.score.y;
     let reprise=smoothstep(.61,.93,m.memory);
     let color=prism(fract(.16*k+.38));
     let kick=hammer(stage.music[m.deck].bass[b],.0);
@@ -706,7 +638,7 @@ fn jewel(id:u32,u:f32,h:f32,m:Music)->Facet {
     let winding=.29*m.bow.x-.42*m.bow.y+.047*reprise*k+.033*k*sin(.93*t);
     let clock=turn(mix(rim,core,eye),winding);
     let side=turn(vec2f(clock.x,.119*sin(ring)),.47*sin(.82*t+.34)+.11*melody);
-    let spread=constellationSize(m);
+    let spread=m.score.w;
     let offset=comet(m,.0,k,spread);
     let scale=mix(1.,.47+.21*accent,spread);
     let crown=offset+vec3f(side.x,clock.y,side.y-k*.161+.29)*scale;
@@ -732,8 +664,8 @@ fn cascade(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let high=hammer(stage.music[deck].air[b],.64*u);
     let note=hammer(stage.music[deck].melody[b],.39*u);
     let tap=clamp(.23*beat+.86*note+.36*high+.61*energy,.0,1.54);
-    let onset=mix(smoothstep(.036,.24,m.arc.y+.71*m.arc.z),m.score.y,m.written);
-    let spread=constellationSize(m);
+    let onset=m.score.y;
+    let spread=m.score.w;
     let width=sin(PI*u);
     let age=u*(1.71+.074*k);
     let origin=comet(m,age,k,spread);
@@ -775,18 +707,22 @@ fn watcher(id:u32,u:f32,h:f32,m:Music)->Facet {
     let pulse=rhythm(m.deck,.016);
     let force=smoothstep(.176,.389,m.power.x);
     let metal=smoothstep(.081,.209,m.power.z);
-    let wait=m.arc.y;
     let ice=vec3f(.001,.49,1.87);
     let lamp=vec3f(1.69,.057,.003);
     let hot=mix(ice,lamp,clamp(recurred+.4*present,.0,1.));
-    let radius=.31+.18*metal+.18*present+.31*front;
+    let wake=m.score.y;
+    let call=singer(m);
+    let radius=.31+.14*metal+.191*present+.31*front+.21*wake;
     let snap=smoothstep(.31,.48,m.power.x);
     let shout=smoothstep(.128,.218,m.power.z);
     let reaction=.29*force+.63*snap+.17*pulse.x+.21*pulse.z;
     let flick=smoothstep(.61,.91,pulse.w);
-    let aperture=mix(.46+.19*present+.16*metal-.31*wait,.012+reaction,front);
+    let sung=.091+.53*call+.19*metal;
+    let rest=.024+.29*m.lens.y+.16*call;
+    let written=rest*m.score.x+sung*wake+(.71+.16*m.tone.y)*present;
+    let aperture=written+front*(.013+reaction);
     let depth=-1.46+1.24*front+.56*present;
-    let motion=.31*sin(.34*t);
+    let motion=.13*sin(.14*t)+.17*history(m.deck,.21).y;
     let center=vec3f(.0,.06+motion*(1.-front),depth);
     let gold=vec3f(1.57,.61,.026);
     if id<512u {
@@ -799,12 +735,12 @@ fn watcher(id:u32,u:f32,h:f32,m:Music)->Facet {
         let theta=seg*TAU+.1*t+.071*sin(9.*u+t*.41)+.29*front*flick;
         let ridge=.006*pow(.5+.5*sin(112.*theta+u*3.82),3.)*smoothstep(.37,.81,u);
         let r=2.04*u;
-        let gaze=.27*sin(.85*t)+.27*(shout-.5)*front;
+        let gaze=.43*m.bow.x+.13*sin(.17*t)+.23*(shout-.5)*front;
         let x=r*cos(theta)+gaze*(1.-u);
-        let y=r*sin(theta)+(.122*cos(.61*t)+.14*m.arc.z)*(1.-u);
+        let y=r*sin(theta)+(.23*m.bow.y+.098*m.arc.z)*(1.-u);
         let curve=.062+aperture*pow(max(.0,1.-x*x*.243),1.37);
         let centerY=.029*x*x;
-        let pupil=.108+.087*snap-.069*flick+.024*pulse.z;
+        let pupil=.104+.077*snap-.063*flick+.024*pulse.z+.034*call;
         let eye=vec3f(x,centerY+clamp(y,-curve,curve),.83*sqrt(max(.0,1.-u*u))+ridge);
         let charge=.27*tone+.96*glint+.93*rattle+.33*shout+.11*snap;
         let tint=mix(hot,gold,.038*metal+.14*glint);
@@ -849,7 +785,8 @@ fn arch(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let z=.41-1.26*k+.29*swell;
     let aperture=1.23+.39*swell+.46*k-.68*m.arc.y+.54*leap;
     let base=vec3f(cos(theta)*aperture*s,-1.12+sin(theta)*aperture*1.37,z);
-    let angle=.26+.71*theta+.26*sin(.63*k)+.85*leap;
+    let fatigue=.58*history(deck,.13*k+.17*q).y;
+    let angle=.26+.71*theta+.26*sin(.63*k)+.85*leap+.39*fatigue+.32*m.score.y;
     let tip=1.+1.47*seed(j+91u*b)+2.24*key+force;
     let length=.61+.71*sin(PI*u)-.58*pow(u,6.);
     let rib=vec2f(u*tip,cos(PI*v)*(.13+.044*k)*length);
@@ -890,41 +827,6 @@ fn arch(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let depth=-.37-1.02*index+u*(.74+1.17*pump-.36*q)+.12*sin(PI*v)+.56*trigger;
     return Facet(vec3f(spin,mix(spire.z,depth,leap)),pigment,vec3f(.81,light,.36+.73*force));
 }
-fn split(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music)->Facet{
-    let k=f32(b);
-    let t=m.flow*.11;
-    let song=lyric(m);
-    let echo=pulse(m,.071*k+.36*q);
-    let breath=smoothstep(.034,.213,m.power.y+1.44*m.power.z);
-    let end=1.-u;
-    let phi=t+k*.46+.56*s;
-    let width=.19+1.35*m.arc.x+.13*breath;
-    let y=5.7*u-.68;
-    let fall=.59*cos(2.4*u+phi)+.25*sin(7.*u+phi);
-    let arc=width*(.22+1.17*pow(abs(end),1.4))+.32*fall;
-    let hem=.11+.19*q;
-    let x=.12+.19*k+2.28*q+hem*v+arc+.31*sin(4.*q+3.*u-phi);
-    let z=1.11-.97*k+1.05*sin(q*5.33+u*1.73+phi)+.082*(1.-v*v);
-    let lifted=ocean(m);
-    let hemline=sailScale(m)*(.28+.34*max(.0,s*sin(.11*m.flow-1.)));
-    let fold=vec3f(s*(x+lifted*lifted*7.11+hemline*pow(1.-u,3.)),
-        y+.33*sin(q*PI+2.*u+phi)-.052*v+3.78*lifted*lifted,z-.56*lifted);
-    let opening=.49+abs(2.*u-1.)*.64+.59*sin(q*PI)-m.arc.y*.28;
-    let plane=turn(vec2f(.31+.17*k+.15*v+opening+q*2.7+2.18*duet(m),(u-.5)*8.),s*(.32+.27*sin(phi))+.42*fall);
-    let tower=vec3f(s*plane.x,plane.y,.65-k*.8+v*.21+.58*cos(3.*u+7.*q+phi));
-    let lamp=mix(flame(m),vec3f(1.34,.33,.023),song);
-    let back=mix(vec3f(.013,.004,.009),vec3f(.007,.012,.048),song);
-    let lit=.016+.29*pow(1.-q,8.)*(.15+breath)*(.4+.6*abs(cos(phi+8.*u)));
-    let trim=.16*pow(abs(v),19.);
-    let fringe=smoothstep(.015,.022,u)-smoothstep(.024,.031,u);
-    let lace=.5+.5*cos(31.4*q+u*58.+1.54*v);
-    let gold=vec3f(.93,.42,.061)*fringe*(.33+.56*lace)*(.18+1.37*echo.z);
-    let ink=back+lamp*(lit+trim*.23)*(.27+.74*u)+song*gold;
-    let velvet=vec3f(.001,.002,.011)+vec3f(.021,.063,.093)*(.19+.49*q)*lit;
-    let thread=vec3f(.68,.28,.019)*pow(abs(v),26.)*(.02+.14*echo.z)*pow(1.-q,4.);
-    return Facet(mix(tower,fold,song),mix(ink,velvet+thread,duet(m)),vec3f(.64,.19+.19*echo.z,.049+.06*echo.y));
-}
-
 fn hammer(n:vec4f,delay:f32)->f32 {
     let dt=max(0.,n.x-delay);
     return n.y*smoothstep(.0,.045,dt)*exp2(-9.*dt);
@@ -938,23 +840,13 @@ fn rhythm(deck:u32,delay:f32)->vec4f{
     }
     return hit;
 }
-fn foundry(m:Music)->f32{
-    let exposed=smoothstep(.31,.45,m.phrase.z);
-    let jaw=smoothstep(.78,.86,m.phrase.x)*(1.-exposed);
-    let machine=silver(m)*max(exposed,jaw);
-    let heat=(1.-smoothstep(.38,.53,m.phrase.y))*(1.-max(wings(m),max(cut(m),fast(m))));
-    return max(machine,heat);
-}
-
 fn keyway(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let k=f32(b);
     let step=u32(round(q*15.));
     let stamp=stage.music[deck].pattern[step];
     let vowel=stage.music[deck].pattern[(step+8u)%16u];
     let t=m.flow;
-    let tilt=smoothstep(.248,.5,m.phrase.z);
-    let city=street(m);
-    let floor=8.*fract((k-mix(.71,.51,city)*t)/8.);
+    let floor=8.*fract((k-.51*t)/8.);
     let depth=2.66-1.64*floor;
     let presence=smoothstep(.21,1.43,floor)*(1.-smoothstep(6.54,8.,floor));
     let density=dot(stamp,vec4f(.49,.16,.34,.19));
@@ -962,66 +854,34 @@ fn keyway(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let level=band(deck,step,.098*floor+.071*u);
     let press=clamp(hit.x*.46+hit.y*.32+hit.z*.26+.19*dot(vowel,hit),0.,1.28);
     let d=seed(13u+step+89u*b+u32(s>0.)*49u);
-    if city>.001 {
-        let h=abs(2.*u-1.);
-        let roll=PI*(v+.25);
-        let sill=.89-.23*smoothstep(.74,.79,h)-.29*smoothstep(.944,.967,h);
-        let base=vec2f(cos(roll),1.57*sin(roll))*(.31+.38*d)*sill;
-        let distance=3.19+q*13.41+.49*sin(k*8.9);
-        let height=(1.04+5.47*d*d+1.31*density+.18*level+.14*hit.z)*(.27+.73*presence);
-        let shift=.51*sin(.24*t+.075*depth);
-        let x=s*distance+base.x+shift;
-        let noise=sin(261.*u+1.78*t)+sin(152.*u+8.*q-.63*t);
-        let murk=select(.0,.23*h*noise,u<.5);
-        let p=vec3f(x+murk,(2.*u-1.)*height-1.27,depth+base.y+.11*cos(4.5*q));
-        let bridge=smoothstep(.6,.87,m.memory)*m.score.z;
-        let arc=vec2f(6.74+.64*q+base.x-u*height*.392,base.y+.17*level);
-        let start=vec2f(max(2.89,s*p.x),p.y);
-        let tilt=.083*m.score.z*(.51+level)+.071*m.arc.y;
-        let angle=PI*(q-.5)+.24*sin(.19*t)+.15*s;
-        let bank=turn(mix(start,arc,bridge),mix(tilt,angle,bridge));
-        let block=vec3f(s*bank.x,bank.y,mix(p.z,depth-2.11+.33*s*level,bridge));
-        let night=vec3f(.002,.008,.034);
-        let neon=mix(vec3f(.019,.45,1.62),vec3f(1.74,.026,.19),smoothstep(.39,.6,d));
-        let flare=smoothstep(.85,.98,h)+.17*level+.12*hit.z;
-        let paint=mix(night,neon,clamp(.064+flare*.29,.0,1.))*presence;
-        let light=(.12*press+.28*level+.26*hit.y+.28*hit.w)*presence;
-        return Facet(block,paint,vec3f(5.,light,d));
-    }
-    let plane=2.*q-1.;
-    let bank=.69*sin(9.*q+.38*t+.49*s);
-    let gate=smoothstep(.85,1.,m.arc.x);
-    let size=.25+.23*(d-.5);
-    let cap=mix(.98,.74,gate*press);
-    let bevel=smoothstep(.0,.091,u)*(1.-smoothstep(cap,1.,u));
-    let angle=PI*(v+.25);
-    let rim=1.+.025*sin(u*69.)+.068*pow(abs(sin(u*17.)),9.);
-    let height=6.2-(2.21+.59*d+.64*density+press*1.18+1.31*level-.36*bank)*presence;
-    let coords=turn(vec2f(size*cos(angle),.79*sin(angle)),s*(.29+.47*hit.w)*q+.2*bank);
-    let dir=coords*bevel*rim*1.39;
-    let axis=1.51*tilt+.11*sin(.91*k)+.12*sin(t*.082)+.14*hit.z;
-    let fin=6.31*plane;
-    let x=fin+dir.x+(.65+.38*s)*sin(2.*q+1.7*u+k)+.27*press*plane;
-    let y=s*(mix(6.2,height,u)+.16*q);
-    let z=depth+dir.y+u*(.3+.48*bank);
-    let wall=vec3f(turn(vec2f(x,y),axis),z);
-    let arc=turn(vec2f(dir.x+.16*bank,s*y),PI*q+.059*t+.12*u);
-    let ring=vec3f(arc,z);
-    let open=mix(wall,ring,smoothstep(.7,.96,m.memory));
-    let hot=flame(m);
-    let cool=metal(m);
-    let tone=mix(hot,cool,smoothstep(.37,.68,q+.12*s+.13*hit.z));
-    let ember=(.22+.78*smoothstep(.62,.99,u))*(.117+.24*press);
-    let ink=mix(vec3f(.012,.011,.031),tone,ember);
-    let strike=press*.51+hit.w*.4+hit.y*.51*d;
-    return Facet(open,ink*presence,vec3f(5.,strike,d));
+    let h=abs(2.*u-1.);
+    let roll=PI*(v+.25);
+    let sill=.89-.23*smoothstep(.74,.79,h)-.29*smoothstep(.944,.967,h);
+    let base=vec2f(cos(roll),1.57*sin(roll))*(.31+.38*d)*sill;
+    let distance=3.19+q*13.41+.49*sin(k*8.9);
+    let height=(1.04+5.47*d*d+1.31*density+.18*level+.14*hit.z)*(.27+.73*presence);
+    let shift=.51*sin(.24*t+.075*depth);
+    let x=s*distance+base.x+shift;
+    let noise=sin(261.*u+1.78*t)+sin(152.*u+8.*q-.63*t);
+    let murk=select(.0,.23*h*noise,u<.5);
+    let p=vec3f(x+murk,(2.*u-1.)*height-1.27,depth+base.y+.11*cos(4.5*q));
+    let bridge=smoothstep(.6,.87,m.memory)*m.score.z;
+    let arc=vec2f(6.74+.64*q+base.x-u*height*.392,base.y+.17*level);
+    let start=vec2f(max(2.89,s*p.x),p.y);
+    let tilt=.083*m.score.z*(.51+level)+.071*m.arc.y;
+    let angle=PI*(q-.5)+.24*sin(.19*t)+.15*s;
+    let bank=turn(mix(start,arc,bridge),mix(tilt,angle,bridge));
+    let block=vec3f(s*bank.x,bank.y,mix(p.z,depth-2.11+.33*s*level,bridge));
+    let night=vec3f(.002,.008,.034);
+    let neon=mix(vec3f(.019,.45,1.62),vec3f(1.74,.026,.19),smoothstep(.39,.6,d));
+    let flare=smoothstep(.85,.98,h)+.17*level+.12*hit.z;
+    let paint=mix(night,neon,clamp(.064+flare*.29,.0,1.))*presence;
+    let light=(.12*press+.28*level+.26*hit.y+.28*hit.w)*presence;
+    return Facet(block,paint,vec3f(5.,light,d));
 }
-
 fn visage(m:Music)->f32 {
-    let phrasing=smoothstep(1.97,2.79,m.activity.z);
-    let singing=smoothstep(.068,.57,stage.parts[m.deck].voices.y);
-    let lead=smoothstep(.38,.73,fast(m));
-    return lead*max(.59*phrasing,singing);
+    let face=dot(m.score,vec4f(.12,.74,.028,.91));
+    return fast(m)*clamp(face+.4*singer(m),.0,1.);
 }
 fn bell(x:f32)->f32 {
     return exp(-x*x);
@@ -1037,7 +897,7 @@ fn portrait(id:u32,u:f32,h:f32,m:Music)->Facet {
     let weight=visage(m);
     let bands=stage.parts[m.deck].voices;
     let voice=smoothstep(.12,.81,bands.y);
-    let jawMove=voice*smoothstep(.123,.203,m.power.z);
+    let jawMove=clamp(.23*m.tone.w+.63*voice*smoothstep(.05,.21,m.power.z)+.28*singer(m),.0,1.);
     let y=level*2.13-1.;
     let skull=sqrt(max(.0,1.-pow((y-.065)/1.065,2.)));
     let taper=1.-smoothstep(-.99,-.22,y);
@@ -1072,9 +932,9 @@ fn portrait(id:u32,u:f32,h:f32,m:Music)->Facet {
     let lip=(upper+lower)*corners-.113*mouth;
     let chin=.071*bell((y+.787)*8.)*bell(4.1*x);
     let face=vec3f(x,y-.103*jawMove*taper,forehead+mask*(cheek+eye+nose+lip+chin));
-    let azimuth=.54-.378*cos(TAU*m.progress)+.041*voice;
+    let azimuth=.42+.26*m.bow.x-.21*m.score.w+.041*voice;
     let lean=mix(1.,-1.,smoothstep(.47,.86,m.memory));
-    let yz=turn(face.yz,-.084-.13*voice+.052*sin(.27*t));
+    let yz=turn(face.yz,-.084-.13*voice+.14*m.bow.y+.037*sin(.27*t));
     let xz=turn(vec2f(x,yz.y),lean*azimuth);
     let head=vec3f(xz.x,yz.x,xz.y);
     let sensor=band(m.deck,slice%16u,.31*level);
@@ -1085,7 +945,13 @@ fn portrait(id:u32,u:f32,h:f32,m:Music)->Facet {
     let wave=sin(19.*y+.79*t+front*2.14);
     let bend=(strip*(.053+.42*bite)+(.076+.84*(1.-weight))*wave)*wear;
     let shift=vec3f(bend*lean,.022*wear*sin(7.*phi+3.*y),.16*strip*sensor*wear);
-    let p=(head+shift)*1.24+vec3f(.23*lean,-.097,.19);
+    let free=stage.shot[m.deck].act.x;
+    let torn=strip*(.15+.41*sensor+.91*bite)+.21*abs(wave);
+    let ash=vec3f(lean*torn,.24*m.bow.y,.44*torn);
+    let trail=history(m.deck,.17+.31*level);
+    let facing=m.score.y+.51*m.score.w;
+    let rise=vec3f(-.23*lean*facing,.084+.094*trail.y,.19);
+    let p=(head+shift)*1.12+free*ash+rise;
     let gold=vec3f(1.64,.211,.011);
     let frost=vec3f(.71,.89,1.13);
     let lidLight=mask*bell(curve*6.61)*bell(crease*43.);
@@ -1105,7 +971,7 @@ fn bank(id:u32,u:f32,h:f32,m:Music)->Facet {
     let face=(f32(id%4u)+h)*.25;
     let t=m.flow;
     let deck=m.deck;
-    let reply=1.-smoothstep(.22,.29,m.phrase.z);
+    let reply=m.score.w;
     let recent=rhythm(deck,.29*along);
     let read=array<f32,3>(recent.x,recent.y,recent.w)[j];
     let live=array<f32,3>(m.power.x,m.power.z,m.power.w)[j];
@@ -1120,7 +986,10 @@ fn bank(id:u32,u:f32,h:f32,m:Music)->Facet {
     let rim=mix(axis,vec2f(-axis.y,axis.x),fract(4.*u));
     let bevel=1.-pow(abs(2.*face-1.),7.);
     let fracture=(.48*energy+.36*read)*step(.79,crest);
-    let width=(.12+.16*pressure+.11*hit+.39*fracture)*(.93-.43*edge);
+    let pitch=history(deck,.72*along);
+    let swell=(.39+.61*sin(PI*along))*exp(-3.4*abs(pitch.y-.61*(beam-1.)));
+    let formant=singer(m)*swell;
+    let width=(.18+.15*pressure+.15*hit+.41*fracture+.23*formant)*(.93-.41*edge);
     let fin=vec2f(width,.15+.17*pressure)*bevel*rim;
     let arm=turn(fin,.37*t+beam+4.21*along+.73*reply);
     let tip=pow(max(.0,edge),3.);
@@ -1138,11 +1007,21 @@ fn bank(id:u32,u:f32,h:f32,m:Music)->Facet {
     let reprise=mix(tooth,ring,reply);
     let xy=turn(reprise,beam*TAU/3.+.14*sin(.64*t)+.073*t);
     let z=arm.y+.47*fold+.32*stripe-.47-.26*d+.53*read;
-    let activate=smoothstep(.118,.65,m.score.z);
-    let folded=vec3f((along-.5)*6.4+.014*(face-.5),.71*(beam-1.)+arm.x*.46+.28*read+.21*energy,arm.y);
-    let p=mix(folded,vec3f(xy*vec2f(1.17,.839),z),activate);
+    let activate=smoothstep(.118,.79,m.score.z+m.score.w);
+    let memory=history(m.deck,.77*along+.12*beam);
+    let singerLift=(.83*m.score.y+.91*m.score.x)*formant;
+    let orbit=.27*memory.x+.38*memory.y+.26*singerLift;
+    let pose=.36+.81*memory.z;
+    let spacing=.34*(1.-m.lens.y);
+    let pressureWave=(.31+1.58*formant)*sin(9.74*along+2.33*beam+.22*t+2.7*memory.y);
+    let folded=vec3f((along-.5)*6.4+.046*(face-.5),(.71-spacing)*(beam-1.)+arm.x+.36*read+.13*energy+orbit+.41*pressureWave,
+        arm.y+.39*pose+.35*pressureWave);
+    let gyre=turn(folded.xy,m.score.y*(beam-1.)*.79+.079*memory.x);
+    let rake=vec3f(gyre,folded.z+.97*cos(6.27*along+.71*beam)*m.score.y);
+    let p=mix(rake,vec3f(xy*vec2f(1.17,.839),z+.61*memory.z+.23*orbit),activate);
     let ink=mix(vec3f(.73,1.56,.003),vec3f(.26,1.49,.029),reply);
-    let light=clamp(.22*energy+.73*pressure+.51*hit+.26*(1.-activate),.0,1.69);
+    let flash=smoothstep(.63,.72,crest)*(.37+.41*singerLift);
+    let light=clamp(.24*energy+.76*pressure+.57*hit+(.54+flash+.71*formant)*(1.-activate)+.23*activate,.0,1.69);
     let enamel=select(vec3f(.49,.61,1.06),ink,armed>.0);
     let metallic=select(enamel*.13,vec3f(.92,1.21,1.28),cut%7u==0u);
     let coat=mix(metallic,ink,armed);
@@ -1187,12 +1066,11 @@ fn relief(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet {
     let split=mix(phrase,1.-reply,1.-race);
     let base=mix(wave,gorge,split);
     let bend=v*.13+.21*edge+.71*hit.x+.47*cos(5.*layer+u*4.1+.13*t);
-    let room=visage(m);
     let fly=turn(base*vec2f(1.13,1.),-.14*m.turntable);
-    let ledge=vec2f(fly.x,fly.y+1.31*s);
+    let ledge=vec2f(fly.x,fly.y+(1.68+.47*(1.-m.lens.y))*s);
     let ceiling=base+mix(vec2f(2.29*s,.0),vec2f(.0,2.46*s),reply);
     let stageWall=vec3f(ceiling,z+bend-2.42);
-    let p=mix(mix(stageWall,vec3f(base,z+bend),race),vec3f(ledge,z+bend-3.12),room);
+    let p=mix(stageWall,vec3f(ledge,z+bend-3.12),race);
     let accent=mix(vec3f(.74,1.73,.012),vec3f(1.67,.032,.006),race);
     let steel=mix(vec3f(.016,.031,.084),vec3f(.012,.031,.29),race);
     let intensity=.043+.34*peak+.44*rim+.22*hit.z+1.42*edge;
@@ -1200,7 +1078,7 @@ fn relief(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet {
     let ice=mix(vec3f(.67,1.,1.3),accent,smoothstep(.75,.84,grain+.39*hit.z));
     let hue=mix(steel,ice,smoothstep(.39,.66,rim+.36*grain));
     let amount=clamp((.31+.71*taper)*(intensity+.59*thread),.01,1.91)*(.073+.927*race);
-    return Facet(p,hue*amount*(1.-.41*room),vec3f(.67,amount,grain));
+    return Facet(p,hue*amount*(1.-.65*race),vec3f(.67,amount,grain));
 }
 fn breaker(b:u32,s:f32,q:f32,u:f32,m:Music,elapsed:f32)->vec4f{
     let k=f32(b);
@@ -1355,102 +1233,18 @@ fn grin(id:u32,u:f32,h:f32,m:Music,deck:u32)->Facet {
     return Facet(q,dye,vec3f(3.25,.12*hot+.43*hit+.16*attack.w,select(2.+row*.059,shape.x,solid)));
 }
 
-fn plate(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
-    let k=f32(b);
-    let t=m.flow;
-    let teeth=2.*q-1.;
-    let lane=u32(round(q*15.));
-    let rise=select(-1.,1.,(b%2u)==0u);
-    let step=stage.music[deck].pattern[u32(round(q*15.))];
-    let stitch=dot(step,vec4f(.18,.29,.27,.25));
-    let phase=8.*fract((k-.62*t)/8.);
-    let distance=phase*.83+.66*q;
-    let hit=rhythm(deck,.045*distance+.096*abs(teeth));
-    let lift=hit.x*.74+.41*hit.y;
-    let enter=smoothstep(.0,1.23,phase)*(1.-smoothstep(7.22,8.,phase));
-    let timbre=band(deck,lane,.112*distance+.09*u);
-    let press=clamp(.61-.61*m.arc.z+.61*m.arc.y-.71*lift+.72*timbre,.01,1.5);
-    let z=2.68-distance*1.64;
-    let taper=(.065+.096*stitch)*(.37+.74*sin(PI*u));
-    let edge=v*taper;
-    let part=1.27*press+.49*stitch+.31*hit.z+.44*timbre;
-    let depth=z+.22*abs(v)+.44*sin(PI*u)+u*(.74-.6*press);
-    let y=teeth*2.68+.29*rise-.68*u*teeth+edge;
-    let x=3.64+abs(teeth)*.51-(1.14+part*.64)*u;
-    let hinge=.18*sin(.23*t)+.81*teeth-.39*rise;
-    let wing=turn(vec2f(x,y),hinge+.51*lift+.44*s*timbre);
-    let wall=vec3f(wing.x*s,wing.y,depth);
-    let angle=.99*teeth+k*.44+.134*t;
-    let radius=3.83-(1.94+.71*press)*u+.19*stitch+.35*cos(k*.7+q*PI)+.41*hit.x;
-    let rotor=turn(vec2f(radius,edge+.22*sin(PI*u+phase)),angle+.42*u+.74*lift);
-    let iris=vec3f(s*rotor.x,s*rotor.y,depth+.31*cos(3.*q+k));
-    let tooth=.16+abs(teeth)*2.48+.24*stitch;
-    let reach=(.51+1.94*stitch+lift)*u;
-    let bar=turn(vec2f(s*(tooth+.16*v),rise*(2.96-reach+.47*press+teeth*.37)),.52*rise+.39*sin(t*.21));
-    let arch=vec3f(bar,depth-.23*abs(v)+.53*reach);
-    let tempo=fast(m);
-    let hard=cut(m);
-    let entry=stage.music[deck].pattern[(u32(round(q*15.))+8u)%16u];
-    let gleam=.24+.58*dot(entry,vec4f(.2,.39,.18,.31));
-    let imprint=1.7*teeth+.17*v+.28*stitch;
-    let branch=turn(vec2f(imprint*2.63,s*(2.42-.22*press+(1.-u)*1.41-gleam*u*2.12)),
-        rise*(.06+.27*m.memory)+.44*lift*s);
-    let sky=vec3f(branch,depth+.71*hit.x+.53*cos(q*PI)*u);
-    let chorus=smoothstep(.65,.96,m.memory);
-    let phase2=1.31*sin(PI*m.progress)*m.arc.x;
-    let returned=echoOf(deck);
-    let sweep=turn(vec2f(x*(.74+.31*returned),s*y),k*.785398+.66*hit.x+.47*phase2+.73*returned);
-    let blossom=vec3f(sweep*s,depth-1.53*u+.66*abs(v));
-    let unfolded=mix(iris,blossom,.92*max(tempo,hard));
-    let pose=mix(mix(wall,arch,tempo),sky,hard);
-    let detail=duet(m)*exchange(m);
-    let angle2=s*(.82+.35*teeth+.37*sin(k+u*3.2+.19*t))+.45*rise;
-    let ribbon=vec2f((u-.5)*5.+teeth*.36,1.41+.66*rise+edge+.42*sin(6.1*u+.42*k+.47*t));
-    let coil=turn(ribbon,angle2+.7*hit.y*teeth+.37*timbre);
-    let loom=vec3f(s*coil.x,coil.y,depth-1.46*q+.81*sin(PI*u));
-    let fold=mix(mix(pose,unfolded,chorus),loom,detail);
-    let parting=turn(fold.xy, .26*rise*hit.z+.041*s*m.turntable);
-    let origin=vec3f(parting*1.7,z);
-    let point=mix(origin,vec3f(parting,fold.z),enter);
-    let chrome=select(metal(m),flame(m),rise>0.);
-    let iron=mix(vec3f(.074,.005,.003),vec3f(1.35,.082,.012),.25+.39*stitch+.21*hit.x);
-    let bolt=select(vec3f(1.41,.012,.055),vec3f(.77,.84,.96),s>0.);
-    let ribbonColor=select(vec3f(1.67,.29,.013),vec3f(.48,.7,1.17),rise>0.);
-    let dye=mix(mix(mix(iron,chrome,max(tempo,.53*silver(m))),bolt,hard),ribbonColor,detail);
-    let shadow=.056+.16*pow(abs(q),4.)+.067*rise;
-    let flash=.68*stitch*hit.y+.88*step.w*hit.w+.17*hit.x+.18*hit.z+.47*timbre*timbre;
-    let ink=mix(vec3f(.004,.004,.009),dye,clamp(shadow+.058+.44*flash,0.,1.03))*(1.-.67*returned);
-    let rail=pow(1.-abs(v),5.)*max(hit.z,hit.w);
-    return Facet(point,ink*enter,vec3f(.63,.017+.66*flash+rail,.22+.66*flash));
-}
-
-fn petal(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music)->Facet{
-    let k=f32(b);
-    let t=m.flow;
-    let angle=k*2.39996+s*.45+.17*cos(t*.13);
-    let r=1.35+sin(k*4.+m.mark.x);
-    let e=pulse(m,.2+q*.42);
-    let size=sin(u*PI);
-    let a=angle+s*(1.48*u+.63*q)+.82*sin(.18*t+k);
-    let bulge=.86*size*(.62+.57*bridge(m));
-    let extent=.94+q*.88+.33*tide(m);
-    let radius=.5+u*extent+.71*bulge+.081*v*size;
-    let p=vec3f(turn(vec2f(radius,.24*q),a),r-1.78+q*.78+u*.42+abs(v)*.048*size);
-    let turn3=turn(p.yz,.4*sin(t*.16)+.23*m.turntable);
-    let body=vec3f(p.x,turn3.x,turn3.y);
-    let hue=mix(vec3f(.015,1.12,.82),vec3f(.32,.012,1.5),seed(71u+b));
-    return Facet(body,hue*(.11+.62*u*q),vec3f(.74,.14+.33*e.z,.48));
-}
-
 fn column(z:f32,m:Music)->vec3f {
     let t=m.flow;
-    let turnIn=smoothstep(.67,.89,m.memory)*(1.-smoothstep(.67,1.77,m.activity.z));
-    let flood=smoothstep(.64,1.41,m.activity.z);
-    let crown=smoothstep(1.61,2.73,m.activity.z);
+    let act=stage.shot[m.deck].act;
+    let turnIn=act.y;
+    let flood=stage.shot[m.deck].act.w;
+    let crown=smoothstep(.52,.94,m.lens.y)*flood;
     let wind=sin(5.83*z+.31*t);
     let arc=.78*cos(7.9*z-.23*t)+.23*wind;
-    let wave=vec3f(9.27*(z-.5),arc-.28+.46*z,.73*wind-.64);
-    let bore=vec3f(.87*sin(4.97*z+.15*t),.54*cos(6.2*z-.24*t),3.37-10.1*z);
+    let bend=history(m.deck,1.67*z);
+    let force=bend.y+.37;
+    let wave=vec3f(9.27*(z-.5),.58*arc+.91*force-.21+.26*z,.66*wind-.81+.53*bend.z);
+    let bore=vec3f(.73*sin(4.97*z+.15*t)+.39*bend.x,.42*cos(6.2*z-.24*t)+.52*force,2.53-9.25*z);
     let coil=turn(vec2f(1.93+1.11*sin(2.54*z+.16*t),0.),5.93*z+.22*t);
     let knot=vec3f(coil*vec2f(1.08,.66),.83*cos(11.1*z+.28*t)-.85);
     let mantle=vec3f((z-.5)*6.87,.11*wind-.23,1.11*cos(6.28*z+.27*t)-1.07);
@@ -1460,10 +1254,9 @@ fn mercury(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let rib=b*16u+u32(round(15.*q));
     let z=(f32(rib)+.5)/128.;
     let t=m.flow;
-    let fleet=smoothstep(.67,.89,m.memory);
-    let flood=smoothstep(.64,1.41,m.activity.z);
-    let crown=smoothstep(1.61,2.73,m.activity.z);
-    let bore=fleet*(1.-flood);
+    let flood=stage.shot[m.deck].act.w;
+    let crown=smoothstep(.52,.94,m.lens.y)*flood;
+    let bore=stage.shot[m.deck].act.y;
     let origin=column(z,m);
     let tangent=normalize(column(z+.004,m)-column(z-.004,m));
     let up=normalize(cross(tangent,vec3f(.081,.99,.045)));
@@ -1476,15 +1269,19 @@ fn mercury(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let guard=select(.0,1.,rib%8u==0u);
     let rod=select(.0,1.,rib%8u==1u);
     let shell=sin(PI*pow(u,.84));
-    let phase=.54*cos(8.36*z+1.03*s+.23*t)+.38*mid;
+    let previous=history(deck,.71*z);
+    let hinge=history(deck,.71*z+.1);
+    let buckle=clamp((previous.y-hinge.y)*2.1,-1.,1.);
+    let phase=.33*cos(8.36*z+1.03*s+.19*t)+.38*mid+.63*previous.y+.22*buckle;
     let plate=f32(rib%8u);
     let gate=smoothstep(.14,.62,rasp);
     let arcWidth=2.52-.61*gate+.27*bore+.18*sin(42.*z+.18*t);
     let angle=(u-.5)*s*arcWidth+phase+PI*.5*s+.74*z;
     let bend=.22*cos(7.*u+7.2*z+.24*t)+.16*s*sin(13.*u+8.5*z);
     let envelope=.29+.71*pow(max(.0,sin(PI*z)),.57);
-    let radius=(.52+.57*pressure+.26*mid+.13*attack.x+.21*guard)*envelope;
-    let jaw=mix(radius,.98+.71*z+.42*pressure,bore)+.103*shell+.18*bend;
+    let clampRing=.75+.25*m.lens.y;
+    let radius=(.48+.57*pressure+.26*mid+.13*attack.x+.21*guard+.14*buckle)*envelope*clampRing;
+    let jaw=mix(radius,1.19+.91*z+.42*pressure,bore)+.103*shell+.18*bend;
     let tip=pow(abs(2.*u-1.),3.);
     let horn=tip*(.067+.19*guard+.21*spark);
     let vent=step(4.5,plate);
@@ -1502,22 +1299,39 @@ fn mercury(b:u32,s:f32,q:f32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let wing=vec3f(fin*vec2f(1.45,.77),1.03*cos(2.*az)+.66*sin(9.*u+4.*z)+.083*v+.63*gate);
     let pinch=smoothstep(.6,.96,abs(2.*u-1.));
     let chroma=mix(vec3f(.41,1.52,.003),vec3f(1.56,.008,.022),flood);
-    let emitter=clamp(rod*(.31+1.17*rasp+.48*pressure)+.41*guard*pinch+.47*attack.z+.09*attack.y,.0,2.1);
+    let emitter=clamp(rod*(.31+1.17*rasp+.48*pressure+1.07*abs(buckle))+.41*guard*pinch+.81*attack.z+.17*attack.y,.0,2.1);
     let ember=mix(chroma,vec3f(1.3,.35,.01),crown*(.38+.42*q));
-    return Facet(mix(p,wing,crown*.88),ember,vec3f(1.94,emitter,.11+.52*mid+.92*guard));
+    let punch=stage.shot[deck].act.z;
+    var pos=mix(p,wing,crown*.88);
+    var voltage=emitter;
+    if punch>.0 {
+        // A bend travels along the steel first. The two halves close on
+        // its wake. High transients fire only along the cutting edge.
+        let across=z-.5;
+        let stroke=u*(2.-u);
+        let recoil=rhythm(deck,.28*abs(across));
+        let force=clamp(.94*recoil.x+.49*recoil.y+.46*pressure,.0,1.);
+        let groove=.41*sin(11.2*z+.37*t)+.31*buckle;
+        let tooth=.077+.18*guard+.079*step(5.,plate);
+        let ridge=.79+.35*cos(TAU*3.*z+.63*s)-.65*force;
+        let edge=.15+.28*across*across+max(.0,ridge)+.16*tooth*sin(corner);
+        let x=8.21*across+tooth*cos(corner)+.53*groove*(1.-u);
+        let y=s*(edge+4.7*(1.-stroke))+.34*previous.y;
+        let front=1.17+.28*guard-5.61*pow(abs(u-.77),1.64)-.7*abs(x)+.14*cos(23.1*u+.71*plate);
+        let unit=vec3f(turn(vec2f(x,y),.27*m.mark.y-.15+.21*stage.shot[deck].lead.y),front+tooth*sin(corner));
+        pos=mix(pos,unit,punch);
+        let arcLight=exp(-abs(u-.92)*44.)+step(.97,u)*.42;
+        voltage=mix(emitter,arcLight*(.48+2.5*recoil.w+.84*force)+.12*guard,punch);
+    }
+    return Facet(pos,ember,vec3f(1.94,voltage,.11+.52*mid+.92*guard));
 }
 fn ocean(m:Music)->f32 {
-    if m.written>.5 && m.form==SEA {
-        let act=stage.shot[m.deck].act;
-        return .43*act.y+.93*act.z+act.w;
-    }
-    return (1.-garden(m))*smoothstep(.63,.92,lyric(m))*smoothstep(.185,.56,m.phrase.y);
+    let act=stage.shot[m.deck].act;
+    return f32(m.form==SEA)*(.43*act.y+.93*act.z+act.w);
 }
 fn constellation(m:Music)->f32 {
-    let arrive=1.-smoothstep(.31,.94,ocean(m));
-    let scatter=smoothstep(.57,.89,m.phrase.y)*smoothstep(2.65,4.07,m.activity.z);
-    let fall=stage.shot[m.deck].act;
-    return mix(min(1.,.96*arrive+.87*scatter),fall.z+.86*fall.y,m.written);
+    let act=stage.shot[m.deck].act;
+    return act.z+.86*act.y;
 }
 fn fluke(u:f32,t:f32)->f32{
     return sin(1.4*t-u*3.)*.77*pow(1.-u,3.)+.19*sin(PI*u);
@@ -1612,7 +1426,7 @@ fn carp(id:u32,u:f32,h:f32,m:Music,deck:u32)->Facet {
     let mirror=id>=320u;
     let row=id%320u;
     let side=select(1.,-1.,mirror);
-    let t=m.flow+.63*side;
+    let t=.76*m.flow+.33*m.bow.w+.63*side;
     let cry=hymn(deck,select(.07,.24,mirror));
     let lead=band(deck,select(7u,11u,mirror),.24*(1.-u));
     let surge=band(deck,select(4u,8u,mirror),.17*u);
@@ -1692,37 +1506,42 @@ fn carp(id:u32,u:f32,h:f32,m:Music,deck:u32)->Facet {
             s*(.068+.34*u+.17*wiggle+.011*cos(a)));
         dye=gold;
     }
+    let voice=stage.parts[deck].voices.y;
+    let tail=clamp((1.-p.x)*.48,.0,1.);
+    let melody=history(deck,.37*tail+select(.0,.32,mirror));
     let sway=.22*(1.-p.x);
-    p.z+=sway*sin(2.28*t+3.3*p.x);
+    p.y+=tail*(.36*melody.y+.097*melody.x);
+    p.z+=sway*sin(2.28*t+3.3*p.x+.36*melody.x);
     let bank=turn(p.yz,.22*sin(.61*t));
     let yaw=turn(vec2f(p.x,bank.y),.62*cos(.38*t+.74*side));
     let xy=turn(vec2f(yaw.x,bank.x),.31*sin(.64*t)+.14*side+.18*lead);
     let travel=.22*t+.31*side;
     let duetBeat=exchange(m)*m.score.z;
     let crossing=cos(travel);
-    let anchor=vec3f(side*(-.93+.47*crossing),side*(.59+.28*sin(travel))+.042,
-        .41+.56*side*cos(.17*t)+.51*m.arc.y+.21*cry);
+    let voiceCall=select(.56*voice+.37*m.tone.w,.59*cry+.34*m.tone.z,mirror);
+    let pair=stage.shot[deck].act.y;
+    let anchor=vec3f(side*(-1.12+.46*crossing+.24*pair+.16*voiceCall),
+        side*(.51+.27*sin(travel)+.153*voiceCall)+.08+.19*melody.y,
+        .38+.57*side*cos(.17*t)+.47*m.arc.y+.35*voiceCall);
     let roll=turn(vec2f(side*xy.x,xy.y),duetBeat*side*(.73+.21*sin(1.67*t)));
     let shape=vec3f(roll,yaw.y);
     let burst=m.score.z;
-    let recall=max(smoothstep(.69,.9,m.memory)*burst,duetBeat);
-    let presence=duet(m)*(1.-burst+recall);
+    let recall=duetBeat;
+    let second=select(1.,smoothstep(.16,.53,m.lens.y),mirror);
+    let presence=duet(m)*(1.-burst+recall)*second;
     let size=select(.94,.79,mirror)*(.87+.27*m.arc.x+.19*recall);
-    let angle=.56*m.flow+side*PI*.5+.84*p.x;
-    let radius=.88+bank.x*.76+.086*lead;
+    let angle=.41*m.flow+.49*m.bow.w+side*PI*.5+.84*p.x+.17*melody.x;
+    let radius=.87+bank.x*.76+.086*lead+.097*voiceCall;
     let course=turn(vec2f(radius,0.),angle);
     let circle=vec3f(.34+course.x,.08+course.y,.38*sin(angle+.53*m.flow)+.73*bank.y+.24);
-    let position=mix(anchor+shape*size,circle,recall)+vec3f(.0,0.,-7.8*(1.-presence));
+    let retreat=vec3f(-2.71*side,2.48*side,-5.27)*(1.-presence);
+    let position=mix(anchor+shape*size,circle,recall)+retreat;
     dye=mix(dye,mix(coal,scale,grain),duetBeat*.42);
     return Facet(position,dye*presence,vec3f(6.,flare*presence,grain*presence));
 }
 
 fn unspoken(m:Music)->f32 {
-    if m.written>.5 && m.form==THREAD {
-        return stage.shot[m.deck].act.x*smoothstep(.31,.87,m.lead.y);
-    }
-    let hush=1.-smoothstep(.48,1.18,m.activity.y);
-    return hush*smoothstep(.137,.218,m.arc.y+.47*m.arc.z)*cut(m)*(1.-street(m))*m.score.y;
+    return cut(m)*stage.shot[m.deck].act.x*smoothstep(.31,.87,m.lead.y);
 }
 fn stitch(j:u32,u:f32,m:Music)->vec3f {
     let t=m.flow;
@@ -1779,10 +1598,8 @@ fn cord(id:u32,u:f32,h:f32,m:Music)->Facet {
     return Facet(p,tint,vec3f(3.,light*select(.21,.61,s<0.),.63+.32*thorns));
 }
 fn conductor(m:Music)->f32 {
-    let hands=1.-stage.shot[m.deck].act.x;
-    let direct=hands*(1.-street(m))*(1.-fault(m))*(1.-duet(m))*(1.-lyric(m))*(1.-wings(m))*(1.-fast(m))*(1.-silver(m))*(1.-groove(m));
-    let echo=echoOf(m.deck);
-    return clamp(direct*m.score.y+cut(m)*(1.-street(m))*echo*m.score.z,0.,1.);
+    if m.form!=THREAD {return .0;}
+    return (1.-stage.shot[m.deck].act.x)*m.score.y+echoOf(m.deck)*m.score.z;
 }
 fn gesture(b:u32,deck:u32)->vec4f{
     var reach=0.;
@@ -2000,7 +1817,7 @@ fn curtain(id:u32,u:f32,h:f32,m:Music)->Facet {
     let t=m.flow*.18;
     let night=ocean(m);
     let vocal=history(m.deck,.83*(1.-u)+.09*r);
-    let pull=mix(.32+.24*m.arc.x,.069+.82*m.lens.y,m.written);
+    let pull=.069+.82*m.lens.y;
     let lift=night*night;
     let drape=sin(u*2.49+.42);
     let gather=.43*(1.-cos(3.8*u))+.114*u;
@@ -2021,12 +1838,7 @@ fn curtain(id:u32,u:f32,h:f32,m:Music)->Facet {
     return Facet(vec3f(x,y,z),velvet,vec3f(15.,gleam,pool));
 }
 fn sailScale(m:Music)->f32 {
-    if m.written>.5 && m.form==SEA {
-        return .63-.16*m.lens.y-.12*ocean(m);
-    }
-    let close=(1.-smoothstep(.51,.85,m.phrase.x))*(1.-ocean(m));
-    let near=.36+.44*smoothstep(.039,.119,m.phrase.y);
-    return mix(.24+.18*m.arc.x+.17*ocean(m),near,close);
+    return .63-.16*m.lens.y-.12*ocean(m);
 }
 fn vessel(row:u32,u:f32,v:f32,m:Music,deck:u32)->Facet{
     let t=m.flow;
@@ -2133,7 +1945,7 @@ fn overpass(id:u32,u:f32,h:f32,m:Music)->Facet {
         let x=5.74*(row/64.-.5);
         let z=2.28-12.26*u-51.18*pow(u,7.);
         let p=vec3f(x,-1.284,z);
-        let stride=min(1.,.08+.92*smoothstep(.62,2.7,m.activity.x)+.31*m.score.y);
+        let stride=footwork(m);
         let l=stepFoot(beat,-1.,stride);
         let r=stepFoot(beat,1.,stride);
         let d=min(length(p-l),length(p-r));
@@ -2164,6 +1976,11 @@ fn overpass(id:u32,u:f32,h:f32,m:Music)->Facet {
     let flash=light*(.31+hot*(1.29+.66*tone+1.27*drums.y));
     return Facet(lamp,paint,vec3f(9.5,flash,hot));
 }
+fn footwork(m:Music)->f32 {
+    let steps=.08+.92*smoothstep(.62,2.7,m.activity.x);
+    let energy=dot(m.score,vec4f(.21,.68,1.,.37));
+    return min(1.,energy*(.72+.46*steps));
+}
 fn stepFoot(beat:f32,s:f32,stride:f32)->vec3f {
     let beatSide=(beat+select(1.,.0,s<.0))*.5;
     let phase=fract(beatSide);
@@ -2186,35 +2003,43 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
     let swing=sin(count);
     let groove=m.score.z;
     let drum=rhythm(m.deck,.033);
-    let stride=min(1.,.08+.92*smoothstep(.62,2.7,m.activity.x)+.31*m.score.y);
+    let stride=footwork(m);
     let stepIn=cos(count*2.-.48);
     let pump=drum.x;
     let bump=drum.y;
     let light=drum.w;
     let lift=.041*stepIn-.073*pump-.097*smoothstep(.12,.72,groove)*max(.0,cos(.5*count));
-    let weight=.168*stride*swing;
+    let voicing=singer(m);
+    let pose=history(m.deck,.18);
+    let answer=clamp(m.score.y+.52*m.score.w,.0,1.);
+    let weight=.189*stride*swing+.093*pose.x*answer;
     let center=vec3f(-weight,-.076+lift*stride,.093*cos(.5*count));
     let foot=stepFoot(beat,s,stride);
     let waist=vec3f(s*.156,.0,-.096*swing*s);
     let hip=center+waist;
     let pace=.57*sin(.5*count);
-    let chest=center+vec3f(.137*cos(count+.7),.651+.036*stepIn,.083+.136*pump);
-    let turn=.34*stride*swing+.36*sin(.233*t)+.27*groove*sin(.5*count)+.14*bump;
+    let lean=.13*stride*cos(count+.7)+.071*m.bow.x+.069*voicing*pose.x;
+    let chest=center+vec3f(lean,.63+.042*stepIn+.053*m.bow.y,.093+.112*pump+.084*answer);
+    let pivot=answer*(.32*m.bow.x+.29*pose.y);
+    let turn=.39*stride*swing+.13*sin(.23*t)+.31*groove*sin(.5*count)+.14*bump+pivot;
     let axis=vec3f(cos(turn),.0,-sin(turn));
     let front=vec3f(sin(turn),.0,cos(turn));
     let shoulder=chest+s*.319*axis+vec3f(0.,.083*s*swing,.0);
     let elbowLift=.5+.5*cos(count+.71*s);
     let reach=smoothstep(.12,.77,.69*groove+.3*stride+.25*bump);
-    let raiseArm=pow(max(.0,sin(count*.25+s*1.94)),1.7)*groove;
-    let shrug=.26*s+.21*swing+.47*sin(.5*count+s*.41)+.37*(1.-groove);
+    let call=clamp(.42*voicing+.84*abs(m.bow.y-pose.y)+.43*light,.0,1.);
+    let beckon=smoothstep(-.67,.43,s*pose.x)*call;
+    let raiseArm=pow(max(.0,sin(count*.25+s*1.94)),1.7)*groove
+        +answer*beckon+.99*m.score.w*(.41+.36*sin(PI*.5*beat+s*1.31));
+    let shrug=.26*s+.21*swing+.47*sin(.5*count+s*.41)+.37*(1.-groove)+.37*s*pose.x;
     let elbow=shoulder+normalize(axis*s*(.24+.33*elbowLift)+front*(.084-.5*s*pace)+
         vec3f(.0,-.83+.64*reach*elbowLift+.19*bump+.85*raiseArm,.0))*.464;
     let curl=.22+.6*sin(.5*count+.41*s)+.19*drum.z-.73*raiseArm;
-    let toss=.23*stepIn+.51*s*cos(count-.71)+.33*light;
+    let toss=.23*stepIn+.51*s*cos(count-.71)+.33*light+.44*s*answer*m.tone.w;
     let wrist=elbow+normalize(-axis*s*curl+front*(.61-.27*curl)+
         vec3f(.0,shrug*.34-.61+reach*(.57+1.18*toss)+1.26*raiseArm,.0))*.433;
     let tips=wrist+normalize(wrist-elbow)*.123+vec3f(0.,-.048,.031);
-    let head=chest+vec3f(.067*swing,.354-.061*pump,.074+.065*bump);
+    let head=chest+vec3f(.062*stride*swing+.054*pose.x,.354-.066*pump+.051*m.bow.y,.084+.061*bump);
     let shin=foot-hip;
     let along=normalize(shin);
     let dir=normalize(vec3f(.62*s,.0,1.)+.24*front);
@@ -2262,7 +2087,9 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
         let meter=u32(abs(cos(theta))*15.);
         let sound=band(m.deck,meter,.052);
         let slit=step(.42,u)*step(u,.456)*smoothstep(.17,.78,sound);
-        let mask=(1.26*line+.77*slit)*visor;
+        let mouth=.086*voicing*sin(PI*theta);
+        let talk=exp(-78.*abs(u-.49-mouth))*voicing;
+        let mask=(1.26*line+.77*slit+talk)*visor;
         ink=mix(vec3f(.028,.029,.053),dark*.36,visor)+sky*mask;
         gleam=mask*(.51+drum.z);
     }else if bit==3u {
@@ -2346,84 +2173,63 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
     if id<1024u && m.form==SEA {
         g=curtain(id,u,h,m);
         uv=vec2f(u,(f32(id%512u)+h)/512.);
+    }else if id<1024u && m.form==TIDE {
+        let b=id/128u;
+        let roll=storm(m);
+        oceanInk=1.;
+        g=tideSheet(b,s,q,u,v,m);
+        let drop=1.-roll;
+        if b%2u==0u {
+            g.p.y-=drop*(2.75+.46*abs(g.p.x));
+            g.p.x+=s*drop*1.33;
+        }else {
+            g.p.y-=.46*drop;
+        }
+        g.color*=.27+.73*roll;
     }else if id<1024u {
         let b=id/128u;
-        if f.x>.0001 {
-            let flight=wings(m);
-            g=split(b,s,q,u,v,m);
-            if flight>.005 {g=blend(g,feather(b,s,q,u,v,m,deck),flight);}
-        }
-        if f.y>.0001 {
-            let f2=script(b,s,q,u,v,m,deck);
-            let pair=duet(m);
-            if f2.light.z<.025 && f.y>.98 && groove(m)<.03 && fault(m)+garden(m)+street(m)+pair+cut(m)<.03 {return off;}
-            var spell=f2;
-            if cut(m)>.71 && street(m)<.44 {
-                let grip=gesture(0u,deck).x;
-                if (id>=256u || grip+unspoken(m)<.023) && f.y>.981 {return off;}
-                let wire=cord(id%256u,u,h,m);
-                let appear=max(smoothstep(.021,.41,grip)*conductor(m),unspoken(m));
-                spell=Facet(wire.p*appear,wire.color*appear,wire.light);
+        switch m.form {
+            case BOTANY: {
+                g=blossom(b,s,q,u,v,m,deck);
+                print=f.y+.74*f.w+f.z*(1.-smoothstep(.12,.42,m.phrase.z));
             }
-            if pair>.001 {spell=blend(f2,split(b,s,q,u,v,m),pair);}
-            g=blend(g,spell,f.y/(f.x+f.y));
-        }
-        if f.z>.0001 {
-            var setpiece=plate(b,s,q,u,v,m,deck);
-            let room=foundry(m);
-            material.x=f.z*room*(1.-wings(m));
-            if room>.001 {setpiece=blend(setpiece,keyway(b,s,q,u,v,m,deck),room);}
-            if wings(m)>.001 {
-                let sequence=blend(feather(b,s,q,u,v,m,deck),boxKey(b,s,q,u,v,m,deck),chimes(m));
-                setpiece=blend(setpiece,sequence,wings(m));
+            case THREAD: {
+                if f.z>.5 {
+                    g=grin(id,u,h,m,deck);
+                }else{
+                    let grip=gesture(0u,deck).x;
+                    if id>=256u || grip+unspoken(m)<.023 {return off;}
+                    let wire=cord(id,u,h,m);
+                    let appear=max(smoothstep(.021,.41,grip)*conductor(m),unspoken(m));
+                    g=Facet(wire.p*appear,wire.color*appear,wire.light);
+                }
             }
-            let teeth=cut(m)*(1.-street(m));
-            if teeth>.001 {setpiece=blend(setpiece,grin(id,u,h,m,deck),teeth);}
-            g=blend(g,setpiece,f.z/(f.x+f.y+f.z));
-        }
-        if f.w>.0001 {
-            var shell=petal(b,s,q,u,v,m);
-            let blade=silver(m);
-            material.y=f.w*blade;
-            if blade>.001 {shell=blend(shell,mercury(b,s,q,u,v,m,deck),blade);}
-            let song=lyric(m);
-            if song>.001 {
-                let rib=split(b,s,q,u,v,m);
-                let scroll=turn(rib.p.xy-vec2f(0.,1.4),.38*s*m.arc.x);
-                let door=Facet(vec3f(scroll+vec2f(0.,1.4),rib.p.z),rib.color*1.22,rib.light);
-                shell=blend(shell,door,song*(1.-garden(m)));
+            case FLIGHT: {
+                let sound=stage.shot[deck].act.z;
+                g=feather(b,s,q,u,v,m,deck);
+                if sound>.0 {g=blend(g,boxKey(b,s,q,u,v,m,deck),sound);}
+                oceanInk=-sound;
             }
-            g=blend(g,shell,f.w);
+            case ALLOY: {
+                g=mercury(b,s,q,u,v,m,deck);
+                material.y=1.;
+            }
+            case MARQUEE: {g=cascade(b,s,q,u,v,m,deck);}
+            case IRIS: {
+                g=arch(b,s,q,u,v,m,deck);
+                material.x=-1.;
+            }
+            case NIGHT: {
+                g=keyway(b,s,q,u,v,m,deck);
+                material.x=1.;
+                print=-1.;
+            }
+            case PRISM, PORTRAIT: {
+                g=relief(b,s,q,u,v,m,deck);
+                material.y=-1.;
+            }
+            default: {return off;}
         }
-        let scale=groove(m);
-        let glass=vault(m);
-        if scale>.001 {g=blend(g,cascade(b,s,q,u,v,m,deck),scale);}
-        if glass>.001 {g=blend(g,arch(b,s,q,u,v,m,deck),glass);}
-        material*=1.-max(scale,glass);
-        material.x-=glass;
-        let ridge=fault(m);
-        if ridge>.001 {
-            g=blend(g,relief(b,s,q,u,v,m,deck),ridge);
-            material=vec2f(material.x*(1.-ridge),-ridge);
-        }
-        let city=street(m);
-        if city>.001 {
-            g=blend(g,keyway(b,s,q,u,v,m,deck),city);
-            material=mix(material,vec2f(1.,.0),city);
-            print=-city;
-        }
-        let plant=garden(m);
-        if plant>.001 {
-            let mass=plant;
-            g=blend(g,blossom(b,s,q,u,v,m,deck),mass);
-            material*=1.-mass;
-            print=mass*(f.y+.74*f.w+f.z*(1.-smoothstep(.12,.42,m.phrase.z)));
-        }
-        oceanInk=storm(m);
-        if oceanInk>.001 {
-            g=blend(g,tideSheet(b,s,q,u,v,m),oceanInk);
-        }
-        oceanInk-=chimes(m)*wings(m)*f.z;
     }else if fault(m)>.72 {
         let child=id-1024u;
         if fast(m)<.42 {
@@ -2465,7 +2271,7 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
             g.color*=flight;
         }else if sound>.51 {
             g=suspension(b,id%16u,u,h,m);
-            g.p=mix(resonator(b,m).xyz,g.p,smoothstep(.51,.89,sound));
+            g.p=mix(formation(b,m).xyz,resonator(b,m).xyz,sound)+(g.p-resonator(b,m).xyz)*smoothstep(.51,.89,sound);
             g.color*=sound;
         }else {return off;}
         uv=vec2f(u,0.);
@@ -2495,8 +2301,9 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
             let row=select((f32(rank)-144.+h)/112.,(f32(rank)+h)/144.,rank<144u);
             uv=vec2f(u,select((f32(id2%32u)+h)/32.,row,id2<512u));
             g=luna(id2,u,h,m);
-        }else if duet(m)*(1.-f.z+f.z*max(smoothstep(.69,.9,m.memory),exchange(m)))>.13 {
+        }else if duet(m)*(1.-f.z+f.z*exchange(m))>.13 {
             let child=id-1408u;
+            if child>=320u && m.lens.y<.28 {return off;}
             g=carp(child,u,h,m,deck);
             uv=vec2f(u,f32(child%320u)+h);
         }else if storm(m)>.51 {
@@ -2526,11 +2333,23 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
         if id>=1024u {
             rank=.0;
             if m.form==BOTANY && id<1408u {rank=f32((id-1024u)/48u)/8.;}
-            if m.form==FLIGHT {rank=f32((id-1024u)/16u%8u)/8.;}
-            if m.form==ALLOY || m.form==PRISM {rank=.42;}
+            if m.form==FLIGHT && id<1152u {rank=f32((id-1024u)/16u)/8.;}
+            if m.form==FLIGHT && id>=1408u {rank=f32((id-1408u)/80u)/8.;}
+            if m.form==PRISM {
+                let beam=(id-1024u)/336u;
+                rank=select(select(.46,.0,beam==1u),.27,beam==0u);
+            }
         }else if m.form==NIGHT || m.form==PORTRAIT || m.form==IRIS || m.form==TIDE || m.form==PRISM {
             rank=.29+.58*rank;
+        }else if m.form==ALLOY {
+            let curl=stage.shot[m.deck].act.y+stage.shot[m.deck].act.w;
+            rank=abs(f32(id/128u)-3.5)*.187*(1.-curl);
         }else if m.form==THREAD {rank=.0;}
+        if m.form==FLIGHT && id<1152u {
+            let key=select((id-1024u)/16u,id/128u,id<1024u);
+            let distance=abs(f32(key)-3.5);
+            rank=mix(rank,(distance-.5)*.231,chimes(m)*m.score.z);
+        }
         var show=smoothstep(rank-.04,rank+.115,reveal);
         if m.form==BOTANY && id<1408u {
             show*=smoothstep(.025,.104,reveal);
@@ -2680,7 +2499,7 @@ fn dancer(id:u32,u:f32,h:f32,m:Music,beat:f32)->Facet {
         let paint=f.dye;
         let pipe=vec3f(.31,.51,.89)*(.062*strip+.12*white+.17*arcLamp+.017*rim);
         let top=vec3f(.001,.002,.004)*(.41+diffuse)+.34*pipe;
-        let lamp=paint*pow(age,2.02)*(.013+.81*edge+1.54*side*flare+.034*ribs);
+        let lamp=paint*pow(age,1.78)*(.016+.87*edge+1.52*side*flare+.063*ribs);
         let accent=vec3f(1.21,1.29,1.37)*white*age;
         lit=top+lamp+accent*.19;
     }else if f.finish.x>12.86 {
@@ -3040,69 +2859,6 @@ fn glow(p:vec3f,ink:vec3f,m:Music)->Trace {
 fn blank()->Trace {
     return Trace(vec4f(0.,0.,0.,1.),vec3f(0.));
 }
-fn frond(id:u32,a:u32,m:Music)->Trace {
-    let band=id/128u;
-    let k=f32(band);
-    let h=seed(id);
-    let along=f32(id%128u)/127.;
-    let r=abs(2.*fract(f32(a)/128.)-1.);
-    let cord=seed(11u*id+a/128u);
-    let t=m.flow;
-    let stamp=pulse(m,along*.71);
-    let open=.25+.48*bridge(m);
-    let hard=tide(m);
-    let angle=array<f32,6>(-1.05,2.27,-2.4,1.79,-.41,.47)[band]+.17*sin(k+t*.12);
-    let length=along*(1.47-.3*m.arc.y+.11*m.power.z);
-    let phase=.25*t+k*5.7;
-    let bow=.38*sin(length*3.+phase);
-    let z=.52*cos(k+length*2.+t*.16);
-    let radius=pow(max(.0,sin(PI*along)),.68)*(.64+open+.25*stamp.x);
-    let theta=6.56*along+.92*sin(phase+along*6.)+phase+f32(id%2u)*PI;
-    let psi=(1.18-.48*hard)*r+.46*bow;
-    let curl=radius*(sin(psi)-sin(.46*bow)+.15*r*r*pow(h,4.));
-    let lift=radius*(1.-cos(psi)+.19*hard*r);
-    let rib=turn(vec2f(curl,.046*sin(PI*r)*(cord-.5)+.084*r*r*sin(9.*along+t+5.*r)),theta);
-    let root=turn(vec2f(bow+rib.x,length-2.06+lift),angle);
-    var p=vec3f(root*vec2f(1.39,.83),z+rib.y+.4);
-    if band>1u {p.z-=2.+1.6*seed(band);}
-    let color=mix(mix(metal(m),vec3f(.63,1.,.82),r*r),flame(m),.15+.57*seed(band)+.24*hard);
-    let bud=smoothstep(.945,1.,r);
-    let ink=color*(.016+.028*cord+.055*stamp.y)*(.15+.76*r)+
-        bud*(.02+1.28*stamp.z+.33*stamp.y)*vec3f(1.,.51,.18);
-    return glow(p,ink*m.score.w,m);
-}
-fn thread(id:u32,a:u32,m:Music)->Trace {
-    let slot=id/96u;
-    let deck=m.deck;
-    let echo=echoOf(deck);
-    let original=stage.music[deck].original[slot];
-    let copy=smoothstep(.04,.93,echo)*(1.-step(.64,seed(id+445u)));
-    let note=select(stage.music[deck].melody[slot],original,copy>.5);
-    let age=note.x;
-    let e=smoothstep(0.,.06,age+.005)*exp(-3.1*max(0.,age-note.w))*smoothstep(.25,.86,note.y)*smoothstep(.01,.31,abs(.5-copy));
-    if e<.003 {return blank();}
-    let u=f32(a)/512.;
-    let h=seed(id);
-    let q=f32(id%96u)/96.-.5;
-    let v=select(-1.,1.,id%4u>=2u);
-    let pt=inkwell(note,v,q,u*min(1.,.24+age*6.4));
-    let wave=stage.trace[a];
-    let stereo=vec3f(wave.x-wave.y,.6*wave.z,.58*wave.w);
-    let bit=a+id*522u;
-    let fog=vec3f(seed(bit),seed(3u+bit),seed(5u+bit))-.5;
-    let jitter=stereo*(.015+.094*h*h)+fog*(.004+.18*pow(h,4.));
-    let spread=copy*(m.score.z+.48*m.score.y);
-    let angle=.39*spread*v;
-    let r=turn(pt.xy*(1.+spread*.48),angle);
-    let p=vec3f(r,pt.z+spread*(.74+q))+jitter;
-    let shimmer=pow(seed(bit*15u),6.);
-    let intensity=(.003+.042*h*h)*(.6+5.8*shimmer);
-    let color=mix(vec3f(1.42,.042,.15),vec3f(.62,.91,1.1),step(.49,h));
-    let tint=mix(color,vec3f(1.22,.82,.31),spread);
-    let ink=((1.46-.48*copy)*m.score.y+(.32+1.12*spread)*m.score.z)*tint*intensity*e;
-    return glow(p,ink,m);
-}
-
 fn flourish(id:u32,a:u32,m:Music)->Trace {
     let deck=m.deck;
     let i=id-768u;
@@ -3195,8 +2951,7 @@ fn tendons(id:u32,a:u32,m:Music)->Trace{
         let n=stage.music[deck].melody[i];
         if n.y>.36 && (n.x<lead.x || lead.y==0.){lead=n;}
     }
-    let pin=stitch(g%4u,select(.087,.913,hand==1u),m);
-    let end=mix(inkwell(lead,1.,.11,.12+f32(g)*.18),pin,cut(m));
+    let end=stitch(g%4u,select(.087,.913,hand==1u),m);
     let d=sin(u*PI);
     let tension=.04*sin(PI*11.*u+TAU*lead.z+lead.x*8.)*strength.z;
     let drag=.33*(.21-strength.y)*d;
@@ -3206,35 +2961,6 @@ fn tendons(id:u32,a:u32,m:Music)->Trace{
     let filament=(.037+.44*bolt+.17*strength.z)*(1.-.36*u);
     let color=mix(vec3f(1.63,.012,.009),vec3f(.62,.89,1.34),f32(hand));
     return glow(p,color*amount*filament,m);
-}
-fn bars(id:u32,a:u32,m:Music)->Trace{
-    let sheet=id/32u;
-    let tick=sheet%8u;
-    let row=f32(id%32u);
-    let deck=m.deck;
-    let treble=sheet<8u;
-    let n=select(stage.music[deck].body[tick],stage.music[deck].air[tick],treble);
-    let height=select(.51,.34,treble);
-    let life=smoothstep(.0,.025,n.x+.008)*exp(-max(0.,n.x-.042)*select(7.,12.,treble));
-    let brightness=life*smoothstep(height,.86,n.y);
-    if brightness<.001 {return blank();}
-    let u=f32(a)/512.;
-    let v=(row-15.5)/16.;
-    let s=select(-1.,1.,tick%2u==0u);
-    let source=vec3f(s*(1.02+1.17*n.z),-1.37+.09*sin(PI*v),.2);
-    let x=3.4*v*(.18+.91*smoothstep(.0,.25,n.x));
-    let y=2.18+.74*n.z;
-    let endPt=vec3f(x-.9*s,-1.1+y+.24*sin(v*7.24),2.1);
-    let up=vec3f(s*(.84+1.14*n.z),2.13,-2.3);
-    let tip=vec3f(x*.87+.83*s,-.66-.89*n.z,1.8);
-    let align=select(tip,endPt,treble);
-    let beam=mix(select(up,source,treble),align,u);
-    let ray=vec3f(beam.xy,beam.z+.64);
-    let k=seed(id);
-    let spark=select(smoothstep(.56,.85,k),.093+.18*k,id%7u>1u);
-    let light=mix(flame(m),metal(m),select(.1,.98,treble));
-    let taper=1.-smoothstep(.3,1.,u);
-    return glow(ray,(light+.095)*brightness*spark*taper*(.25+2.5*m.score.z),m);
 }
 fn pollen(id:u32,a:u32,m:Music)->Trace {
     let b=id/96u;
@@ -3280,52 +3006,27 @@ fn singing(id:u32,a:u32,m:Music)->Trace{
     let strand=f32(id)/768.;
     let z=u;
     let t=m.flow;
-    let m0=column(z,m);
+    let press=stage.shot[m.deck].act.z;
+    let prior=history(m.deck,.71*z);
+    let current=turn(vec2f(8.21*(z-.5),.34*prior.y),.27*m.mark.y-.15+.21*m.lead.y);
+    let m0=mix(column(z,m),vec3f(current,.66-3.3*abs(z-.5)),press);
     let theta=TAU*h+9.41*z-.37*t;
     let power=band(m.deck,1u,.68*z);
     let arc=band(m.deck,8u,.85*z);
     let ice=band(m.deck,13u,1.04*z);
-    let wave=stage.trace[a];
-    let focal=smoothstep(.7,1.55,m.activity.z);
+    let wave=stage.waves[m.deck][a];
+    let focal=stage.shot[m.deck].act.w;
     let die=turn(vec2f((.049+power*.16+.15*ice+.13*arc)*strand,0.),theta);
     let jitter=(vec3f(seed(a+671u*id),seed(a+579u*id),seed(a+891u*id))-.5)*pow(h,6.)*.36;
     let loud=smoothstep(.07,.43,power+arc*.47);
+    let cut=smoothstep(.0,.53,stage.parts[m.deck].voices.y);
+    let flare=(.3+.52*m.tone.z+.38*m.tone.w+.52*ice)*(.71+.48*cut);
     let p=m0+vec3f(die.x,die.y+.064*sin(28.*z+theta*2.),.16*cos(theta))+
-        vec3f(.21*wave.z,(.13+.31*h)*wave.x,.25*wave.y)*(.51+arc)+jitter;
+        vec3f(.09*wave.z,(.063+.17*h)*wave.x,.165*wave.y)*(.4+arc)+jitter;
     let dye=mix(vec3f(.36,1.27,.029),vec3f(1.52,.024,.045),focal);
     let white=vec3f(1.24,.97,.74);
     let ink=mix(dye,white,pow(1.-strand,10.));
-    return glow(p,ink*(.017+.064*pow(h,4.))*(.24+.86*loud)*m.score.w,m);
-}
-fn sparks(id:u32,a:u32,m:Music)->Trace{
-    let g=id/96u;
-    let deck=m.deck;
-    let lower=id%4u<2u;
-    let note=select(stage.music[deck].melody[g],stage.music[deck].body[g],lower);
-    let age=note.x;
-    let life=(1.-smoothstep(.28,1.39,age))*smoothstep(.0,.073,age+.006);
-    if life*note.y<.03{return blank();}
-    let h=seed(id);
-    let v=f32(id%96u)/96.-.5;
-    let u=f32(a)/512.;
-    let t=m.flow;
-    let z=TAU*note.z;
-    let s=select(-1.,1.,g%2u==0u);
-    let pos=vec3f(-s*(.24+.44*note.z+.46*age),-.71+.26*s+1.78*age,.47+.1*cos(z)-2.*age);
-    let fall=vec3f(s*(1.19-.47*age), .41*s-.97*age+.31*sin(z),-.61+2.*age);
-    let cycle=TAU*u;
-    let bloom=sin(PI*u);
-    let wave=stage.trace[a];
-    let arc=cycle*(1.+round(3.*note.z));
-    let length=.076+.26*note.y;
-    let branch=vec3f(sin(arc+v-.1*t)*cos(cycle),1.88*sin(cycle+.24*v),
-        .6*cos(arc-.11*t+v));
-    let paper=vec3f(cos(cycle)*(.71+.2*v),sin(arc+v)*.68,sin(cycle));
-    let p=select(pos,fall,lower)+length*(select(branch,paper,lower)+.084*wave.xyz);
-    let gold=mix(vec3f(.85,.21,.01),vec3f(1.51,.83,.32),h);
-    let luminous=select(gold,vec3f(.21,.62,1.14),lower);
-    let weight=(.006+.13*pow(h,5.))*life*note.y;
-    return glow(p,luminous*weight*(.52+.48*bloom)*m.score.x,m);
+    return glow(p,ink*(.017+.064*pow(h,4.))*(.24+.86*loud)*m.score.w*flare,m);
 }
 fn stardust(id:u32,a:u32,m:Music)->Trace{
     let mist=constellation(m);
@@ -3410,7 +3111,7 @@ fn sparksOff(id:u32,a:u32,m:Music)->Trace {
     let note=select(w.bass[slot],select(w.melody[slot],w.air[slot],j==2u),j>0u);
     let age=note.x;
     let live=note.y*smoothstep(.46,.91,note.y)*exp(-5.3*max(.0,age-.048));
-    if live<.008 || m.score.z<.26 {return blank();}
+    if live<.008 || m.score.z+m.score.w<.26 {return blank();}
     let u=f32(a)/512.;
     let h=seed(id);
     let r=seed(id+1411u);
@@ -3429,11 +3130,57 @@ fn sparksOff(id:u32,a:u32,m:Music)->Trace {
     let blot=(.044+.21*flare)*(.46+2.33*pow(grain,3.));
     return glow(p+trail,color*blot*live*(1.-u),m);
 }
+// Sample the actual cheekbones, eyelids and mouth. At a bass entry
+// each row peels into its own frequency orbit. The faint points hold
+// the original profile while higher notes fly off their old positions.
+fn carbon(id:u32,a:u32,m:Music)->Trace {
+    let row=id%256u;
+    let grain=id*173u+a/4u;
+    let j=seed(grain*17u+301u);
+    let k=seed(grain+313u);
+    let v=(f32(row)+k)/256.;
+    let phi=(f32(a/4u)+j)/129.;
+    let wrap=4.*phi;
+    let mask=portrait(4u*row+u32(wrap),fract(wrap),k,m);
+    let home=mask.p;
+    let lane=u32(15.9*v);
+    let height=abs(v-.363);
+    let bass=band(m.deck,1u,.53*height);
+    let wave=band(m.deck,lane,.33*height);
+    let tick=stage.music[m.deck].air[(row/32u)%8u];
+    let high=hammer(tick,.11*height);
+    let note=stage.music[m.deck].bass[(row/17u)%8u];
+    let impact=hammer(note,.46*height);
+    let ridge=history(m.deck,.047+.61*height);
+    let arc=TAU*phi;
+    let folds=sin(3.*arc+4.*v+.36*m.flow);
+    let across=cos(arc*2.-2.*v+2.21*ridge.x);
+    let current=.74+.24*folds+.39*wave+.16*across;
+    let breakOut=m.score.z*(1.-singer(m));
+    let sculpt=clamp(breakOut*(.57+.39*bass+.31*impact),.0,1.);
+    let radius=current*(.96+.41*ridge.z)*(.67+.33*sin(PI*v));
+    let whorl=turn(vec2f(radius,0.),arc+ridge.x+v*1.3);
+    let orbit=vec3f(whorl.x*1.11,(v-.5)*2.03+.38*across+.23*ridge.y,whorl.y);
+    let dots=f32(id/256u);
+    let keep=select(1.,.12,dots<.5);
+    let scatter=pow(j,3.)*(.21+.76*high);
+    let dust=vec3f(2.*k-1.,2.*j-1.,.41*sin(43.*v+arc));
+    let release=(.11+.57*sculpt+.24*m.score.x)*scatter;
+    let p=mix(home,orbit,sculpt*keep)+dust*release;
+    let x=f32(a%4u)/3.;
+    let stroke=vec3f(.009+.053*high, .002,.0)*(x-.5);
+    let dotLife=pow(abs(sin(PI*x)),2.);
+    let lines=pow(.5+.5*cos(13.*v+3.*arc+.1*m.bow.w),8.);
+    let exposure=(.007+.076*pow(k,8.)+.086*lines)*(.64+1.11*wave+.51*bass+1.06*impact);
+    let spectrum=mix(vec3f(.54,.61,.72),vec3f(1.4,.93,.61),.46+.43*folds);
+    let glint=vec3f(.44,.039,.011)*high;
+    let strength=.13+.69*max(m.score.x,m.score.z);
+    return glow(p+stroke,(spectrum*exposure+glint*.74)*strength*dotLife,m);
+}
 fn cinder(id:u32,a:u32,m:Music)->Trace {
     let slice=id%256u;
     let k=f32(slice)/256.;
     let b=slice/32u;
-    let race=fast(m);
     let weight=visage(m);
     let t=m.flow;
     let r=seed(id+17u);
@@ -3448,25 +3195,16 @@ fn cinder(id:u32,a:u32,m:Music)->Trace {
     let ice=vec3f(.16,.56,1.17);
     let glowInk=mix(ember,ice,step(.91,r));
     let turning=1.-2.*smoothstep(.47,.86,m.memory);
-    if weight>.036 && id<256u {
-        let origin=portrait(slice*4u+2u,.86,0.,m).p;
-        let pressure=wind+.34*energy+.34*(1.-weight);
-        let x=turning*u*(.56+2.37*h+1.17*pressure);
-        let roll=cos(4.37*k-.3*t+.81*sin(u*9.4+k*6.3));
-        let wisp=vec3f(x,u*roll*(.17+.21*pressure),-.91*u*u);
-        let jitter=vec3f(.046,.28,.067)*(seed(id*2121u+a)-.5);
-        let p=origin+wisp+u*pressure*jitter*pow(r,3.);
-        let grain=pow(seed(712u*id+a),13.);
-        let power=weight*(1.-u)*(.036+.22*grain+.36*strike)*(.16+.89*r);
-        return glow(p,glowInk*power,m);
-    }
-    let s=select(-1.,1.,id%2u==0u);
-    let arc=(u-.5)*9.;
-    let v=sin(k*TAU*5.+1.21*t+.38*arc)+.31*cos(arc*1.34+.71*t);
-    let stroke=vec2f(arc,s*(1.74+1.08*h-.77*wind-.51*energy)+.26*v);
-    let fade=1.-smoothstep(.217,.91,abs(u-.5));
-    let heat=(.22*strike+.046*beat)*(.37+.63*h)*fade*(1.-weight);
-    return glow(vec3f(stroke,-.79+1.41*r),glowInk*heat*race,m);
+    let origin=portrait(slice*4u+2u,.86,0.,m).p;
+    let pressure=wind+.34*energy+.34*(1.-weight);
+    let x=turning*u*(.56+2.37*h+1.17*pressure);
+    let roll=cos(4.37*k-.3*t+.81*sin(u*9.4+k*6.3));
+    let wisp=vec3f(x,u*roll*(.17+.21*pressure),-.91*u*u);
+    let jitter=vec3f(.046,.28,.067)*(seed(id*2121u+a)-.5);
+    let p=origin+wisp+u*pressure*jitter*pow(r,3.);
+    let grain=pow(seed(712u*id+a),13.);
+    let power=weight*(1.-u)*(.036+.22*grain+.36*strike)*(.16+.89*r);
+    return glow(p,glowInk*power,m);
 }
 fn rafters(id:u32,a:u32,m:Music)->Trace {
     let b=id/96u;
@@ -3510,7 +3248,7 @@ fn spangle(id:u32,a:u32,m:Music)->Trace {
     if life<.013 {return blank();}
     let u=f32(a)/512.-.5;
     let prog=1.-exp(-4.87*age);
-    let spread=constellationSize(m);
+    let spread=m.score.w;
     let origin=comet(m,age,k,spread);
     let previous=history(m.deck,.071*k+age);
     let mark=vec3f((k-3.5)*.825+.43*previous.x,.21+.48*previous.y,.49+previous.z);
@@ -3540,7 +3278,10 @@ fn stepEcho(id:u32,a:u32,m:Music)->Trace {
         let voice=smoothstep(.84,1.17,note.y);
         echo=max(echo,voice*smoothstep(.0,.037,note.x)*exp(-5.74*max(.0,note.x-.08)));
     }
-    let life=echo*m.score.y*(1.-smoothstep(.73,2.43,m.activity.w));
+    let sync=echo*(1.-smoothstep(.73,2.43,m.activity.w));
+    let reply=smoothstep(-.64,.52,s*history(m.deck,.19).x);
+    let lip=singer(m)*(.17+.83*reply)+.36*m.tone.w;
+    let life=m.score.y*max(sync,min(1.,lip));
     if life<.014 {return blank();}
     let u=f32(a)/512.;
     let j=id%384u;
@@ -3607,11 +3348,12 @@ fn slipstream(id:u32,a:u32,m:Music)->Trace{
     return glow(path,fire*power*rest*(.83+.75*stroke)*mix(.63,main,solo),m);
 }
 fn peal(id:u32,a:u32,m:Music)->Trace{
-    let b=id/192u;
+    let slot=id/192u;
     let j=id%192u;
-    let n=select(stage.music[m.deck].melody[b],stage.music[m.deck].air[b],j>131u);
+    let n=select(stage.music[m.deck].melody[slot],stage.music[m.deck].air[slot],j>131u);
+    let b=keyFor(n,m);
     let h=seed(417u+id);
-    let life=n.y*smoothstep(.28,.66,n.y)*smoothstep(.0,.039,n.x)*(1.-smoothstep(.16,.76,n.x));
+    let life=n.y*smoothstep(.13,.51,n.y)*smoothstep(.0,.039,n.x)*(1.-smoothstep(.16,.76,n.x));
     if life<.011 {return blank();}
     let c=resonator(b,m);
     let u=f32(a)/512.;
@@ -3622,7 +3364,8 @@ fn peal(id:u32,a:u32,m:Music)->Trace{
     let color=mix(vec3f(.074,.71,1.32),vec3f(1.74,.72,.093),k);
     if j<81u {
         let sweep=clamp(age*(1.39+.84*k)-.21*(1.-u),.0,1.);
-        let peer=(b+select(1u,7u,k<.5))%8u;
+        let other=keyFor(stage.music[m.deck].melody[(slot+7u)%8u],m);
+        let peer=select(other,(b+select(1u,7u,b>3u))%8u,b==other);
         let end=resonator(peer,m);
         let tether=mix(c.xyz,end.xyz,sweep)+vec3f(.02*(h-.5),(.59+.5*n.z)*sin(PI*sweep),.2*sin(phi)*sweep);
         return glow(tether,color*life*u*(.003+.089*pow(h,4.)),m);
@@ -3749,7 +3492,7 @@ fn bowhair(id:u32,a:u32,m:Music)->Trace {
     let singing=clamp(44.*(p.w-held.w),.0,1.);
     let dawn=1.-smoothstep(.37,1.34,m.bow.w);
     let dusk=1.-smoothstep(6.,19.,m.story.y);
-    let solo=max(max(dawn,dusk),m.written*(1.-smoothstep(.0,.53,m.lens.y)));
+    let solo=max(max(dawn,dusk),1.-smoothstep(.0,.53,m.lens.y));
     let angle=TAU*(.237*group+.087*m.cue.x*u)+3.*p.y+3.94*row+.81*p.x+.75*singing;
     let r=(.017+.096*group+.61*amount+.25*singing)*sin(PI*u)+.062*abs(row);
     let hair=turn(vec2f(r,.07*row),angle);
@@ -3773,10 +3516,17 @@ fn bowhair(id:u32,a:u32,m:Music)->Trace {
 @vertex fn strand(@builtin(vertex_index) a:u32,@builtin(instance_index) instance:u32)->Trace{
     let id=instance%1536u;
     let m=music(instance/1536u);
-    if m.words.z>.0 && (id>=768u || m.words.x>m.words.y) {return residue(id,a,m);}
+    if m.words.z>.0 && m.words.x<m.words.y+1.36 {
+        let spare=select(1280u,768u,m.words.x>=m.words.y);
+        if id>=spare {return residue(id,a,m);}
+    }
     if seed(37u*id+1u)>m.lens.y && !(garden(m)>.71 && id>=768u) {return blank();}
     if fault(m)>.72 {
-        if id<512u && fast(m)>.51 {return cinder(id,a,m);}
+        if fast(m)>.51 {
+            if id<256u && visage(m)>.52 {return cinder(id,a,m);}
+            if id<1024u {return carbon(id,a,m);}
+            return blank();
+        }
         if id<768u && fast(m)<.42 {return sparksOff(id,a,m);}
         return blank();
     }
@@ -3816,20 +3566,12 @@ fn bowhair(id:u32,a:u32,m:Music)->Trace {
         if id%2u!=0u {return blank();}
         return flourish(id,a,m);
     }
-    if id<60u && conductor(m)>.28 {return tendons(id,a,m);}
-    if garden(m)>.53 && id%3u!=0u {return pollen(id,a,m);}
-    if m.score.w>.08 && seed(id+221u)<m.score.w*(1.-lyric(m))*(1.-.87*silver(m)) {return frond(id,a,m);}
     if id%2u!=0u {return blank();}
-    if lyric(m)*(m.score.x+m.score.w)*(1.-garden(m))>.35 {
+    if m.form==SEA {
         if id<384u {return breath(id,a,m);}
         return lanterns(id,a,m);
     }
-    if m.score.w*silver(m)>.19 {return singing(id,a,m);}
-    if m.score.x*(1.-lyric(m))*(1.-wings(m))>.34 {return sparks(id,a,m);}
-    if m.score.z>.05 && id%3u==0u && m.score.z*(1.-groove(m))>seed(id+1701u) {
-        return bars((id/6u)*4u+(id/3u)%2u,a,m);
-    }
-    if m.score.z+m.score.y>.05 && groove(m)<.7 && m.score.z*fault(m)<.48 {return thread(id,a,m);}
+    if m.form==ALLOY {return singing(id,a,m);}
     return blank();
 }
 @fragment fn light(t:Trace)->@location(0) vec4f{
@@ -3854,7 +3596,7 @@ fn sky(p:vec2f,m:Music)->vec3f{
     let x=shift.x;
     let horizon=-.221;
     let water=max(0.,horizon-p.y);
-    let y=p.y+water*2.;
+    let y=(p.y+water*2.-horizon)/m.lens.x+horizon;
     let ripple=dust(vec2f(floor(p.y*stage.view.y),31.));
     let wavet=ripples(vec2f(x,water),t);
     let q=vec2f(x+water*(ripple-.5)*1.22,y+water*(.47*(ripple-.5)+.39*wavet.y));
@@ -3911,23 +3653,6 @@ fn sky(p:vec2f,m:Music)->vec3f{
         field+=mix(azur,sun,spot)*(.11+spot*1.44+kick.y*.79)*pow(stripe,8.);
     }
     return field;
-}
-
-fn hall(p:vec2f,m:Music)->vec3f{
-    let xz=turn(vec2f(p.x/m.lens.x,1.14),-stage.view.z-m.yaw);
-    let q=vec2f(xz.x,p.y);
-    let h=length(q);
-    let light=metal(m);
-    let warm=flame(m);
-    let dist=length(vec2f(q.x*1.5,q.y-.1));
-    let lit=clamp(.08+.7*m.arc.z+.29*bridge(m),0.,1.);
-    let beat=pulse(m,.076*dist);
-    let glow=exp(-4.9*dist);
-    let slit=.009+.009*m.arc.y+.024*m.arc.z;
-    let gate=smoothstep(.012,.4,1.-abs(q.y))*(1.-smoothstep(slit,slit+.001,abs(q.x)))*(.3+1.47*beat.w);
-    let hue=mix(warm,light,smoothstep(.14,.88,m.mark.z));
-    let aureole=pow(.5+.5*sin(48.*atan2(q.x,q.y+.0001)+.42*m.flow),28.);
-    return hue*(glow*(.16+.06*aureole)+gate*.76)*lit+.018*light*exp(-2.*h)+warm*.21*beat.z*glow;
 }
 
 fn sampleFilm(uv:vec2f,deck:u32)->vec4f{
@@ -4078,13 +3803,15 @@ fn paperSize(m:Music)->vec2f {
     let aspect=stage.view.x/stage.view.y;
     let soft=m.words.w==1.;
     let wide=select(select(1.43,1.18,m.words.w==2.),select(1.22,.92,m.form==SEA),soft);
-    let width=min(aspect*.924,mix(wide,1.04,cut(m)));
+    let width=min(aspect*.924,mix(wide,1.04,cut(m))*(1.-.27*street(m)-.42*fast(m)));
     return vec2f(width,width*384./1792.);
 }
 fn paperCentre(m:Music)->vec2f {
     let soft=f32(m.words.w==1.);
     let y=mix(mix(select(-.211,-.132,m.words.w==3.),.016,soft),-.106-.032*m.score.z,cut(m));
     if m.form==SEA {return vec2f(.0,.12-.12*ocean(m)+.024*m.bow.y);}
+    if m.form==NIGHT {return vec2f(.0,-.319);}
+    if m.form==PORTRAIT {return vec2f(.0,-.302);}
     let offset=history(m.deck,.16).xy;
     return vec2f(.027*offset.x,y+.024*offset.y);
 }
@@ -4103,7 +3830,7 @@ fn recital(m:Music,point:vec2f,picture:vec3f)->vec3f {
     let enter=smoothstep(.0,.086,age);
     let leave=1.-smoothstep(.0,.24,elapsed);
     let screen=enter*leave;
-    let voice=clamp(.31*m.tone.w+.27*m.tone.z,.0,1.);
+    let voice=clamp(.63*singer(m)+.21*m.tone.z,.0,1.);
     let crop=paperSize(m);
     let relative=turn(point-paperCentre(m)-vec2f(0.,textCurve(m,point.x)),-typeTilt(m))/crop;
     let fade=exp(-1.43*relative.y*relative.y);
@@ -4143,7 +3870,8 @@ fn recital(m:Music,point:vec2f,picture:vec3f)->vec3f {
             base=mix(base,select(shadow,edge,pop),mask*screen);
         }
         let ripe=vec3f(1.,.38,.016);
-        let flash=select(vec3f(1.,.04,.037),ripe,pop);
+        let buzz=select(vec3f(1.,.04,.037),vec3f(.26,.77,1.41),m.form==IRIS);
+        let flash=select(buzz,ripe,pop);
         let paper=select(vec3f(.94,.97,1.),vec3f(1.,.95,.77),pop);
         let key=exp(-3.8*max(.0,wordAge-.047));
         color=mix(paper,flash,key*(.84+.11*voice))*(1.-.14*old);
@@ -4187,7 +3915,7 @@ fn performance(point:vec2f,deck:u32)->vec3f{
         field+=garden(m)*((f.x+f.w)*mist*airlight+centre*(shadow+triumph));
     }
     if still>.001 {field+=choir(point,m)*still;}
-    if f.z>.001 {field+=hall(point,m)*f.z*(1.-max(max(groove(m),vault(m)),max(flight,garden(m))))*(1.-max(cut(m),street(m)));}
+
     let cathedral=vault(m);
     if cathedral>.001 {
         let c=cloud(point*vec2f(3.,5.)+.034*m.flow)+.51*cloud(point*vec2f(12.,18.)-.03*m.flow);
@@ -4272,18 +4000,22 @@ fn performance(point:vec2f,deck:u32)->vec3f{
     field*=1.-max(ridge,.98*silver(m)*f.w);
     let crest=storm(m);
     let pond=duet(m)*(f.x+f.y);
+    let day=mix(vec2f(.21+.052*sin(.09*m.flow),.188),vec2f(.12,.052),exchange(m));
+    let disk=mix(vec2f(.02+.043*sin(.13*m.flow),.103),day,crest);
+    let radius=mix(.137+.047*m.arc.y,.152+.14*exchange(m)+.039*bridge(m),crest);
     if pond>.001 {
-        let q=point-vec2f(.02+.043*sin(.13*m.flow),.103);
+        let q=point-disk;
         let d=length(q);
         let paper=cloud(q*vec2f(4.17,8.61)+m.flow*.049)+.39*cloud(q*vec2f(11.,29.1)-m.flow*.046);
         let sky=vec3f(.013,.037,.071)*pow(max(.0,paper),2.3);
-        let moon=.137+.047*m.arc.y;
+        let moon=radius;
         let shadow=1.-smoothstep(moon-.0012,moon+.001,d);
         let col=mix(vec3f(.11,.012,.002),vec3f(1.22,.13,.010),.47+.47*paper);
         let glow=vec3f(.47,.048,.009)*exp(-8.41*abs(d-moon))*(.34+.4*paper);
         let sun=mix(sky,col,shadow)+glow;
         let haze=exp(-abs(q.y+.29)*17.)*(.1+.56*paper);
-        let flecks=pow(dust(floor(q*172.)),146.);
+        let cell=q*220.;
+        let flecks=pow(dust(floor(cell)),146.)*exp(-5.7*dot(fract(cell)-.5,fract(cell)-.5));
         field=mix(field,sun+haze*vec3f(.014,.047,.036)+vec3f(1.,.59,.13)*flecks*.51,pond);
     }
     if crest>.001 {
@@ -4295,9 +4027,8 @@ fn performance(point:vec2f,deck:u32)->vec3f{
         let grain=dust(floor(point*size.y*.68));
         let patina=cloud(point*5.3)+.32*cloud(point*12.87+m.flow*.077);
         let blur=cloud(vec2f(2.*point.x,point.y*19.)+m.flow*.021);
-        let spot=mix(vec2f(.21+.052*sin(.09*m.flow),.188),vec2f(.12,.052),reply);
-        let lens=length(point-spot);
-        let r=.152+.14*reply+.039*bridge(m);
+        let lens=length(point-disk);
+        let r=radius;
         let hot=1.-smoothstep(r-.001,r+.001,lens);
         let vig=exp(-2.33*length(point));
         let shade=mix(paper,mist,.015+.985*after);
@@ -4358,7 +4089,8 @@ fn performance(point:vec2f,deck:u32)->vec3f{
     let gate=mix(smoothstep(.0,.17,busy),smoothstep(.51,.98,busy),unspoken(m));
     let grain=dust(floor(point*size.y))-.5;
     let film=1.-exp(-raw*(1.27+.11*grain));
-    let print=smoothstep(.55,.68,m.memory)*cut(m)*f.y*(1.-street(m));
+    let echo=stage.shot[deck].act.y;
+    let print=smoothstep(.55,.68,m.memory)*cut(m)*echo;
     let paper=vec3f(.84,.81,.72)*exp(-sqrt(raw.brr+.09*raw.rgb)*5.03);
     let copper=garden(m)*f.z*(1.-smoothstep(.12,.32,m.phrase.z));
     let ink=max(copper,smoothstep(.71,.92,m.memory)*ridge*fast(m)*f.z);
@@ -4369,9 +4101,6 @@ fn performance(point:vec2f,deck:u32)->vec3f{
     let finished=film*mix(vec3f(1.),firstLight,garden(m));
     let finalColor=mix(finished,relief,smoothstep(crease-.043,crease+.043,max(print,ink)));
     let picture=max(vec3f(0.),finalColor*(1.-.34*dot(point,point))+.006*grain)*gate*m.lens.z;
-    if m.words.z>.0 && m.words.x<m.words.y+.24 {
-        return recital(m,point,picture);
-    }
     return picture;
 }
 
@@ -4388,5 +4117,20 @@ fn scene(point:vec2f,weights:vec2f)->vec3f {
     let ink=dot(b-a,vec3f(.21,.72,.07));
     let key=weights.y+overlap*(.47*width+.12*eq+.14*ink);
     let mixPoint=mix(weights.y,smoothstep(.18,.82,key),.86*overlap);
-    return mix(a,b,mixPoint);
+    let picture=mix(a,b,mixPoint);
+    // Choose one singer before drawing type. A spatial wipe through
+    // a word would show half of two different lines at the handoff.
+    var lines=vec2f(0.);
+    for(var i=0u;i<2u;i++){
+        let lyric=stage.lyrics[i].timing;
+        if lyric.z>.0 && lyric.x<lyric.y+.24 {
+            lines[i]=weights[i]*(1.-smoothstep(lyric.y,lyric.y+.24,lyric.x));
+        }
+    }
+    let deck=select(0u,1u,lines.y>lines.x);
+    if lines[deck]>.0 {
+        let text=recital(music(deck),point,picture);
+        return mix(picture,text,smoothstep(.07,.31,weights[deck]));
+    }
+    return picture;
 }

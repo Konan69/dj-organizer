@@ -26,7 +26,10 @@ pub(super) fn read(path: &Path, key: Option<&str>, models: &Path, duration: f32)
             )
             .ok()
         });
-    let Some(data) = data else { return vec![] };
+    data.map_or_else(Vec::new, |text| parse(&text, duration))
+}
+
+pub(super) fn parse(data: &str, duration: f32) -> Vec<Line> {
     let mut entries = Vec::new();
     let mut offset = 0.;
     for s in data.trim_start_matches('\u{feff}').lines() {

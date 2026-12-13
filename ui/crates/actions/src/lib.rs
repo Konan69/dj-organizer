@@ -74,8 +74,8 @@ pub enum Action {
     },
     #[schemars(description = "Read a track's metadata and analysis summary.")]
     TrackDetails { track: TrackId },
-    #[schemars(description = "Inspect a track's visual score, returning phrases, musical cues, shader interface and active program.")]
-    VisualScore { track: TrackId },
+    #[schemars(description = "Inspect a track's visual score, musical entrances, lyrics and GPU contract. Only for a synced lyric request, set lyric_start to the start second of a 24-second clip to send to Astra for timed vocal lines instead.")]
+    VisualScore { track: TrackId, lyric_start: Option<u64> },
     #[schemars(description = "Rehearse one to six moments. Supply a track-specific direction or a custom global WGSL program, or neither to inspect the current show. Save a successful revision with select_visual.")]
     RehearseVisual {
         track: TrackId,

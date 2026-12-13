@@ -59,6 +59,7 @@ struct Frame {
     lyrics: array<Words,2>,
     shot: array<Shot,2>,
     strikes: array<array<vec4f,64>,2>,
+    waves: array<array<vec4f,513>,2>,
 }
 @group(0) @binding(0) var<uniform> stage: Frame;
 @group(0) @binding(1) var lettering: texture_2d_array<f32>;

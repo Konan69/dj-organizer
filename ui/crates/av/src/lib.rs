@@ -19,7 +19,8 @@ const LYRICS: usize = MOTION + 2 * 67;
 const GLYPHS: usize = 128;
 const SHOTS: usize = LYRICS + 2 * (1 + GLYPHS);
 const STRIKES: usize = SHOTS + 8;
-const SIZE: usize = STRIKES + 2 * 64;
+const WAVES: usize = STRIKES + 2 * 64;
+const SIZE: usize = WAVES + 2 * 513;
 type Frame = [[f32; 4]; SIZE];
 const EMPTY: Frame = [[0.; 4]; SIZE];
 
@@ -35,18 +36,16 @@ fn place(
     // A held tableau freezes the entire orchestra in recording time. Words
     // continue on the playhead, even when scrubbing across a held section.
     let time = m.clock[0];
-    let mut focus = [1.; 4];
-    let mut m = m;
-    if let Some(plan) = &score.direction {
-        let (sample, shot) = plan.at(time);
-        let out = SHOTS + index * 4;
-        frame[out..out + 4].copy_from_slice(&shot);
-        if sample < time {
-            m = score.at(f64::from(sample));
-        }
-        let [melody, voice, bass, air] = shot[1];
-        focus = [bass, voice.max(air), melody.max(voice), air].map(f32::sqrt);
-    }
+    let (sample, shot) = score.direction.at(time);
+    let out = SHOTS + index * 4;
+    frame[out..out + 4].copy_from_slice(&shot);
+    let m = if sample < time {
+        score.at(f64::from(sample))
+    } else {
+        m
+    };
+    let [melody, voice, bass, air] = shot[1];
+    let focus = [bass, voice.max(air), melody.max(voice), air].map(f32::sqrt);
     let offset = 1 + index * 8;
     let [bass, mid, high, attack] = m.levels;
     let [lo, body, hi] = eq;
@@ -60,8 +59,9 @@ fn place(
         m.pitch[8..12].try_into().unwrap(),
         [gain, filter, lo, hi],
     ]);
-    for (point, sample) in frame[33..].iter_mut().zip(score.trace(m.clock[0])) {
-        for (dst, src) in point.iter_mut().zip(sample) {
+    for (i, sample) in score.trace(m.clock[0]).enumerate() {
+        frame[WAVES + index * 513 + i] = sample;
+        for (dst, src) in frame[33 + i].iter_mut().zip(sample) {
             *dst += gain * src;
         }
     }
@@ -103,11 +103,10 @@ fn place(
     if let Some((begin, end, letters)) = score.lyric(time) {
         let at = LYRICS + index * (1 + GLYPHS);
         let len = letters.len().min(GLYPHS);
-        let style = match score.direction.as_ref().map(|plan| plan.world) {
-            Some(World::Garden | World::Sea | World::Tide) => 1.,
-            Some(World::Marquee) => 2.,
-            Some(World::Thread | World::Alloy | World::Iris | World::Portrait) => 3.,
-            None if score.character[0] + score.character[1] < 0.25 => 1.,
+        let style = match score.direction.world {
+            World::Garden | World::Sea | World::Tide => 1.,
+            World::Marquee => 2.,
+            World::Thread | World::Alloy | World::Iris | World::Portrait => 3.,
             _ => 0.,
         };
         frame[at] = [time - begin, end - begin, len as f32, style];

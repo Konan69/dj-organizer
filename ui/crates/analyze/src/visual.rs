@@ -54,7 +54,8 @@ pub struct Motif {
 pub struct Score {
     #[serde(skip)]
     pub fingerprint: Option<String>,
-    pub direction: Option<Direction>,
+    pub direction: Direction,
+    pub directed: bool,
     pub duration: f64,
     pub bpm: Option<f64>,
     pub motifs: Vec<Motif>,
@@ -108,6 +109,15 @@ pub struct Cue {
 
 impl Score {
     pub fn read(path: &Path, models: &Path, grid: &[AnalysisBeat]) -> Result<Self> {
+        Self::rehearse(path, models, grid, None)
+    }
+
+    pub fn rehearse(
+        path: &Path,
+        models: &Path,
+        grid: &[AnalysisBeat],
+        proposal: Option<&Direction>,
+    ) -> Result<Self> {
         let pcm = decode::decode(path)?;
         let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
         let mono = decode::resample(&pcm.mono, pcm.rate, RATE as u32);
@@ -126,16 +136,30 @@ impl Score {
         };
         let mut motifs = score_motifs(&frames, &grid, duration);
         let id = layers::fingerprint(path);
-        let direction = id.as_ref().and_then(|key| {
-            let file = models
-                .parent()?
-                .join("av-scores")
-                .join(format!("{key}.show.json"));
-            let plan: Direction = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-            plan.check(duration).ok()?;
-            Some(plan)
-        });
-        let words = lyrics::read(path, id.as_deref(), models, duration as f32);
+        let direction = if let Some(proposal) = proposal {
+            proposal.check(duration)?;
+            Some(proposal.clone())
+        } else {
+            id.as_ref().and_then(|key| {
+                let file = models
+                    .parent()?
+                    .join("av-scores")
+                    .join(format!("{key}.show.json"));
+                let plan: Direction = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+                plan.check(duration).ok()?;
+                Some(plan)
+            })
+        };
+        let words = if let Some(text) = direction.as_ref().and_then(|p| p.lyrics.as_deref()) {
+            let lines = lyrics::parse(text, duration as f32);
+            anyhow::ensure!(
+                text.trim().is_empty() || !lines.is_empty(),
+                "No timed LRC lines within the recording"
+            );
+            lines
+        } else {
+            lyrics::read(path, id.as_deref(), models, duration as f32)
+        };
         let separated_stems = layers::perform(
             &mut frames,
             &spectra,
@@ -192,6 +216,17 @@ impl Score {
         let character = character.map(|x| x / frames.len() as f32);
         let identity = layers::identity(&frames, &grid);
         let cues = direct(&frames, &motifs, bpm);
+        let directed = direction.is_some();
+        let direction = direction.unwrap_or_else(|| {
+            Direction::arrange(
+                &frames,
+                &motifs,
+                character,
+                identity,
+                separated_stems,
+                &words,
+            )
+        });
         let trace = (0..(duration * TRACE_RATE as f64) as usize)
             .map(|i| {
                 let sample =
@@ -209,6 +244,7 @@ impl Score {
         Ok(Self {
             fingerprint: id,
             direction,
+            directed,
             duration,
             bpm,
             motifs,
@@ -436,14 +472,16 @@ impl Score {
         let decay = (-8.0 * (t - from.time)).exp() as f32;
         let root = (current.source * HZ).round() as usize;
         let at_source = (root + index.saturating_sub(boundary)).min(self.frames.len() - 1);
+        let earlier = self.frames[at_source].path;
+        let following = self.frames[(at_source + 1).min(self.frames.len() - 1)].path;
         Moment {
             tone: std::array::from_fn(|k| interpolate(frame.tone[k], next.tone[k])),
             path: std::array::from_fn(|k| interpolate(frame.path[k], next.path[k])),
             story: [
                 (t / self.duration.max(0.001)) as f32,
                 (self.duration - t) as f32,
-                self.frames[at_source].path[0],
-                self.frames[at_source].path[1],
+                interpolate(earlier[0], following[0]),
+                interpolate(earlier[1], following[1]),
             ],
             activity: std::array::from_fn(|k| {
                 previous.activity[k] + (current.activity[k] - previous.activity[k]) * reveal
