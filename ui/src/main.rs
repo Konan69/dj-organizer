@@ -1160,6 +1160,7 @@ fn main() -> ExitCode {
             backend: Some(backend),
             ..State::default()
         })
+        .maximized(true)
         .on_key_capture(on_key_capture)
         .settle_ready(Duration::from_secs(10), |s| {
             !s.loading
