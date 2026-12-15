@@ -1184,7 +1184,7 @@ fn main() -> ExitCode {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(views::library::on_key),
-        ..AppSpec::new("Headroom", (1280.0, 800.0), State::default, view)
+        ..AppSpec::new("Headroom", (1180.0, 720.0), State::default, view)
     };
     let background = command.as_deref().is_some_and(|arg| arg == "--background");
     let saved = window_place::load(backend.data_dir());
