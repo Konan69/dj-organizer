@@ -14,6 +14,8 @@ mod decode;
 mod iron_grid;
 mod key;
 mod loudness;
+mod nano_spec;
+mod ort_env;
 mod phrases;
 mod waveform;
 
@@ -23,6 +25,8 @@ pub mod fingerprint;
 pub mod lesson;
 pub mod pair;
 pub mod queue;
+pub mod stems;
+pub mod trackbrain_nano;
 pub mod visual;
 
 pub use decompose::{DecomposeOptions, decompose_mix};
@@ -33,7 +37,7 @@ pub use fingerprint::{
 };
 pub use queue::{AnalysisQueue, JobKind, Priority, QueueEvent, QueueStatus};
 
-pub const MODEL_VERSION: &str = "1";
+pub const MODEL_VERSION: &str = "3";
 
 pub fn source() -> Source {
     Source::Model(MODEL_VERSION.into())
@@ -42,6 +46,7 @@ pub fn source() -> Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BeatEngine {
+    TrackBrainNano,
     BeatThis,
     Dsp,
 }
@@ -74,9 +79,36 @@ pub fn analyze_file(path: &Path, models_dir: &Path) -> Result<Analyzed> {
     let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
     let loudness = loudness::measure(&pcm.stereo, pcm.rate)?;
     drop(pcm.stereo);
-    let mono_22k = decode::resample(&pcm.mono, pcm.rate, 22_050);
     let mono_44k = decode::resample(&pcm.mono, pcm.rate, 44_100);
     let curves = waveform::curves(&mono_44k, 44_100);
+    let mono_22k = decode::resample(&pcm.mono, pcm.rate, 22_050);
+
+    // TrackBrain-Nano v3 unified ONNX forward pass (~19 MB FP16, ~25 ms GPU / ~200 ms CPU!)
+    let mono_24k = decode::resample(&pcm.mono, pcm.rate, 24_000);
+    if let Ok(Some(nano)) = trackbrain_nano::analyze_nano(
+        &mono_24k,
+        &mono_22k,
+        &mono_44k,
+        Some(loudness),
+        models_dir,
+        duration,
+    ) {
+        return Ok(Analyzed {
+            payload: AnalysisPayload {
+                duration: Some(duration),
+                bpm: nano.bpm,
+                key: Some(nano.meta.primary_camelot.clone()),
+                beats: nano.beats,
+                phrases: nano.phrases,
+                keys: nano.keys,
+                loudness: Some(loudness),
+                curves,
+                track_brain: Some(nano.meta),
+            },
+            engine: BeatEngine::TrackBrainNano,
+        });
+    }
+
     let (beats, bpm, engine) = beats::analyze(&mono_22k, &mono_44k, models_dir, duration);
     let phrases = phrases::segment(&beats, &curves, duration);
     let keys = key::estimate(&mono_22k, duration);
@@ -90,6 +122,7 @@ pub fn analyze_file(path: &Path, models_dir: &Path) -> Result<Analyzed> {
             keys,
             loudness: Some(loudness),
             curves,
+            track_brain: None,
         },
         engine,
     })
@@ -150,14 +183,14 @@ fn preserve_rekordbox_layers(
     engine: BeatEngine,
     existing: RekordboxLayers,
 ) {
-    if existing.beats && engine != BeatEngine::BeatThis {
+    if existing.beats && !matches!(engine, BeatEngine::BeatThis | BeatEngine::TrackBrainNano) {
         payload.beats.clear();
         payload.bpm = None;
     }
-    if existing.phrases {
+    if existing.phrases && engine != BeatEngine::TrackBrainNano {
         payload.phrases.clear();
     }
-    if existing.key {
+    if existing.key && engine != BeatEngine::TrackBrainNano {
         payload.keys.clear();
         payload.key = None;
     }

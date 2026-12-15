@@ -664,6 +664,23 @@ impl Dispatcher {
                     .context("Track not found")?;
                 let track_info = backend.track_info(track)?;
                 let analysis = backend.analysis(track)?;
+                let tb_summary = analysis.track_brain.as_ref().map(|tb| {
+                    json!({
+                        "energy_1_10": tb.energy_1_10,
+                        "vibes": tb.vibes,
+                        "vibe_chips": tb.vibes.chips(),
+                        "primary_camelot": tb.primary_camelot,
+                        "second_key": tb.second_key,
+                        "second_camelot": tb.second_camelot,
+                        "a4_tuning_hz": tb.a4_tuning_hz,
+                        "cents_offset": tb.cents_offset,
+                        "automix_in_sec": tb.automix_in_sec,
+                        "automix_out_sec": tb.automix_out_sec,
+                        "vocal_pct": tb.vocal_pct,
+                        "kick_pct": tb.kick_pct,
+                        "magic_cues": tb.magic_cues,
+                    })
+                });
                 json!({
                     "track": track_json(&metadata),
                     "track_info": track_info,
@@ -676,6 +693,7 @@ impl Dispatcher {
                         "phrases": analysis.phrases,
                         "cues": analysis.cues,
                         "beat_count": analysis.beats.len(),
+                        "track_brain": tb_summary,
                     },
                 })
             }
@@ -828,6 +846,10 @@ impl Dispatcher {
                             "artist": track.artist,
                             "bpm": track.bpm,
                             "key": track.key,
+                            "second_camelot": track.second_camelot,
+                            "energy_1_10": track.energy_1_10,
+                            "vibe_chips": track.vibes.map(|v| v.chips()),
+                            "vocal_pct": track.vocal_pct,
                             "loudness": track.loudness,
                             "analysis_available": track.analysis_available,
                             "cue_count": track.cue_count,

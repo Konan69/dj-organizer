@@ -1,4 +1,4 @@
-use crate::analysis::{Loudness, Source, merged_field, winning_source};
+use crate::analysis::{Loudness, Source, VibeAxes, blob_to_f32, merged_field, winning_source};
 use crate::model::{PlaylistId, PlaylistKind, TrackId};
 use crate::store::Store;
 use anyhow::Result;
@@ -20,6 +20,15 @@ pub struct TrackFacts {
     pub beat_source: Option<Source>,
     pub analysis_available: Option<bool>,
     pub cue_count: Option<usize>,
+    pub energy_1_10: Option<f32>,
+    pub vibes: Option<VibeAxes>,
+    pub second_camelot: Option<String>,
+    pub a4_cents: Option<i32>,
+    pub vocal_pct: Option<f32>,
+    pub automix_in: Option<f64>,
+    pub automix_out: Option<f64>,
+    match_out: Vec<f32>,
+    match_in: Vec<f32>,
     hash: Option<String>,
 }
 
@@ -70,6 +79,13 @@ impl SuggestionModel {
             winning_source("beats", "?1", ""),
             winning_source("cues", "?1", ""),
         ))?;
+        let mut tb_stmt = store.conn.prepare(&format!(
+            "SELECT energy_1_10, vibes_json, second_camelot, cents_offset, vocal_pct,
+                    automix_in, automix_out, match_out, match_in
+             FROM track_brain_v3
+             WHERE track_id=?1 AND source={}",
+            winning_source("track_brain_v3", "?1", ""),
+        ))?;
         let mut model = Self::default();
         for track in tracks {
             let (source_id, bpm, key, lufs, peak_db, beat_source, analysis, cues): (
@@ -93,10 +109,52 @@ impl SuggestionModel {
                     r.get(7)?,
                 ))
             })?;
+            let tb = tb_stmt
+                .query_row([track.id], |r| {
+                    let vibes_json: String = r.get(1)?;
+                    let mo: Vec<u8> = r.get(7)?;
+                    let mi: Vec<u8> = r.get(8)?;
+                    Ok((
+                        r.get::<_, f32>(0)?,
+                        serde_json::from_str::<VibeAxes>(&vibes_json).ok(),
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i32>(3)?,
+                        r.get::<_, f32>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, f64>(6)?,
+                        blob_to_f32(&mo),
+                        blob_to_f32(&mi),
+                    ))
+                })
+                .ok();
             let loudness = (lufs.is_some() || peak_db.is_some()).then_some(Loudness {
                 integrated_lufs: lufs,
                 peak_db,
             });
+            let (
+                energy_1_10,
+                vibes,
+                second_camelot,
+                a4_cents,
+                vocal_pct,
+                automix_in,
+                automix_out,
+                match_out,
+                match_in,
+            ) = match tb {
+                Some((e, v, sc, c, vp, ai, ao, mo, mi)) => (
+                    Some(e),
+                    v,
+                    sc,
+                    Some(c),
+                    Some(vp),
+                    Some(ai),
+                    Some(ao),
+                    mo,
+                    mi,
+                ),
+                None => (None, None, None, None, None, None, None, Vec::new(), Vec::new()),
+            };
             model.tracks.push(TrackFacts {
                 track_id: track.id,
                 source_id,
@@ -110,6 +168,15 @@ impl SuggestionModel {
                 beat_source,
                 analysis_available: Some(analysis),
                 cue_count: Some(cues),
+                energy_1_10,
+                vibes,
+                second_camelot,
+                a4_cents,
+                vocal_pct,
+                automix_in,
+                automix_out,
+                match_out,
+                match_in,
                 hash: track.content_hash,
             });
         }
@@ -314,6 +381,22 @@ fn score(
     }
     if let Some(distance) = keys.and_then(|(left, right)| key_relationship_distance(left, right)) {
         score += (8.0 - distance * 3.0).max(0.0) * key_weight;
+    }
+    // TrackBrain-Nano asymmetric Outro->Intro sonic Match embedding boost!
+    if !seed.match_out.is_empty() && seed.match_out.len() == track.match_in.len() {
+        let dot: f32 = seed
+            .match_out
+            .iter()
+            .zip(&track.match_in)
+            .map(|(a, b)| a * b)
+            .sum();
+        score += f64::from((dot.clamp(-0.2, 0.8) + 0.2) * 14.0);
+    }
+    if let (Some(e1), Some(e2)) = (seed.energy_1_10, track.energy_1_10) {
+        let delta = e2 - e1;
+        if (-1.5..=2.0).contains(&delta) {
+            score += 3.0;
+        }
     }
     if playlist {
         score += 2.0;

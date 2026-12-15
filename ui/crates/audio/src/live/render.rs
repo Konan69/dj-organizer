@@ -61,7 +61,7 @@ impl LiveMixer {
             for (i, render) in self.decks.iter_mut().enumerate() {
                 let deck = &mix.decks[i];
                 let params = &deck_mix[i];
-                let dry = render.next(&controls.decks[i].pcm, params);
+                let dry = render.next(&controls.decks[i], params);
                 let send = if mix.decks[i].echo_send {
                     1.0
                 } else if controls.beat_fx {
@@ -103,6 +103,8 @@ impl LiveMixer {
 
 struct DeckMix {
     eq: [f32; 3],
+    stem_mix: Option<[f32; 4]>,
+    key_shift_semitones: f32,
     trim: f32,
     fader: f32,
     filter: Option<(f32, bool)>,
@@ -191,9 +193,21 @@ impl RenderDeck {
             let coeff = 1.0 - (-std::f32::consts::TAU * hz / DEFAULT_SAMPLE_RATE as f32).exp();
             Some((coeff, high_pass))
         };
-        let stretch = deck.sync_enabled
+        let key_shift_semitones = deck.key_shift_semitones.clamp(-6.0, 6.0);
+        let stretch = (deck.sync_enabled
             && (0.25..=4.0).contains(&deck.rate)
-            && (deck.rate - 1.0).abs() >= 1e-4;
+            && (deck.rate - 1.0).abs() >= 1e-4)
+            || key_shift_semitones.abs() >= 0.05;
+        let stem_gains = std::array::from_fn(|s| {
+            if deck.stem_mutes[s] {
+                0.0
+            } else {
+                deck.stem_gains[s]
+            }
+        });
+        let stem_mix = (control.stems.is_some()
+            && stem_gains.iter().any(|&g| (g - 1.0).abs() > 1e-3))
+        .then_some(stem_gains);
         let mut frame = self.progress.frame;
         if let Some(range) = loop_frames
             && self.progress.playing
@@ -206,8 +220,14 @@ impl RenderDeck {
             self.stretch.settings = stretch_settings;
             self.stretch.ready = false;
         }
+        if (self.stretch.transpose - key_shift_semitones).abs() >= 1e-3 {
+            self.stretch.transpose = key_shift_semitones;
+            self.stretch.engine.set_transpose_semitones(key_shift_semitones);
+        }
         DeckMix {
             eq,
+            stem_mix,
+            key_shift_semitones,
             trim: deck.trim * 2.0 * control.gain,
             fader: deck.fader * cross,
             filter,
@@ -218,15 +238,16 @@ impl RenderDeck {
         }
     }
 
-    fn next(&mut self, pcm: &[[f32; 2]], params: &DeckMix) -> [f32; 2] {
+    fn next(&mut self, control: &DeckControl, params: &DeckMix) -> [f32; 2] {
+        let pcm = &control.pcm;
         let mut dry = [0.0; 2];
         if self.progress.playing && !params.held {
             let frame = self.progress.frame;
             if frame < pcm.len() as f64 {
                 dry = if params.stretch {
-                    self.stretch.sample(pcm, frame, params)
+                    self.stretch.sample(control, frame, params)
                 } else {
-                    sample(pcm, frame, params.loop_frames)
+                    sample_deck(control, frame, params.loop_frames, params.stem_mix)
                 };
             }
             let next = frame + params.rate;
@@ -241,7 +262,7 @@ impl RenderDeck {
             };
         }
         if let Some((cursor, end)) = self.shot {
-            let shot = sample(pcm, cursor, None);
+            let shot = sample_deck(control, cursor, None, params.stem_mix);
             for ch in 0..2 {
                 dry[ch] += shot[ch];
             }
@@ -285,10 +306,32 @@ fn sample(pcm: &[[f32; 2]], frame: f64, range: Option<(f64, f64)>) -> [f32; 2] {
     std::array::from_fn(|ch| first[ch] + fraction * (second[ch] - first[ch]))
 }
 
+fn sample_deck(
+    control: &DeckControl,
+    frame: f64,
+    range: Option<(f64, f64)>,
+    stem_mix: Option<[f32; 4]>,
+) -> [f32; 2] {
+    if let (Some(gains), Some(stems)) = (stem_mix, control.stems.as_deref()) {
+        let mut out = [0.0_f32; 2];
+        for (s, &g) in gains.iter().enumerate() {
+            if g > 1e-4 {
+                let v = sample(&stems[s], frame, range);
+                out[0] += v[0] * g;
+                out[1] += v[1] * g;
+            }
+        }
+        out
+    } else {
+        sample(&control.pcm, frame, range)
+    }
+}
+
 const BLOCK: usize = 128;
 
 struct LiveStretch {
     engine: Stretch,
+    transpose: f32,
     settings: Option<Option<(f64, f64)>>,
     ready: bool,
     priming: Vec<f32>,
@@ -305,6 +348,7 @@ impl LiveStretch {
         let (input_latency, _) = engine.latency();
         Self {
             engine,
+            transpose: 0.0,
             settings: None,
             ready: false,
             priming: vec![0.0; input_latency * 2],
@@ -316,39 +360,50 @@ impl LiveStretch {
         }
     }
 
-    fn sample(&mut self, pcm: &[[f32; 2]], frame: f64, params: &DeckMix) -> [f32; 2] {
+    fn sample(&mut self, control: &DeckControl, frame: f64, params: &DeckMix) -> [f32; 2] {
         if !self.ready {
             self.engine.reset();
+            self.engine.set_transpose_semitones(params.key_shift_semitones);
             self.cursor = BLOCK;
             self.source = frame;
             self.fraction = 0.0;
             for output in self.priming.chunks_exact_mut(2) {
-                output.copy_from_slice(&sample(pcm, self.source, params.loop_frames));
+                output.copy_from_slice(&sample_deck(
+                    control,
+                    self.source,
+                    params.loop_frames,
+                    params.stem_mix,
+                ));
                 self.source = Self::advance(self.source, params.loop_frames);
             }
             self.engine.prime_at_rate(&self.priming, params.rate);
             let (_, mut latency) = self.engine.latency();
             while latency != 0 {
-                self.refill(pcm, params);
+                self.refill(control, params);
                 self.cursor = latency.min(BLOCK);
                 latency -= self.cursor;
             }
             self.ready = true;
         }
         if self.cursor == BLOCK {
-            self.refill(pcm, params);
+            self.refill(control, params);
         }
         let offset = self.cursor * 2;
         self.cursor += 1;
         [self.output[offset], self.output[offset + 1]]
     }
 
-    fn refill(&mut self, pcm: &[[f32; 2]], params: &DeckMix) {
+    fn refill(&mut self, control: &DeckControl, params: &DeckMix) {
         let frames = BLOCK as f64 * params.rate + self.fraction;
         self.fraction = frames.fract();
         let input = &mut self.input[..frames as usize * 2];
         for output in input.chunks_exact_mut(2) {
-            output.copy_from_slice(&sample(pcm, self.source, params.loop_frames));
+            output.copy_from_slice(&sample_deck(
+                control,
+                self.source,
+                params.loop_frames,
+                params.stem_mix,
+            ));
             self.source = Self::advance(self.source, params.loop_frames);
         }
         self.engine.process(input, &mut self.output);

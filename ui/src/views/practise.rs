@@ -133,12 +133,18 @@ pub(crate) fn phrase_palette(label: &str) -> (Color, Color) {
     let dark = srgb_color(0x0b, 0x0b, 0x0e);
     let light = srgb_color(0xf3, 0xf5, 0xfa);
     match first.as_str() {
-        "intro" | "in" => (srgb_color(0xe8, 0x6a, 0x42), dark),
+        "intro" | "in" => (srgb_color(0x3b, 0x9b, 0xe8), dark),
         "verse" | "verse1" | "verse2" | "v1" | "v2" => (srgb_color(0x3b, 0x7b, 0xe8), light),
-        "up" | "build" | "buildup" => (srgb_color(0x9b, 0x59, 0xe8), light),
-        "chorus" | "drop" => (srgb_color(0x2c, 0xc7, 0x7a), dark),
-        "bridge" | "breakdown" | "down" => (srgb_color(0xd6, 0xc8, 0x3a), dark),
+        "pre-chorus" | "prechorus" => (srgb_color(0xc8, 0x6b, 0xe8), light),
+        "up" | "build" | "buildup" => (srgb_color(0xf2, 0xa2, 0x38), dark),
+        "chorus" | "drop" => (srgb_color(0xff, 0x4b, 0x5c), light),
+        "post-chorus" | "postchorus" => (srgb_color(0xe8, 0x6a, 0x42), dark),
+        "groove" => (srgb_color(0x2c, 0xc7, 0x7a), dark),
+        "bridge" | "breakdown" | "down" => (srgb_color(0x9b, 0x59, 0xe8), light),
+        "break" => (srgb_color(0xd6, 0xc8, 0x3a), dark),
+        "instrumental" | "inst" => (srgb_color(0x28, 0xb8, 0xc2), dark),
         "outro" | "out" => (srgb_color(0x5a, 0x64, 0x75), light),
+        "trim" => (srgb_color(0x38, 0x3c, 0x48), light),
         _ => (srgb_color(0x3b, 0x7b, 0xe8), light),
     }
 }
@@ -208,6 +214,7 @@ pub(crate) struct PractiseState {
     run: Option<sequence::Run>,
     review_take: Option<i64>,
     deck_tracks: [Option<Id>; 2],
+    stems_loading: [bool; 2],
     deck_analyses: HashMap<Id, Arc<Analysis>>,
     loading_analyses: HashSet<Id>,
     live_state_shared: Arc<Mutex<Value>>,
@@ -253,6 +260,7 @@ impl Default for PractiseState {
             run: None,
             review_take: None,
             deck_tracks: [None, None],
+            stems_loading: [false, false],
             deck_analyses: HashMap::new(),
             loading_analyses: HashSet::new(),
             live_state_shared: Arc::new(Mutex::new(initial_json)),
@@ -320,6 +328,10 @@ fn deck_json(num: u8, d: &LiveDeckSnapshot, fallback_track: Option<Id>) -> Value
         "headphone_cue": d.headphone_cue,
         "echo_send": d.echo_send,
         "eq_kills": d.eq_kills,
+        "stems_ready": d.stems_ready,
+        "stem_gains": d.stem_gains,
+        "stem_mutes": d.stem_mutes,
+        "key_shift_semitones": d.key_shift_semitones,
         "hot_cues": d.hot_cues,
     })
 }
@@ -563,6 +575,7 @@ fn load_deck(s: &mut State, deck: Deck, track_id: Id, cue_sec: Option<f64>) -> b
     s.practise.run = None;
     s.practise.review_take = None;
     s.practise.deck_tracks[deck.index()] = Some(track_id);
+    s.practise.stems_loading[deck.index()] = false;
     let i = deck.index();
     let pcm = ensure_engine(s).deck_pcm(deck);
     if s.practise.deck_tracks[1-i] == Some(track_id) {
@@ -1338,6 +1351,15 @@ fn zoomed_wave_lane(
                 shape = shape.rect([x,0.,1.5,plot_h],color)
                     .fill([[x,0.],[x+9.,0.],[x,9.]],color);
             }
+            if let Some(tb) = &a.track_brain {
+                for mc in tb.magic_cues.iter().filter(|c| (view_start..view_end).contains(&c.time_sec)) {
+                    let x = to_x(mc.time_sec);
+                    let col = srgb_color(0x38, 0xd9, 0xa9);
+                    shape = shape
+                        .rect([x, plot_h - 10.0, 1.5, 10.0], col.alpha(0.85))
+                        .fill([[x, plot_h], [x + 6.0, plot_h], [x, plot_h - 6.0]], col);
+                }
+            }
         }
         let px = w * 0.5;
         shape = shape.rect([px - 2.5, 0.0, 5.0, h], Color::BLACK.alpha(0.75))
@@ -1387,6 +1409,16 @@ pub(crate) fn overview_wave(
                 let x = (cue.time / a.duration) as f32 * w;
                 shape = shape.fill([[x, 0.0], [x+6.0, 0.0], [x, 6.0]], rb_ink())
                     .rect([x, 0.0, 1.0, h], rb_ink().alpha(0.65));
+            }
+            if let Some(tb) = &a.track_brain {
+                if tb.automix_in_sec > 0.0 && tb.automix_in_sec < a.duration {
+                    let x = (tb.automix_in_sec / a.duration) as f32 * w;
+                    shape = shape.rect([x, 0.0, 1.5, h], rb_green().alpha(0.75));
+                }
+                if tb.automix_out_sec > tb.automix_in_sec && tb.automix_out_sec < a.duration {
+                    let x = (tb.automix_out_sec / a.duration) as f32 * w;
+                    shape = shape.rect([x, 0.0, 1.5, h], rb_red().alpha(0.75));
+                }
             }
         }
         let px = (w * played_frac.clamp(0.0, 1.0)).clamp(1.0, w - 1.0);
@@ -1543,11 +1575,51 @@ fn pad_button(
     )
 }
 
+fn request_deck_stems(s: &mut State, deck: Deck, track_id: Id) {
+    let idx = deck.index();
+    if s.practise.stems_loading[idx] {
+        return;
+    }
+    s.practise.stems_loading[idx] = true;
+    s.request(
+        move |backend| {
+            let path = backend
+                .audio_path(track_id)
+                .ok_or_else(|| anyhow::anyhow!("Audio file unavailable"))?;
+            let models_dir = backend.models_dir();
+            analyze::stems::separate_file(&path, &models_dir, 0.25)
+        },
+        move |s, result| {
+            s.practise.stems_loading[idx] = false;
+            match result {
+                Ok(stems) => {
+                    ensure_engine(s).set_deck_stems(
+                        deck,
+                        track_id,
+                        stems.sample_rate,
+                        [stems.bass, stems.drums, stems.harmonic, stems.vocals],
+                    );
+                    publish_live_state(s);
+                }
+                Err(err) => {
+                    s.notice = Some(format!("Neural Mix unavailable: {err}"));
+                }
+            }
+        },
+    );
+}
+
 fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
     let idx = deck.index();
     let track_id = snap.track_id.or(s.practise.deck_tracks[idx]);
+    let other_id = s.practise.deck_tracks[1 - idx];
     let (title, artist, fact_bpm, fact_key, fact_dur) = track_meta(s, track_id);
+    let other_key = other_id.and_then(|id| s.facts.get(&id)?.key.clone());
     let analysis = track_id.and_then(|id| s.practise.deck_analyses.get(&id).cloned());
+    let tb_meta = analysis.as_ref().and_then(|a| a.track_brain.as_ref());
+    let energy_val = tb_meta
+        .map(|m| m.energy_1_10)
+        .or_else(|| track_id.and_then(|id| s.facts.get(&id)?.energy_1_10));
     let overview = track_id.and_then(|id| s.overviews.get(&id).cloned());
     let bpm = fact_bpm.unwrap_or(snap.bpm);
     let effective_bpm = bpm * snap.rate;
@@ -1560,7 +1632,99 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
     let remaining = (duration - elapsed).max(0.0);
     let key_str = fact_key.as_deref().unwrap_or("--");
     let tint = if idx == 0 { srgb_color(93, 190, 255) } else { srgb_color(255, 133, 98) };
-    let header = row().h(70.0).px(14.0).gap(12.0).center_y().fill(rb_hdr())
+
+    // 0-ms-overhead 160 ms Vocal & Kick live indicators from pre-analyzed TrackBrain curves!
+    let frame_6hz = (elapsed * 6.25).floor().max(0.0) as usize;
+    let vocal_now = tb_meta
+        .and_then(|m| m.vocal_curve_6hz.get(frame_6hz).copied())
+        .unwrap_or(0);
+    let kick_now = tb_meta
+        .and_then(|m| m.kick_curve_6hz.get(frame_6hz).copied())
+        .unwrap_or(0);
+    let has_6hz = tb_meta.is_some_and(|m| !m.vocal_curve_6hz.is_empty());
+
+    // 1-click Key Match shift to match the opposite deck harmonically!
+    let suggested_shift = other_key
+        .as_deref()
+        .zip(fact_key.as_deref())
+        .and_then(|(other, mine)| backend::analysis::camelot_key_shift(other, mine));
+    let shift_active = snap.key_shift_semitones.abs() >= 0.05;
+    let key_match_label = if shift_active {
+        format!("Key {:+.0}st", snap.key_shift_semitones)
+    } else if let Some(sh @ (1 | -1 | 2 | -2)) = suggested_shift {
+        format!("Key {sh:+}st")
+    } else {
+        "Key Match".into()
+    };
+
+    let mut sub_row = row()
+        .center_y()
+        .gap(6.0)
+        .child(key_badge(Some(key_str), true));
+    if let Some(e) = energy_val {
+        sub_row = sub_row.child(
+            el().h(18.0)
+                .px(5.0)
+                .center()
+                .radius(4.0)
+                .fill(crate::kit::energy_color(e).alpha(0.16))
+                .child(
+                    text(format!("E{e:.1}"))
+                        .font(TextStyle::new(10.5, 700.0).features("'tnum' 1"))
+                        .color(crate::kit::energy_color(e)),
+                ),
+        );
+    }
+    if has_6hz {
+        let voc_on = vocal_now >= 64;
+        let kick_on = kick_now >= 76;
+        sub_row = sub_row
+            .child(
+                el().h(17.0)
+                    .px(5.0)
+                    .center()
+                    .radius(3.0)
+                    .fill(if voc_on {
+                        srgb_color(0xd8, 0x45, 0xc8).alpha(0.28)
+                    } else {
+                        rb_well()
+                    })
+                    .child(
+                        text("VOC")
+                            .font(TextStyle::new(9.0, 750.0))
+                            .color(if voc_on {
+                                srgb_color(0xff, 0x85, 0xf2)
+                            } else {
+                                rb_dim()
+                            }),
+                    ),
+            )
+            .child(
+                el().h(17.0)
+                    .px(5.0)
+                    .center()
+                    .radius(3.0)
+                    .fill(if kick_on {
+                        rb_blue().alpha(0.28)
+                    } else {
+                        rb_well()
+                    })
+                    .child(
+                        text("KICK")
+                            .font(TextStyle::new(9.0, 750.0))
+                            .color(if kick_on { rb_blue() } else { rb_dim() }),
+                    ),
+            );
+    }
+    sub_row = sub_row.child(
+        text(artist)
+            .font(TextStyle::new(12.0, 500.0))
+            .color(rb_sec())
+            .truncate()
+            .shrink(),
+    );
+
+    let header = row().h(70.0).px(14.0).gap(10.0).center_y().fill(rb_hdr())
         .child(text(deck.number().to_string()).font(TextStyle::new(24.0, 700.0)).color(tint))
         .child(match track_id {
             Some(id) => cover(s, id, 44.0),
@@ -1568,9 +1732,7 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
         })
         .child(col().grow(1.0).min_w(0.0).gap(3.0)
             .child(text(title).font(TextStyle::new(16.0, 700.0)).color(rb_ink()).truncate())
-            .child(row().center_y().gap(8.0)
-                .child(key_badge(Some(key_str), true))
-                .child(text(artist).font(TextStyle::new(12.0, 500.0)).color(rb_sec()).truncate().shrink())))
+            .child(sub_row))
         .child(col().gap(2.0)
             .child(text(format_deck_time(remaining, true)).font(TextStyle::new(17.0, 650.0).features("'tnum' 1")).color(rb_ink()))
             .child(text(format_deck_time(elapsed, false)).font(TextStyle::new(12.0, 550.0).features("'tnum' 1")).color(rb_sec())))
@@ -1578,6 +1740,46 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             .child(text(if effective_bpm > 0.0 { format!("{effective_bpm:.2}") } else { "—".into() })
                 .font(TextStyle::new(22.0, 700.0).features("'tnum' 1")).color(tint))
             .child(text(format!("BPM  {:+.1}%", snap.pitch_percent)).font(TextStyle::new(10.0, 600.0)).color(rb_sec())))
+        .child(clickable(
+            el().h(28.0)
+                .px(8.0)
+                .center()
+                .radius(4.0)
+                .fill(if shift_active {
+                    rb_green().alpha(0.24)
+                } else {
+                    rb_ctrl()
+                })
+                .border(
+                    1.0,
+                    if shift_active {
+                        rb_green().alpha(0.75)
+                    } else {
+                        rb_line()
+                    },
+                )
+                .child(
+                    text(key_match_label)
+                        .font(TextStyle::new(10.5, 650.0))
+                        .color(if shift_active { rb_green() } else { rb_sec() }),
+                ),
+            format!("Key Match deck {}", deck.number()),
+            format!("deck-{}-keymatch", deck.number()),
+            move |s| {
+                let cur = current_snapshot(s).decks[idx].key_shift_semitones;
+                let next = if cur.abs() >= 0.05 {
+                    0.0
+                } else {
+                    f32::from(suggested_shift.unwrap_or(0))
+                };
+                if next == 0.0 && cur.abs() < 0.05 && suggested_shift.is_none() {
+                    s.notice = Some("Load tracks with detected keys on both decks for Key Match.".into());
+                    return;
+                }
+                ensure_engine(s).set_key_shift(deck, next);
+                publish_live_state(s);
+            },
+        ))
         .child(clickable(el().h(28.0).px(8.0).center().radius(4.0).fill(rb_ctrl())
             .child(text(if snap.is_master { "Master" } else { "Tempo sync" }).font(TextStyle::new(11.0, 650.0))
                 .color(if snap.sync_enabled { tint } else if snap.is_master { rb_amber() } else { rb_sec() })),
@@ -1676,12 +1878,77 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             format!("{} deck {}", if snap.playing { "Pause" } else { "Play" }, deck.number()), format!("deck-{}-play", deck.number()), move |s| {
                 apply_control(s, Flx4Event::PlayPause { deck, pressed: true });
             }));
+    // Live 4-Stem Neural Mix strip (`VOC / DRM / BAS / HRM` — studio distilled ONNX!)
+    let mut stems_strip = row().h(28.0).center_y().gap(5.0);
+    if snap.stems_ready {
+        stems_strip = stems_strip.child(
+            text("STEMS")
+                .font(TextStyle::new(9.5, 700.0))
+                .color(rb_dim()),
+        );
+        // Display order: Vocals(3), Drums(1), Bass(0), Harmonic(2)
+        let stem_specs = [
+            (3usize, "VOC", srgb_color(0xd8, 0x45, 0xc8)),
+            (1usize, "DRM", srgb_color(0xf2, 0xa2, 0x38)),
+            (0usize, "BAS", srgb_color(0xe0, 0x4a, 0x5c)),
+            (2usize, "HRM", srgb_color(0x2b, 0x9c, 0xd8)),
+        ];
+        for (stem_idx, label, accent_col) in stem_specs {
+            let muted = snap.stem_mutes[stem_idx];
+            stems_strip = stems_strip.child(clickable(
+                el().h(24.0)
+                    .px(7.0)
+                    .center()
+                    .radius(3.0)
+                    .fill(if muted { rb_well() } else { accent_col.alpha(0.24) })
+                    .border(
+                        1.0,
+                        if muted {
+                            rb_line()
+                        } else {
+                            accent_col.alpha(0.75)
+                        },
+                    )
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(9.5, 700.0))
+                            .color(if muted { rb_dim() } else { rb_ink() }),
+                    ),
+                format!("Toggle {label} stem"),
+                format!("deck-{}-stem-{stem_idx}", deck.number()),
+                move |s| {
+                    ensure_engine(s).toggle_stem_mute(deck, stem_idx);
+                    publish_live_state(s);
+                },
+            ));
+        }
+    } else if let Some(tid) = track_id {
+        let loading = s.practise.stems_loading[idx];
+        stems_strip = stems_strip.child(clickable(
+            el().h(24.0)
+                .px(9.0)
+                .center()
+                .radius(3.0)
+                .fill(if loading { rb_blue().alpha(0.22) } else { rb_ctrl() })
+                .border(1.0, if loading { rb_blue().alpha(0.6) } else { rb_line() })
+                .child(
+                    text(if loading { "Separating…" } else { "Neural Mix" })
+                        .font(TextStyle::new(10.0, 650.0))
+                        .color(if loading { rb_blue() } else { rb_sec() }),
+                ),
+            "Separate 4-stem Neural Mix",
+            format!("deck-{}-stems-load", deck.number()),
+            move |s| request_deck_stems(s, deck, tid),
+        ));
+    }
+
     let peak = snap.peak_level.clamp(0.0, 1.0);
-    panel = panel.child(row().center_y().px(12.0).h(42.0).gap(12.0)
+    panel = panel.child(row().center_y().px(12.0).h(42.0).gap(10.0)
         .child(tp_col)
         .child(el().grow(1.0).min_w(0.0).h(4.0).fill(rb_well())
             .child(canvas_with(move |[w,h],_| Shape::new().view_box(w,h)
                 .rect([0.0,0.0,w*peak,h], if peak >= 0.98 { rb_red() } else { tint })).w_full().h_full()))
+        .child(stems_strip)
         .child(cuts));
     if !s.practise.show_controls {
         return panel;

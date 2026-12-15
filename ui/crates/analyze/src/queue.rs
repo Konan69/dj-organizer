@@ -199,6 +199,20 @@ impl AnalysisQueue {
         Ok(count)
     }
 
+    pub fn enqueue_missing_track_brain(&self) -> anyhow::Result<usize> {
+        let missing = self.backend.tracks_missing_track_brain()?;
+        let (mutex, ready) = &*self.shared;
+        let mut state = mutex.lock().unwrap();
+        let count = missing
+            .into_iter()
+            .filter(|&track| state.enqueue(track, Priority::Background, JobKind::Full))
+            .count();
+        if count > 0 {
+            ready.notify_one();
+        }
+        Ok(count)
+    }
+
     pub fn cancel(&self, track: TrackId) {
         let mut state = self.shared.0.lock().unwrap();
         if state.pending.remove(&track).is_some() {

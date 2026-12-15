@@ -947,12 +947,36 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
     let meta_row = row()
         .center_y()
         .gap(10.0)
+        .children(
+            facts
+                .and_then(|f| f.energy_1_10)
+                .map(|e| kit::energy_meter(Some(e), false)),
+        )
         .child(
             text(format!("{} BPM", keys::bpm(facts.and_then(|f| f.bpm))))
                 .font(TextStyle::new(14.0, 650.0).features("'tnum' 1"))
                 .color(INK),
         )
-        .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), false));
+        .child(kit::key_badge(facts.and_then(|f| f.key.as_deref()), false))
+        .children(
+            facts
+                .and_then(|f| f.second_camelot.as_deref())
+                .map(|alt| {
+                    text(format!("/ {alt}"))
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(SECONDARY)
+                }),
+        )
+        .children(
+            facts
+                .and_then(|f| f.a4_cents)
+                .filter(|&c| c.abs() >= 10)
+                .map(|c| {
+                    text(format!("{c:+}¢"))
+                        .font(TextStyle::new(11.5, 600.0).features("'tnum' 1"))
+                        .color(crate::WARN)
+                }),
+        );
 
     if !idle {
         top_bar = top_bar.child(el().grow(1.0)).child(meta_row);
@@ -962,6 +986,29 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
     if rune::text::measure(title, &[], title_font, None).0 > stage_width - 2.0 * inset {
         title_font = TextStyle::new((stage_width * 0.034).clamp(24.0, 42.0), 700.0).tracking(-0.6);
     }
+    let vibe_strip = facts.and_then(|f| f.vibes).and_then(|v| {
+        let chips = v.chips();
+        if chips.is_empty() {
+            return None;
+        }
+        let mut r = row().center_y().gap(6.0).flex_wrap().mt(2.0);
+        for label in chips {
+            r = r.child(
+                el().h(22.0)
+                    .px(8.0)
+                    .center()
+                    .radius(100.0)
+                    .fill(Color::WHITE.alpha(0.08))
+                    .border(1.0, Color::WHITE.alpha(0.14))
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(11.5, 550.0))
+                            .color(SECONDARY),
+                    ),
+            );
+        }
+        Some(r)
+    });
     let hero = col().w_full().gap(6.0)
         .child(text(title).font(title_font).color(INK).w_full().wrap_anywhere().max_lines(4))
         .child(row().center_y().gap(16.0)
@@ -969,7 +1016,8 @@ pub fn expanded_view(s: &State, k: &Kit, (width, height): (f32, f32), motion: bo
                 t.artist.as_deref().filter(|a| !a.is_empty()).unwrap_or(&t.folder)
             })).font(TextStyle::new(17.0, 550.0)).color(INK.alpha(0.85))
                 .grow(1.0).min_w(0.0).wrap_anywhere().max_lines(2))
-            .children(current_id.map(|_| header_actions)));
+            .children(current_id.map(|_| header_actions)))
+        .children(vibe_strip);
 
     let wave_width = (stage_width - 2.0 * inset).max(0.0);
     let big_rgb = analysis

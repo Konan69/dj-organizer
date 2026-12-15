@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use rune::{Align, Color, El, Key, ScrollSpec, TextStyle, col, el, oklch, row, text};
+use rune::{Align, Color, El, Key, LineCap, ScrollSpec, TextStyle, col, el, oklch, row, text};
 use rune_kit::{Select, SelectAppearance, Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle, TextArea, TextInput};
 
-use crate::kit::{Tone, chip, cover, icon, key_badge};
+use crate::kit::{Tone, chip, cover, energy_color, energy_meter, icon, key_badge};
 use crate::{
     ACCENT, BG, CONTROL, INK, MUTED, RAISED, SECONDARY, SURFACE, State, WARN, keys, player,
 };
@@ -288,6 +288,9 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     }
     if !draft.track_ids.is_empty() || !draft.sequences.is_empty() {
+        if let Some(arc) = energy_arc(s, k, draft) {
+            order = order.child(arc.ml(12.0));
+        }
         if timeline.clips.len() == draft.track_ids.len() {
             order = order.child(flow(s, k, &timeline).ml(12.0));
         }
@@ -319,6 +322,84 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .child(main)
         .child(panel(s, k, draft, scrollbar))
+}
+
+/// DaJent-style Set Energy Arc showing 1-10 dancefloor progression across the set.
+fn energy_arc(s: &State, k: &Kit, draft: &Draft) -> Option<El> {
+    let points: Vec<(usize, Option<f32>)> = draft
+        .track_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (i, s.facts.get(id).and_then(|f| f.energy_1_10)))
+        .collect();
+    let known: Vec<f32> = points.iter().filter_map(|(_, e)| *e).collect();
+    if known.is_empty() {
+        return None;
+    }
+    let avg = known.iter().sum::<f32>() / known.len() as f32;
+    let peak = known.iter().copied().fold(0.0_f32, f32::max);
+    let low = known.iter().copied().fold(10.0_f32, f32::min);
+    let summary = format!("Range {low:.1}–{peak:.1} · Avg {avg:.1} / 10");
+
+    let chart = rune::canvas_with(move |[w, h], _| {
+        let mut shape = rune::Shape::new().view_box(w, h);
+        if w <= 8.0 || h <= 8.0 || points.is_empty() {
+            return shape;
+        }
+        // Subtle 3 / 6 / 9 horizontal guide lines
+        for level in [3.0_f32, 6.0, 9.0] {
+            let y = h - 6.0 - ((level - 1.0) / 9.0) * (h - 14.0);
+            shape = shape.rect([0.0, y, w, 1.0], Color::WHITE.alpha(0.06));
+        }
+        let n = points.len();
+        let slot_w = w / n as f32;
+        let bar_w = (slot_w * 0.56).clamp(6.0, 32.0);
+        let mut prev_pt: Option<[f32; 2]> = None;
+        for (idx, energy) in &points {
+            let cx = (*idx as f32 + 0.5) * slot_w;
+            if let Some(e) = energy {
+                let norm = ((*e - 1.0) / 9.0).clamp(0.05, 1.0);
+                let bh = norm * (h - 14.0);
+                let top = h - 6.0 - bh;
+                let col = energy_color(*e);
+                shape = shape.rect([cx - bar_w * 0.5, top, bar_w, bh], col.alpha(0.24));
+                let pt = [cx, top];
+                if let Some(prev) = prev_pt {
+                    shape = shape.line(prev, pt, 2.0, LineCap::Round, col.alpha(0.85));
+                }
+                shape = shape.rect([cx - 3.0, top - 3.0, 6.0, 6.0], col);
+                prev_pt = Some(pt);
+            } else {
+                prev_pt = None;
+            }
+        }
+        shape
+    })
+    .w_full()
+    .h(58.0);
+
+    Some(
+        col()
+            .key("set-energy-arc")
+            .gap(6.0)
+            .mb(16.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(8.0)
+            .fill(SURFACE)
+            .border(1.0, LINE)
+            .child(
+                row()
+                    .center_y()
+                    .justify_between()
+                    .child(heading("Energy arc"))
+                    .child(
+                        small(k, summary)
+                            .font(TextStyle::new(12.0, 500.0).features("'tnum' 1")),
+                    ),
+            )
+            .child(chart),
+    )
 }
 
 fn flow(s: &State, k: &Kit, timeline: &Timeline) -> El {
@@ -664,6 +745,10 @@ fn track_row(s: &State, k: &Kit, draft: &Draft, index: usize, id: Id) -> El {
                 .border(1.0, LINE),
         })
         .child(labels)
+        .child(el().w(84.0).center().child(energy_meter(
+            s.facts.get(&id).and_then(|f| f.energy_1_10),
+            true,
+        )))
         .child(el().w(44.0).center().child(key_badge(
             s.facts.get(&id).and_then(|f| f.key.as_deref()),
             false,
@@ -722,10 +807,45 @@ fn connector(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id, handoff: Optio
         ))
         .on_press(move |s: &mut State| open_transition(s, from, to))
         .child(el().w(52.0).center().child(icon("transition", 16.0, MUTED)));
-    let (label, tone) = compat(from_key, to_key);
-    line = line.child(chip(label, tone));
+    let (compat_label, compat_tone) = compat(from_key, to_key);
+    let key_shift = from_key
+        .zip(to_key)
+        .and_then(|(a, b)| backend::analysis::camelot_key_shift(&a.label(), &b.label()));
+    let key_chip = match (compat_tone, key_shift) {
+        (Tone::Danger, Some(shift @ (1 | -1 | 2 | -2))) => {
+            chip(&format!("Key Match ({shift:+} st)"), Tone::Info)
+        }
+        _ => chip(compat_label, compat_tone),
+    };
+    line = line.child(key_chip);
     if let Some(tempo) = tempo(bpm(s, from), bpm(s, to)) {
         line = line.child(tempo);
+    }
+    if let (Some(e1), Some(e2)) = (
+        s.facts.get(&from).and_then(|f| f.energy_1_10),
+        s.facts.get(&to).and_then(|f| f.energy_1_10),
+    ) {
+        let delta = e2 - e1;
+        let e_col = if delta >= 1.2 {
+            energy_color(9.0)
+        } else if delta <= -1.2 {
+            energy_color(2.5)
+        } else {
+            SECONDARY
+        };
+        line = line.child(
+            text(format!("{delta:+.1} E"))
+                .font(TextStyle::new(12.0, 600.0).features("'tnum' 1"))
+                .color(e_col),
+        );
+    }
+    if let (Some(v1), Some(v2)) = (
+        s.facts.get(&from).and_then(|f| f.vocal_pct),
+        s.facts.get(&to).and_then(|f| f.vocal_pct),
+    ) && v1 >= 45.0
+        && v2 >= 45.0
+    {
+        line = line.child(chip("Vocal overlap", Tone::Warn));
     }
     if let Some(plan) = handoff.map(|tr| &tr.prep).or(prep) {
         let bars = plan.bars();
@@ -1379,6 +1499,16 @@ fn pick(s: &State, k: &Kit, draft: &Draft, seed: Id, pick: Pick<'_>) -> El {
         .hover(RAISED)
         .child(preview(s, id, 40.0, "pick", pick.title))
         .child(info)
+        .children(
+            s.facts
+                .get(&id)
+                .and_then(|f| f.energy_1_10)
+                .map(|e| {
+                    text(format!("E{e:.1}"))
+                        .font(TextStyle::new(11.5, 650.0).features("'tnum' 1"))
+                        .color(energy_color(e))
+                }),
+        )
         .child(key_badge(
             pick.key.map(keys::Camelot::label).as_deref(),
             true,

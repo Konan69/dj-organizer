@@ -1,12 +1,12 @@
 use std::path::Path;
-use std::sync::OnceLock;
 
 use backend::analysis::AnalysisBeat;
-use ort::{environment::Environment, ep, session::Session, value::Tensor};
+use ort::{session::Session, value::Tensor};
 
 use crate::{
     BeatEngine,
     iron_grid::{Spectrum, downbeat_phase, fit_ironed_grid, median},
+    ort_env::load_cached_session,
 };
 
 const FPS: f64 = 50.0;
@@ -208,57 +208,10 @@ fn tempo_period(flux: &[f64]) -> Option<f64> {
 }
 
 fn inference(mono: &[f32], model: &Path, duration: f64) -> Option<Candidates> {
-    static ENVIRONMENT: OnceLock<Option<Environment>> = OnceLock::new();
-    let library = std::env::var_os("ORT_DYLIB_PATH")
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "{}onnxruntime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            )
-            .into()
-        });
-    let config = ort::init_from(library).ok()?;
-    let environment = ENVIRONMENT
-        .get_or_init(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                config.with_telemetry(false).build().ok()
-            }))
-            .ok()
-            .flatten()
-        })
-        .as_ref()?;
-    let providers = [
-        ep::CUDA::default().build(),
-        ep::DirectML::default().build(),
-        ep::CPU::default().build(),
-    ];
-    let mut mel = None;
-    for (index, provider) in providers.into_iter().enumerate() {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let builder = Session::builder(environment)
-                .ok()?
-                .with_execution_providers([provider.error_on_failure()])
-                .ok()?;
-            let mut builder = if index == 1 {
-                builder
-                    .with_memory_pattern(false)
-                    .ok()?
-                    .with_parallel_execution(false)
-                    .ok()?
-            } else {
-                builder
-            };
-            let mut session = builder.commit_from_file(model).ok()?;
-            let mel = mel.get_or_insert_with(|| log_mel(mono));
-            predict(&mut session, mel, duration)
-        }));
-        if let Ok(Some(candidates)) = result {
-            return Some(candidates);
-        }
-    }
-    None
+    let sess_arc = load_cached_session(model)?;
+    let mel = log_mel(mono);
+    let mut session = sess_arc.lock().ok()?;
+    predict(&mut session, &mel, duration)
 }
 
 fn log_mel(mono: &[f32]) -> Vec<f32> {

@@ -25,6 +25,12 @@ impl Stretch {
         }
     }
 
+    pub fn set_transpose_semitones(&mut self, semitones: f32) {
+        if let Some(engine) = &mut self.engine {
+            engine.set_transpose_factor_semitones(semitones, None);
+        }
+    }
+
     pub fn process<'a>(&mut self, input: &'a [f32], output: &'a mut [f32]) -> &'a [f32] {
         if let Some(engine) = &mut self.engine {
             engine.process(input, &mut *output);

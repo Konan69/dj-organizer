@@ -152,6 +152,57 @@ pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
         .child(text(label).font(TextStyle::new(font, 700.0)).color(fg))
 }
 
+/// DaJent calibrated 1-10 Energy color ramp: cool blue -> teal -> amber -> hot coral.
+pub(crate) fn energy_color(level: f32) -> Color {
+    let t = ((level - 1.0) / 9.0).clamp(0.0, 1.0);
+    if t < 0.35 {
+        oklch(0.72, 0.12, 235.0)
+    } else if t < 0.62 {
+        oklch(0.76, 0.14, 165.0)
+    } else if t < 0.82 {
+        oklch(0.79, 0.15, 78.0)
+    } else {
+        oklch(0.68, 0.19, 28.0)
+    }
+}
+
+/// DaJent-style 10-segment Energy meter + numeric score (`1.0 .. 10.0`).
+pub(crate) fn energy_meter(energy: Option<f32>, compact: bool) -> El {
+    let Some(level) = energy.filter(|v| v.is_finite() && *v > 0.0) else {
+        return text("—")
+            .font(TextStyle::new(if compact { 12.0 } else { 13.0 }, 500.0))
+            .color(MUTED);
+    };
+    let clamped = level.clamp(1.0, 10.0);
+    let lit = clamped.round() as usize;
+    let fg = energy_color(clamped);
+    let bar_w = if compact { 3.0 } else { 4.0 };
+    let bar_h = if compact { 10.0 } else { 12.0 };
+    let mut bars = row().center_y().gap(if compact { 1.5 } else { 2.0 });
+    for i in 1..=10 {
+        let col = if i <= lit {
+            energy_color(i as f32)
+        } else {
+            Color::WHITE.alpha(0.11)
+        };
+        let seg_h = bar_h * (0.48 + 0.52 * (i as f32 / 10.0));
+        bars = bars.child(el().size(bar_w, seg_h).radius(1.0).fill(col));
+    }
+    row()
+        .center_y()
+        .gap(6.0)
+        .help(format!("Dancefloor energy {clamped:.1} / 10"))
+        .child(bars)
+        .child(
+            text(format!("{clamped:.1}"))
+                .font(
+                    TextStyle::new(if compact { 11.5 } else { 12.5 }, 650.0)
+                        .features("'tnum' 1"),
+                )
+                .color(fg),
+        )
+}
+
 thread_local! {
     static ICONS: RefCell<HashMap<&'static str, Pixels>> = RefCell::default();
     static APP_MARK: Pixels = {

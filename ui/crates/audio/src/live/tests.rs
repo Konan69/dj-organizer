@@ -275,3 +275,47 @@ fn rendering_never_allocates_while_activating_decks_seek_sync_or_capture() {
     assert_eq!((first, after_seek), (Some(0), Some(0)));
     assert!(output.iter().any(|sample| sample.abs() > 0.1));
 }
+
+#[test]
+fn neural_mix_4stem_and_key_match_render_without_allocations() {
+    let (mut engine, mut mixer) = LiveDeckEngine::offline();
+    let n = 48_000;
+    let bass = tone(110.0, n);
+    let drums = vec![[0.0; 2]; n];
+    let harmonic = tone(330.0, n);
+    let vocals = tone(880.0, n);
+    let mix_pcm: Vec<[f32; 2]> = (0..n)
+        .map(|i| {
+            [
+                bass[i][0] + harmonic[i][0] + vocals[i][0],
+                bass[i][1] + harmonic[i][1] + vocals[i][1],
+            ]
+        })
+        .collect();
+    engine.load_pcm(Deck::One, 42, mix_pcm, 128.0);
+    engine.set_deck_stems(Deck::One, 42, DEFAULT_SAMPLE_RATE, [bass, drums, harmonic, vocals]);
+    engine.set_playing(Deck::One, true);
+    engine.set_crossfader(0.0);
+    // Mute bass (0) and harmonic (2) -> only 880 Hz vocals remain!
+    engine.toggle_stem_mute(Deck::One, 0);
+    engine.toggle_stem_mute(Deck::One, 2);
+
+    let mut samples = vec![[0.0; 4]; 24_000];
+    ALLOCATION_COUNT.set(Some(0));
+    mixer.render_4ch(samples.as_flattened_mut());
+    let stem_allocs = ALLOCATION_COUNT.replace(None);
+    assert_eq!(stem_allocs, Some(0));
+    let steady = &samples[4800..];
+    assert!(amplitude(steady, 0, 880.0) > 0.10, "vocals should survive");
+    assert!(amplitude(steady, 0, 110.0) < 0.005, "muted bass should vanish");
+    assert!(amplitude(steady, 0, 330.0) < 0.005, "muted harmonic should vanish");
+
+    // Engage 1-click Key Match (+2 semitones) and prove zero render allocations!
+    engine.set_key_shift(Deck::One, 2.0);
+    let mut shifted = [0.0; 4096 * 2];
+    ALLOCATION_COUNT.set(Some(0));
+    mixer.render_stereo(&mut shifted);
+    let shift_allocs = ALLOCATION_COUNT.replace(None);
+    assert_eq!(shift_allocs, Some(0));
+    assert!(shifted.iter().any(|s| s.abs() > 0.05));
+}

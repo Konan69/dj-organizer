@@ -54,6 +54,14 @@ pub struct LiveDeckSnapshot {
     pub headphone_cue: bool,
     pub echo_send: bool,
     pub eq_kills: [bool; 3],
+    /// Live 4-Stem Neural Mix gains (`[bass, drums, harmonic, vocals]`, 0.0..1.0).
+    pub stem_gains: [f32; 4],
+    /// Live 4-Stem Neural Mix mutes (`[bass, drums, harmonic, vocals]`).
+    pub stem_mutes: [bool; 4],
+    /// Whether separated 4-stem buffers are loaded on this deck.
+    pub stems_ready: bool,
+    /// 1-click Key Match pitch transposition in semitones (`-6.0..=+6.0`, 0.0 = off).
+    pub key_shift_semitones: f32,
     pub hot_cues: [Option<f64>; 8],
     pub peak_level: f32,
 }
@@ -82,6 +90,10 @@ impl Default for LiveDeckSnapshot {
             headphone_cue: false,
             echo_send: false,
             eq_kills: [false; 3],
+            stem_gains: [1.0; 4],
+            stem_mutes: [false; 4],
+            stems_ready: false,
+            key_shift_semitones: 0.0,
             hot_cues: [None; 8],
             peak_level: 0.0,
         }
@@ -143,6 +155,8 @@ struct Progress {
 #[derive(Clone)]
 struct DeckControl {
     pcm: Arc<Vec<[f32; 2]>>,
+    /// Optional separated 4-stem buffers (`[bass, drums, harmonic, vocals]`) resampled to 48 kHz.
+    stems: Option<Arc<[Vec<[f32; 2]>; 4]>>,
     gain: f32,
     track_revision: u64,
     position_revision: u64,
@@ -159,6 +173,7 @@ impl Default for DeckControl {
     fn default() -> Self {
         Self {
             pcm: Arc::default(),
+            stems: None,
             gain: 1.0,
             track_revision: 0,
             position_revision: 0,
@@ -260,7 +275,12 @@ impl LiveDeckEngine {
         state.loop_range = None;
         state.loop_active = false;
         state.peak_level = 0.0;
+        state.stem_gains = [1.0; 4];
+        state.stem_mutes = [false; 4];
+        state.stems_ready = false;
+        state.key_shift_semitones = 0.0;
         control.pcm = Arc::new(pcm);
+        control.stems = None;
         control.gain = gain;
         control.track_revision += 1;
         control.position_revision += 1;
@@ -433,6 +453,75 @@ impl LiveDeckEngine {
             *slot = muted;
             self.publish();
         }
+    }
+
+    /// Install separated 4-stem buffers (`[bass, drums, harmonic, vocals]`) on a deck.
+    /// Resamples cleanly from `stem_sample_rate` (e.g. 44.1 kHz) to match `DEFAULT_SAMPLE_RATE` (48 kHz)
+    /// so stem mixing stays sample-accurate and allocation-free on the real-time audio thread.
+    pub fn set_deck_stems(
+        &mut self,
+        deck: Deck,
+        track_id: TrackId,
+        stem_sample_rate: u32,
+        stems: [Vec<[f32; 2]>; 4],
+    ) {
+        let i = deck.index();
+        if self.controls.snapshot.decks[i].track_id != Some(track_id) {
+            return;
+        }
+        let target_len = self.controls.decks[i].pcm.len();
+        let aligned = if stem_sample_rate == DEFAULT_SAMPLE_RATE && stems[0].len() == target_len {
+            stems
+        } else {
+            let ratio = f64::from(stem_sample_rate) / SAMPLE_RATE;
+            stems.map(|buf| {
+                if buf.is_empty() || target_len == 0 {
+                    return vec![[0.0; 2]; target_len];
+                }
+                let last = buf.len() - 1;
+                (0..target_len)
+                    .map(|idx| {
+                        let pos = idx as f64 * ratio;
+                        let lo = (pos.floor() as usize).min(last);
+                        let hi = (lo + 1).min(last);
+                        let frac = (pos - lo as f64) as f32;
+                        [
+                            buf[lo][0] + frac * (buf[hi][0] - buf[lo][0]),
+                            buf[lo][1] + frac * (buf[hi][1] - buf[lo][1]),
+                        ]
+                    })
+                    .collect()
+            })
+        };
+        self.controls.decks[i].stems = Some(Arc::new(aligned));
+        self.controls.snapshot.decks[i].stems_ready = true;
+        self.publish();
+    }
+
+    pub fn set_stem_gain(&mut self, deck: Deck, stem_idx: usize, gain: f32) {
+        if let Some(slot) = self.controls.snapshot.decks[deck.index()]
+            .stem_gains
+            .get_mut(stem_idx)
+        {
+            *slot = unit(gain);
+            self.publish();
+        }
+    }
+
+    pub fn toggle_stem_mute(&mut self, deck: Deck, stem_idx: usize) {
+        if let Some(slot) = self.controls.snapshot.decks[deck.index()]
+            .stem_mutes
+            .get_mut(stem_idx)
+        {
+            *slot = !*slot;
+            self.publish();
+        }
+    }
+
+    pub fn set_key_shift(&mut self, deck: Deck, semitones: f32) {
+        self.controls.snapshot.decks[deck.index()].key_shift_semitones =
+            semitones.clamp(-6.0, 6.0);
+        self.publish();
     }
 
     pub fn apply_flx4(&mut self, event: Flx4Event) -> Vec<Flx4Led> {

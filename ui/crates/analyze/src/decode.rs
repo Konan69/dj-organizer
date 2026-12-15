@@ -29,7 +29,10 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
         .format(
             &hint,
             stream,
-            &FormatOptions::default(),
+            &FormatOptions {
+                enable_gapless: true,
+                ..Default::default()
+            },
             &MetadataOptions::default(),
         )?
         .format;
@@ -101,19 +104,37 @@ pub(crate) fn decode(path: &Path) -> Result<Pcm> {
 }
 
 pub(crate) fn resample(samples: &[f32], rate: u32, target: u32) -> Cow<'_, [f32]> {
-    if rate == target {
+    if rate == target || samples.is_empty() {
         return Cow::Borrowed(samples);
     }
     let step = f64::from(rate) / f64::from(target);
     let count = (samples.len() as f64 / step).ceil() as usize;
-    Cow::Owned(
-        (0..count)
-            .map(|index| {
-                let position = index as f64 * step;
-                let left = (position as usize).min(samples.len() - 1);
-                let right = (left + 1).min(samples.len() - 1);
-                samples[left] + (samples[right] - samples[left]) * position.fract() as f32
-            })
-            .collect(),
-    )
+    // Anti-aliased Lanczos-3 windowed-sinc kernel (eliminates aliasing on 44.1/48k -> 24k downsampling)
+    const A: f64 = 3.0;
+    let cutoff = (1.0 / step).min(1.0);
+    let radius = (A / cutoff).ceil() as isize;
+    let max_idx = (samples.len() - 1) as isize;
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let center = index as f64 * step;
+        let base = center.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        for off in -radius..=radius {
+            let idx = (base + off).clamp(0, max_idx);
+            let x = (center - (base + off) as f64) * cutoff;
+            let w = if x.abs() < 1e-9 {
+                1.0
+            } else if x.abs() < A {
+                let px = std::f64::consts::PI * x;
+                (px.sin() / px) * ((px / A).sin() / (px / A))
+            } else {
+                0.0
+            };
+            acc += f64::from(samples[idx as usize]) * w;
+            w_sum += w;
+        }
+        out.push(if w_sum > 1e-9 { (acc / w_sum) as f32 } else { 0.0 });
+    }
+    Cow::Owned(out)
 }

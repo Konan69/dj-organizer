@@ -177,7 +177,7 @@ fn analyzes_four_on_the_floor_and_persists_complete_payload() {
     let report = analyze_file_into(&backend, &path).unwrap();
     assert!(report.error.is_none());
     assert_eq!(report.engine, Some(BeatEngine::Dsp));
-    assert_eq!(report.source, "headroom-model-1");
+    assert_eq!(report.source, source().as_str());
     assert!((report.bpm.unwrap() - 128.0).abs() < 1.0, "{report:?}");
     let analysis = backend.analysis(report.track_id).unwrap();
     assert_eq!(analysis.status, AnalysisStatus::Ready);
@@ -737,5 +737,147 @@ fn lesson_at_a_saved_moment_uses_the_adjacent_tracks_and_survives_reopen() -> Re
     drop(b);
     let b=Backend::open_in(fixture.0.clone())?;
     assert_eq!(b.lessons()?[0].moment,170);
+    Ok(())
+}
+
+#[test]
+fn nano_spec_shape_and_a4_tuning_detection() {
+    // 4 seconds of A4 = 440 Hz -> cents_offset == 0
+    let sr = 24_000usize;
+    let tone_440: Vec<f32> = (0..sr * 4)
+        .map(|i| 0.3 * (TAU * 440.0 * i as f64 / sr as f64).sin() as f32)
+        .collect();
+    let spec_440 = nano_spec::compute_nano_spec(&tone_440);
+    assert_eq!(spec_440.t50 % 8, 0);
+    assert_eq!(spec_440.t6 * 8, spec_440.t50);
+    assert_eq!(spec_440.data.len(), 2 * nano_spec::N_FREQ * spec_440.t50);
+    assert!((spec_440.a4_hz - 440.0).abs() < 1.5, "got {}", spec_440.a4_hz);
+    assert!(spec_440.cents_offset.abs() <= 5, "got {}", spec_440.cents_offset);
+
+    // 4 seconds of A4 = 432 Hz -> cents_offset ≈ -32¢
+    let tone_432: Vec<f32> = (0..sr * 4)
+        .map(|i| 0.3 * (TAU * 432.0 * i as f64 / sr as f64).sin() as f32)
+        .collect();
+    let spec_432 = nano_spec::compute_nano_spec(&tone_432);
+    assert!((spec_432.a4_hz - 432.0).abs() < 2.0, "got {}", spec_432.a4_hz);
+    assert!(
+        (-38..=-24).contains(&spec_432.cents_offset),
+        "expected ~-32c, got {}",
+        spec_432.cents_offset
+    );
+}
+
+#[test]
+fn preserve_rekordbox_layers_lets_trackbrain_nano_upgrade_beats_phrases_and_keys() {
+    use backend::analysis::{AnalysisBeat, AnalysisPhrase, KeySegment};
+    use backend::analysis_write::CurvePayload;
+    let mut payload = AnalysisPayload {
+        bpm: Some(128.0),
+        key: Some("8A".into()),
+        beats: vec![AnalysisBeat {
+            time: 0.1,
+            beat: 1,
+            bpm: 128.0,
+        }],
+        phrases: vec![AnalysisPhrase {
+            start: 0.0,
+            end: 32.0,
+            label: "Intro".into(),
+            kind: 1,
+            mood: 1,
+        }],
+        keys: vec![KeySegment {
+            start: 0.0,
+            end: Some(180.0),
+            key: "8A".into(),
+        }],
+        curves: vec![
+            CurvePayload {
+                kind: "low",
+                rate: Some(25.0),
+                data: vec![1, 2],
+            },
+            CurvePayload {
+                kind: "energy",
+                rate: Some(1.0),
+                data: vec![80],
+            },
+        ],
+        ..Default::default()
+    };
+    preserve_rekordbox_layers(
+        &mut payload,
+        BeatEngine::TrackBrainNano,
+        backend::analysis_write::RekordboxLayers {
+            beats: true,
+            phrases: true,
+            key: true,
+            curves: true,
+        },
+    );
+    assert_eq!(payload.beats.len(), 1);
+    assert_eq!(payload.phrases.len(), 1);
+    assert_eq!(payload.keys.len(), 1);
+    assert_eq!(payload.key.as_deref(), Some("8A"));
+    assert_eq!(payload.curves.len(), 1);
+    assert_eq!(payload.curves[0].kind, "energy");
+}
+
+#[test]
+fn real_onnx_end_to_end_when_env_configured() -> Result<()> {
+    if let (Ok(models_dir), Ok(audio_path)) = (
+        std::env::var("HEADROOM_E2E_MODELS_DIR"),
+        std::env::var("HEADROOM_E2E_AUDIO"),
+    ) {
+        let mdir = Path::new(&models_dir);
+        let apath = Path::new(&audio_path);
+        if mdir.join("trackbrain_nano_fp16.onnx").is_file() {
+            let t0 = std::time::Instant::now();
+            let res = analyze_file(apath, mdir)?;
+            let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(res.engine, BeatEngine::TrackBrainNano);
+            let tb = res.payload.track_brain.as_ref().expect("track_brain meta");
+            assert!(!res.payload.beats.is_empty());
+            assert!(!res.payload.phrases.is_empty());
+            assert!((1.0..=10.0).contains(&tb.energy_1_10));
+            assert_eq!(tb.match_out.len(), 256);
+            assert_eq!(tb.match_in.len(), 256);
+            eprintln!(
+                "RUST TRACKBRAIN-NANO E2E: {:.1} ms | BPM={:.2} | Key={} (alt={:?}) | E={:.1}/10 | Phrases={} | Cues={}",
+                dt_ms,
+                res.payload.bpm.unwrap_or(0.0),
+                tb.primary_camelot,
+                tb.second_camelot,
+                tb.energy_1_10,
+                res.payload.phrases.len(),
+                tb.magic_cues.len(),
+            );
+        }
+        if mdir.join("neuralmix_dj_4stem_fp16.onnx").is_file()
+            && std::env::var("HEADROOM_E2E_STEMS").as_deref() == Ok("1")
+        {
+            let t0 = std::time::Instant::now();
+            let stems = stems::separate_file(apath, mdir, 0.25)?;
+            let dt = t0.elapsed().as_secs_f64();
+            assert_eq!(stems.sample_rate, 44_100);
+            assert!(!stems.bass.is_empty());
+            let rms = |buf: &[[f32; 2]]| -> f32 {
+                let s: f64 = buf
+                    .iter()
+                    .map(|[l, r]| f64::from(*l) * f64::from(*l) + f64::from(*r) * f64::from(*r))
+                    .sum();
+                (s / (2.0 * buf.len().max(1) as f64)).sqrt() as f32
+            };
+            let bass_db = 20.0 * (rms(&stems.bass) + 1e-9).log10();
+            let drums_db = 20.0 * (rms(&stems.drums) + 1e-9).log10();
+            let harm_db = 20.0 * (rms(&stems.harmonic) + 1e-9).log10();
+            let voc_db = 20.0 * (rms(&stems.vocals) + 1e-9).log10();
+            eprintln!(
+                "RUST NEURALMIX-4STEM E2E: {:.2}s | bass={:.1}dB drums={:.1}dB harm={:.1}dB voc={:.1}dB",
+                dt, bass_db, drums_db, harm_db, voc_db
+            );
+            assert!(bass_db > -45.0, "bass collapsed: {bass_db} dB");
+        }
+    }
     Ok(())
 }

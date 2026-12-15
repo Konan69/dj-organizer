@@ -127,3 +127,25 @@ CREATE TABLE IF NOT EXISTS curves(
 CREATE TABLE IF NOT EXISTS lessons(
   id TEXT PRIMARY KEY, video_id TEXT REFERENCES learn_videos(video_id) ON DELETE CASCADE,
   payload TEXT NOT NULL, updated INTEGER NOT NULL);
+
+CREATE TABLE IF NOT EXISTS track_brain_v3(
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  energy_1_10 REAL NOT NULL DEFAULT 5.0,
+  vibes_json TEXT NOT NULL DEFAULT '{}',
+  primary_camelot TEXT NOT NULL DEFAULT '',
+  second_key TEXT,
+  second_camelot TEXT,
+  second_key_conf REAL NOT NULL DEFAULT 0.0,
+  a4_tuning_hz REAL NOT NULL DEFAULT 440.0,
+  cents_offset INTEGER NOT NULL DEFAULT 0,
+  automix_in REAL NOT NULL DEFAULT 0.0,
+  automix_out REAL NOT NULL DEFAULT 0.0,
+  vocal_pct REAL NOT NULL DEFAULT 0.0,
+  kick_pct REAL NOT NULL DEFAULT 0.0,
+  magic_cues_json TEXT NOT NULL DEFAULT '[]',
+  vocal_curve BLOB NOT NULL DEFAULT X'',
+  kick_curve BLOB NOT NULL DEFAULT X'',
+  match_out BLOB NOT NULL DEFAULT X'',
+  match_in BLOB NOT NULL DEFAULT X'',
+  PRIMARY KEY(track_id, source)) WITHOUT ROWID;

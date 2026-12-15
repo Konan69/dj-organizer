@@ -52,6 +52,23 @@ pub(super) fn points(analysis: &Analysis) -> Vec<Point> {
             });
         }
     }
+    if let Some(tb) = &analysis.track_brain {
+        for (time, label) in [
+            (tb.automix_in_sec, "Automix In (vocal-safe)"),
+            (tb.automix_out_sec, "Automix Out (vocal-safe)"),
+        ] {
+            if within(time)
+                && time > 0.1
+                && points.iter().all(|point| (point.time - time).abs() >= 0.5)
+            {
+                points.push(Point {
+                    time,
+                    label: label.to_owned(),
+                    kind: PointKind::Phrase,
+                });
+            }
+        }
+    }
     points.sort_by(|a, b| a.time.total_cmp(&b.time));
     points
 }

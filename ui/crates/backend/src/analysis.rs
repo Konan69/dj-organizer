@@ -158,6 +158,159 @@ pub struct OverviewWave {
     pub rgb: Vec<[u8; 3]>,
 }
 
+/// DaJent 7 Bipolar Vibe Axes (0.0 .. 1.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct VibeAxes {
+    pub bright: f32,
+    pub driving: f32,
+    pub hard: f32,
+    pub vocal: f32,
+    pub electronic: f32,
+    pub hypnotic: f32,
+    pub percussive: f32,
+}
+
+impl VibeAxes {
+    pub fn chips(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(7);
+        let pairs = [
+            (self.bright, "Bright", Some("Dark")),
+            (self.driving, "Driving", Some("Chilled")),
+            (self.hard, "Hard", Some("Smooth")),
+            (self.vocal, "Vocal", Some("Instr.")),
+            (self.electronic, "Elec.", Some("Organic")),
+            (self.hypnotic, "Hypnotic", None),
+            (self.percussive, "Percussive", Some("Melodic")),
+        ];
+        for (val, hi, lo) in pairs {
+            if val >= 0.56 {
+                out.push(hi);
+            } else if let Some(l) = lo
+                && val <= 0.44
+            {
+                out.push(l);
+            }
+        }
+        out
+    }
+
+    pub fn matches_chip(&self, chip: &str) -> bool {
+        match chip {
+            "Bright" => self.bright >= 0.56,
+            "Dark" => self.bright <= 0.44,
+            "Driving" => self.driving >= 0.56,
+            "Chilled" => self.driving <= 0.44,
+            "Hard" => self.hard >= 0.56,
+            "Smooth" => self.hard <= 0.44,
+            "Vocal" => self.vocal >= 0.56,
+            "Instr." => self.vocal <= 0.44,
+            "Elec." => self.electronic >= 0.56,
+            "Organic" => self.electronic <= 0.44,
+            "Hypnotic" => self.hypnotic >= 0.56,
+            "Percussive" => self.percussive >= 0.56,
+            "Melodic" => self.percussive <= 0.44,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MagicCue {
+    pub slot: u8,
+    pub time_sec: f64,
+    pub label: String,
+    pub color: u8,
+}
+
+/// Complete TrackBrain-Nano v3 extended metadata stored per track.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackBrainMeta {
+    pub energy_1_10: f32,
+    pub vibes: VibeAxes,
+    pub primary_camelot: String,
+    pub second_key: Option<String>,
+    pub second_camelot: Option<String>,
+    pub second_key_conf: f32,
+    pub a4_tuning_hz: f32,
+    pub cents_offset: i32,
+    pub automix_in_sec: f64,
+    pub automix_out_sec: f64,
+    pub vocal_pct: f32,
+    pub kick_pct: f32,
+    pub magic_cues: Vec<MagicCue>,
+    /// 6.25 Hz (160 ms) studio vocal activity curve (0..255).
+    pub vocal_curve_6hz: Vec<u8>,
+    /// 6.25 Hz (160 ms) studio kick/drum activity curve (0..255).
+    pub kick_curve_6hz: Vec<u8>,
+    /// 256-d L2-normalized Mix-Out (Outro) Track Match embedding.
+    pub match_out: Vec<f32>,
+    /// 256-d L2-normalized Mix-In (Intro) Track Match embedding.
+    pub match_in: Vec<f32>,
+}
+
+/// Lightweight per-track summary loaded in bulk for Library rows & Set Builder Energy Arc.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackEnergyVibe {
+    pub energy_1_10: f32,
+    pub vibes: VibeAxes,
+    pub primary_camelot: String,
+    pub second_camelot: Option<String>,
+    pub cents_offset: i32,
+    pub vocal_pct: f32,
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+}
+
+/// Ranked Track Match suggestion for transitioning out of a reference track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackMatchCandidate {
+    pub track_id: TrackId,
+    pub score: f32,
+    pub embed_sim: f32,
+    pub bpm_delta_pct: f32,
+    pub key_shift_semitones: Option<i8>,
+    pub energy_delta: f32,
+    pub camelot: String,
+    pub energy_1_10: f32,
+    pub bpm: Option<f64>,
+    pub reason: String,
+}
+
+/// Parse a Camelot code like `"8A"` or `"12B"` into `(hour 1..=12, is_major)`.
+pub fn parse_camelot(code: &str) -> Option<(i32, bool)> {
+    let s = code.trim().to_ascii_uppercase();
+    let last = s.chars().last()?;
+    let is_major = match last {
+        'A' => false,
+        'B' => true,
+        _ => return None,
+    };
+    let num: i32 = s[..s.len() - 1].parse().ok()?;
+    (1..=12).contains(&num).then_some((num, is_major))
+}
+
+/// Shortest semitone shift (`-2..=+2`, preferring `0`) to harmonically match `from_cam` -> `to_cam`.
+pub fn camelot_key_shift(from_cam: &str, to_cam: &str) -> Option<i8> {
+    let (h1, m1) = parse_camelot(from_cam)?;
+    let (h2, m2) = parse_camelot(to_cam)?;
+    let circ_dist = |a: i32, b: i32| {
+        let d = (a - b).rem_euclid(12);
+        d.min(12 - d)
+    };
+    // Exact or adjacent Camelot wheel match at 0 shift
+    if (m1 == m2 && circ_dist(h1, h2) <= 1) || (m1 != m2 && h1 == h2) {
+        return Some(0);
+    }
+    // Check ±1 and ±2 semitone shifts (+1 semitone = +7 mod 12 on circle of fifths)
+    for shift in [1_i8, -1, 2, -2] {
+        let shifted_h2 = ((h2 - 1 + i32::from(shift) * 7).rem_euclid(12)) + 1;
+        if (m1 == m2 && circ_dist(h1, shifted_h2) <= 1) || (m1 != m2 && h1 == shifted_h2) {
+            return Some(shift);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Analysis {
     pub status: AnalysisStatus,
@@ -170,6 +323,8 @@ pub struct Analysis {
     pub energy: Option<Curve>,
     pub waveform: Option<Waveform>,
     pub bands: Option<AnalysisBands>,
+    #[serde(default)]
+    pub track_brain: Option<TrackBrainMeta>,
     pub issues: Vec<String>,
 }
 
@@ -312,19 +467,176 @@ impl Backend {
                     high: high.values,
                 })
             });
+        let track_brain = query_track_brain(db, track)?;
         Ok(summarize(Analysis {
-                status: AnalysisStatus::Missing,
-                duration,
-                beats,
-                phrases,
-                cues,
-                keys,
-                loudness,
-                energy,
-                waveform,
-                bands,
+            status: AnalysisStatus::Missing,
+            duration,
+            beats,
+            phrases,
+            cues,
+            keys,
+            loudness,
+            energy,
+            waveform,
+            bands,
+            track_brain,
             issues: Vec::new(),
         }))
+    }
+
+    pub fn track_brain_meta(&self, track: TrackId) -> Result<Option<TrackBrainMeta>> {
+        let store = self.store.lock().unwrap();
+        query_track_brain(&store.conn, track)
+    }
+
+    pub fn all_track_energy_vibes(&self) -> Result<HashMap<TrackId, TrackEnergyVibe>> {
+        let store = self.store.lock().unwrap();
+        let db = &store.conn;
+        let mut out = HashMap::new();
+        let mut stmt = db.prepare(&format!(
+            "SELECT tb.track_id, tb.energy_1_10, tb.vibes_json, tb.primary_camelot,
+                    tb.second_camelot, tb.cents_offset, tb.vocal_pct,
+                    {bpm}, {key}
+             FROM track_brain_v3 tb
+             WHERE tb.source = {win}",
+            bpm = merged_field("bpm", "tb.track_id"),
+            key = merged_field("key", "tb.track_id"),
+            win = winning_source("track_brain_v3", "tb.track_id", ""),
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let track_id: TrackId = r.get(0)?;
+            let energy_1_10: f32 = r.get(1)?;
+            let vibes_json: String = r.get(2)?;
+            let vibes: VibeAxes = serde_json::from_str(&vibes_json).unwrap_or_default();
+            out.insert(
+                track_id,
+                TrackEnergyVibe {
+                    energy_1_10,
+                    vibes,
+                    primary_camelot: r.get(3)?,
+                    second_camelot: r.get(4)?,
+                    cents_offset: r.get(5)?,
+                    vocal_pct: r.get(6)?,
+                    bpm: r.get(7)?,
+                    key: r.get(8)?,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Rank compatible next tracks to mix AFTER `from_track` using asymmetric
+    /// TrackBrain-Nano Outro->Intro embeddings + BPM + Camelot/Key-Match + Energy flow.
+    pub fn rank_track_matches(
+        &self,
+        from_track: TrackId,
+        limit: usize,
+    ) -> Result<Vec<TrackMatchCandidate>> {
+        let store = self.store.lock().unwrap();
+        let db = &store.conn;
+        let Some(src_meta) = query_track_brain(db, from_track)? else {
+            return Ok(Vec::new());
+        };
+        let src_bpm: Option<f64> = db
+            .query_row(
+                &format!("SELECT {}", merged_field("bpm", "?1")),
+                [from_track],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut stmt = db.prepare(&format!(
+            "SELECT tb.track_id, tb.energy_1_10, tb.primary_camelot, tb.match_in, {bpm}
+             FROM track_brain_v3 tb
+             JOIN tracks t ON t.id = tb.track_id AND t.missing = 0
+             WHERE tb.track_id <> ?1 AND tb.source = {win}",
+            bpm = merged_field("bpm", "tb.track_id"),
+            win = winning_source("track_brain_v3", "tb.track_id", ""),
+        ))?;
+        let mut candidates = Vec::new();
+        let mut rows = stmt.query([from_track])?;
+        while let Some(r) = rows.next()? {
+            let track_id: TrackId = r.get(0)?;
+            let energy_1_10: f32 = r.get(1)?;
+            let camelot: String = r.get(2)?;
+            let match_in_blob: Vec<u8> = r.get(3)?;
+            let bpm: Option<f64> = r.get(4)?;
+            let match_in = blob_to_f32(&match_in_blob);
+
+            let embed_sim = if !src_meta.match_out.is_empty()
+                && src_meta.match_out.len() == match_in.len()
+            {
+                src_meta
+                    .match_out
+                    .iter()
+                    .zip(&match_in)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    .clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let (bpm_score, bpm_delta_pct) = match (src_bpm, bpm) {
+                (Some(a), Some(b)) if a > 20.0 && b > 20.0 => {
+                    let ratios = [b / a, (b * 2.0) / a, (b * 0.5) / a];
+                    let best_diff = ratios
+                        .iter()
+                        .map(|r| (r - 1.0).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    let pct = (best_diff * 100.0) as f32;
+                    let sc = (1.0 - (pct / 12.0)).clamp(0.0, 1.0);
+                    (sc, pct)
+                }
+                _ => (0.5, 0.0),
+            };
+
+            let key_shift = camelot_key_shift(&src_meta.primary_camelot, &camelot);
+            let key_score = match key_shift {
+                Some(0) => 1.0_f32,
+                Some(1 | -1) => 0.78,
+                Some(2 | -2) => 0.55,
+                _ => 0.20,
+            };
+
+            let energy_delta = energy_1_10 - src_meta.energy_1_10;
+            // Smooth set flow prefers energy delta within [-1.5, +2.0]
+            let energy_score = if (-1.5..=2.0).contains(&energy_delta) {
+                1.0
+            } else {
+                (1.0 - (energy_delta.abs() - 2.0) / 6.0).clamp(0.0, 1.0)
+            };
+
+            // Normalize embed_sim from [-0.2, 0.8] -> [0, 1]
+            let embed_norm = ((embed_sim + 0.2) / 1.0).clamp(0.0, 1.0);
+            let score = 0.45 * embed_norm + 0.25 * bpm_score + 0.20 * key_score + 0.10 * energy_score;
+
+            let reason = match key_shift {
+                Some(0) if bpm_delta_pct <= 4.0 => "Harmonic + tempo lock".into(),
+                Some(s @ (1 | -1 | 2 | -2)) if bpm_delta_pct <= 6.0 => {
+                    format!("Key Match ({s:+} st) + groove")
+                }
+                _ if embed_sim >= 0.45 => "Strong sonic blend".into(),
+                _ => "Energy bridge".into(),
+            };
+
+            candidates.push(TrackMatchCandidate {
+                track_id,
+                score,
+                embed_sim,
+                bpm_delta_pct,
+                key_shift_semitones: key_shift,
+                energy_delta,
+                camelot,
+                energy_1_10,
+                bpm,
+                reason,
+            });
+        }
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        candidates.truncate(limit);
+        Ok(candidates)
     }
 
     pub fn set_cue(
@@ -541,6 +853,63 @@ fn downsample_mono(samples: &[u8], bins: usize) -> Vec<[u8; 3]> {
             [v, 0, 0]
         })
         .collect()
+}
+
+pub(crate) fn f32_to_blob(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn blob_to_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn query_track_brain(db: &Connection, track: TrackId) -> Result<Option<TrackBrainMeta>> {
+    db.query_row(
+        &format!(
+            "SELECT energy_1_10, vibes_json, primary_camelot, second_key, second_camelot,
+                    second_key_conf, a4_tuning_hz, cents_offset, automix_in, automix_out,
+                    vocal_pct, kick_pct, magic_cues_json, vocal_curve, kick_curve,
+                    match_out, match_in
+             FROM track_brain_v3
+             WHERE track_id=?1 AND source={}",
+            winning_source("track_brain_v3", "?1", "")
+        ),
+        [track],
+        |r| {
+            let vibes_json: String = r.get(1)?;
+            let magic_cues_json: String = r.get(12)?;
+            let match_out_blob: Vec<u8> = r.get(15)?;
+            let match_in_blob: Vec<u8> = r.get(16)?;
+            Ok(TrackBrainMeta {
+                energy_1_10: r.get(0)?,
+                vibes: serde_json::from_str(&vibes_json).unwrap_or_default(),
+                primary_camelot: r.get(2)?,
+                second_key: r.get(3)?,
+                second_camelot: r.get(4)?,
+                second_key_conf: r.get(5)?,
+                a4_tuning_hz: r.get(6)?,
+                cents_offset: r.get(7)?,
+                automix_in_sec: r.get(8)?,
+                automix_out_sec: r.get(9)?,
+                vocal_pct: r.get(10)?,
+                kick_pct: r.get(11)?,
+                magic_cues: serde_json::from_str(&magic_cues_json).unwrap_or_default(),
+                vocal_curve_6hz: r.get(13)?,
+                kick_curve_6hz: r.get(14)?,
+                match_out: blob_to_f32(&match_out_blob),
+                match_in: blob_to_f32(&match_in_blob),
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 fn curves(db: &Connection, track: TrackId, kinds: &[&str]) -> Result<HashMap<String, Curve>> {

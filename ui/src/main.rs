@@ -397,6 +397,19 @@ impl State {
         };
     }
 
+    pub(crate) fn analyze_missing_trackbrain(&mut self) {
+        self.menu = false;
+        let Some(queue) = &self.analysis_queue else { return };
+        let result = queue.enqueue_missing_track_brain();
+        self.sync_analysis_status();
+        self.notice = match result {
+            Ok(0) if self.analysis_status.pending > 0 => None,
+            Ok(0) => Some("All tracks already have TrackBrain Energy, Vibes, and Match.".into()),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        };
+    }
+
     pub(crate) fn cancel_analysis(&mut self) {
         if let Some(queue) = self.analysis_queue.as_ref() {
             queue.cancel_all();

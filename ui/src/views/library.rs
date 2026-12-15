@@ -45,16 +45,33 @@ enum Mode {
     Grid,
 }
 
-const SORTS: [(&str, &str, SortDir); 9] = [
+const SORTS: [(&str, &str, SortDir); 10] = [
     ("order", "Playlist order", SortDir::Ascending),
     ("artist", "By artist", SortDir::Ascending),
     ("title", "By title", SortDir::Ascending),
     ("duration", "By length", SortDir::Descending),
+    ("energy", "By energy", SortDir::Descending),
     ("key", "By key", SortDir::Ascending),
     ("bpm", "By BPM", SortDir::Ascending),
     ("bitrate", "By quality", SortDir::Descending),
     ("size", "By file size", SortDir::Descending),
     ("added_at", "By date added", SortDir::Descending),
+];
+
+const VIBE_CHIPS: [&str; 13] = [
+    "Dark",
+    "Bright",
+    "Driving",
+    "Chilled",
+    "Hard",
+    "Smooth",
+    "Vocal",
+    "Instr.",
+    "Elec.",
+    "Organic",
+    "Hypnotic",
+    "Percussive",
+    "Melodic",
 ];
 
 const QUALITY: [&str; 3] = ["Any quality", "Lossless only", "Compressed only"];
@@ -68,6 +85,7 @@ struct Filters {
     unanalyzed: bool,
     no_loudness: bool,
     quality: Option<bool>,
+    vibes: HashSet<&'static str>,
 }
 
 pub struct Library {
@@ -178,6 +196,10 @@ impl Library {
                         .filters
                         .quality
                         .is_none_or(|lossless| (t.bitrate.unwrap_or(0) > 400) == lossless)
+                    && (self.filters.vibes.is_empty()
+                        || fact.and_then(|f| f.vibes).is_some_and(|v| {
+                            self.filters.vibes.iter().all(|chip| v.matches_chip(chip))
+                        }))
                     && (terms.is_empty() || {
                         let hay = format!(
                             "{} {} {} {}",
@@ -218,6 +240,14 @@ impl Library {
                 "bitrate" => (false, track.bitrate.unwrap_or_default(), String::new()),
                 "size" => (false, track.size.unwrap_or_default(), String::new()),
                 "added_at" => (false, track.added_at.unwrap_or_default(), String::new()),
+                "energy" => {
+                    let energy = fact.and_then(|f| f.energy_1_10);
+                    (
+                        energy.is_none(),
+                        (energy.unwrap_or(0.0) * 100.0) as i64,
+                        String::new(),
+                    )
+                }
                 "key" => {
                     let key = fact.and_then(|f| keys::parse(f.key.as_deref()));
                     (
@@ -683,6 +713,13 @@ fn table(s: &State, k: &Kit) -> El {
             .resizable(false),
         )
         .column(
+            TableColumn::new("energy", "Energy")
+                .width(if compact { 82.0 } else { 96.0 })
+                .align(Align::Center)
+                .sortable()
+                .resizable(false),
+        )
+        .column(
             TableColumn::new("key", "Key")
                 .width(64.0)
                 .align(Align::Center)
@@ -783,10 +820,26 @@ fn table(s: &State, k: &Kit) -> El {
                     }
                 }))
                 .muted(),
-                "key" => Cell::el(kit::key_badge(
-                    facts.and_then(|f| f.key.as_deref()),
+                "energy" => Cell::el(kit::energy_meter(
+                    facts.and_then(|f| f.energy_1_10),
                     compact,
                 )),
+                "key" => {
+                    let mut badge = kit::key_badge(facts.and_then(|f| f.key.as_deref()), compact);
+                    if let Some(f) = facts {
+                        let mut tip = Vec::new();
+                        if let Some(sec) = &f.second_camelot {
+                            tip.push(format!("Alt key: {sec}"));
+                        }
+                        if let Some(cents) = f.a4_cents.filter(|&c| c.abs() >= 10) {
+                            tip.push(format!("Tuning: {cents:+}¢"));
+                        }
+                        if !tip.is_empty() {
+                            badge = badge.help(tip.join(" · "));
+                        }
+                    }
+                    Cell::el(badge)
+                }
                 "bpm" => Cell::el(
                     text(keys::bpm(facts.and_then(|f| f.bpm)))
                         .font(TextStyle::new(14.0, 550.0))
@@ -1423,9 +1476,54 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
             Some(true) => QUALITY[1],
             Some(false) => QUALITY[2],
         };
-        let active = f.duplicates || f.shared || f.staged || f.headroom || f.unanalyzed || f.no_loudness || f.quality.is_some();
+        let active = f.duplicates
+            || f.shared
+            || f.staged
+            || f.headroom
+            || f.unanalyzed
+            || f.no_loudness
+            || f.quality.is_some()
+            || !f.vibes.is_empty();
         if s.library.filters_open {
-            filters = Some(pills.child(
+            let mut vibe_row = row().gap(5.0).center_y().flex_wrap();
+            vibe_row = vibe_row.child(
+                text("Vibes")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(MUTED)
+                    .mr(4.0),
+            );
+            for &chip_label in &VIBE_CHIPS {
+                let on = f.vibes.contains(chip_label);
+                vibe_row = vibe_row.child(clickable(
+                    el().h(26.0)
+                        .px(9.0)
+                        .center()
+                        .radius(100.0)
+                        .fill(if on { ACCENT.alpha(0.18) } else { RAISED })
+                        .border(
+                            1.0,
+                            if on {
+                                ACCENT.alpha(0.65)
+                            } else {
+                                Color::WHITE.alpha(0.12)
+                            },
+                        )
+                        .child(
+                            text(chip_label)
+                                .font(TextStyle::new(12.0, 550.0))
+                                .color(if on { ACCENT } else { SECONDARY }),
+                        ),
+                    format!("Filter by {chip_label} vibe"),
+                    format!("filter-vibe-{chip_label}"),
+                    move |s| {
+                        if !s.library.filters.vibes.remove(chip_label) {
+                            s.library.filters.vibes.insert(chip_label);
+                        }
+                        s.refresh_rows();
+                    },
+                ));
+            }
+            let top_filters = pills.child(
                 Select::new("filter-quality", &QUALITY)
                     .current(Some(quality))
                     .label("Quality")
@@ -1448,7 +1546,8 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                     .h(30.0)
                     .fill(RAISED)
                     .border(1.0, LINE),
-            ));
+            );
+            filters = Some(col().gap(8.0).child(top_filters).child(vibe_row));
         }
         tools = tools
             .child(clickable(
