@@ -1003,6 +1003,9 @@ fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    if matches!(s.tab, Tab::Practise | Tab::Perform) && views::practise::on_key(s, event, tx) {
+        return true;
+    }
     views::library::on_escape(s, event, tx)
 }
 
