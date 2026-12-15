@@ -154,6 +154,15 @@ pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
 
 thread_local! {
     static ICONS: RefCell<HashMap<&'static str, Pixels>> = RefCell::default();
+    static APP_MARK: Pixels = {
+        let (w, h, rgba) = rune::image::png_rgba_bytes(include_bytes!("../assets/icon.png"))
+            .expect("the bundled app icon is a PNG");
+        Pixels::from_rgba(w, h, rgba)
+    };
+}
+
+pub(crate) fn app_mark(size: f32) -> El {
+    APP_MARK.with(|pixels| el().size(size, size).pixels(pixels))
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -272,7 +281,7 @@ fn icon_paths(name: &str) -> Option<(&'static str, &'static str)> {
         ),
         "logo" => (
             "logo",
-            r#"<path d="M3 12h2M6.5 8v8M10 5v14M13.5 9v6M17 6.5v11M20.5 10.5v3" />"#,
+            r#"<path d="M15.6 4.3A8.5 8.5 0 1 1 8.4 4.3" /><circle cx="12" cy="12" r="3" /><path d="M10.4 2.2h3.2L12 4.6z" fill="white" />"#,
         ),
         "studio" => (
             "studio",

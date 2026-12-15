@@ -640,7 +640,7 @@ fn top(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     row()
                         .gap(10.0)
                         .center_y()
-                        .child(kit::icon("logo", 22.0, ACCENT))
+                        .child(kit::app_mark(24.0))
                         .child(
                             text("Headroom")
                                 .font(TextStyle::new(15.0, 700.0).tracking(-0.2))
