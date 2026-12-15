@@ -1197,7 +1197,7 @@ fn main() -> ExitCode {
         .on_placement(on_placement);
     let app = match saved {
         Some(placement) => app.window_placement(placement),
-        None => app.maximized(true),
+        None => app.centered().maximized(true),
     };
     let app = if background { app.open_inactive() } else { app };
     app
