@@ -1186,6 +1186,8 @@ fn main() -> ExitCode {
         on_key: Some(views::library::on_key),
         ..AppSpec::new("Headroom", (1180.0, 720.0), State::default, view)
     };
+    rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice())
+        .expect("bundled icon is a PNG");
     let background = command.as_deref().is_some_and(|arg| arg == "--background");
     let saved = window_place::load(backend.data_dir());
     let app = App::new(spec)

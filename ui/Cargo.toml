@@ -72,3 +72,6 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4f4f904c
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4f4f904c15652a0467d18596cfed140c7d3291d3" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4f4f904c15652a0467d18596cfed140c7d3291d3" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "4f4f904c15652a0467d18596cfed140c7d3291d3" }
+
+[build-dependencies]
+winresource = "0.1.34"
