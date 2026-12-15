@@ -42,9 +42,6 @@ pub(super) fn ensure_readable() -> Result<()> {
     if !master_db()?.exists() {
         bail!("master.db not found");
     }
-    if rbox::is_rekordbox_running() {
-        bail!("rekordbox is running — close it to read the library");
-    }
     Ok(())
 }
 

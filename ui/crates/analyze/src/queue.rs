@@ -28,6 +28,7 @@ pub struct QueueStatus {
 
 #[derive(Debug, Clone)]
 pub enum QueueEvent {
+    Synced(Result<bool, String>),
     Started(TrackId),
     Finished(TrackReport),
     Failed(TrackId, String),
@@ -82,6 +83,11 @@ impl AnalysisQueue {
         let worker_backend = Arc::clone(&backend);
         let worker = thread::spawn(move || {
             let (mutex, ready) = &*worker_state;
+            on_event(QueueEvent::Synced(
+                worker_backend
+                    .sync_rekordbox()
+                    .map_err(|error| format!("{error:#}")),
+            ));
             loop {
                 let (track, kind) = {
                     let mut state = ready

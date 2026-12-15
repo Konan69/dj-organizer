@@ -296,6 +296,7 @@ fn queue_prioritizes_and_cancels_without_writing_cancelled_tracks() {
         }
     });
     let event = || observe.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(event(), QueueEvent::Synced(Ok(false))));
     queue.enqueue(active, Priority::Background);
     assert!(matches!(event(), QueueEvent::Started(id) if id == active));
     queue.enqueue(background, Priority::Background);

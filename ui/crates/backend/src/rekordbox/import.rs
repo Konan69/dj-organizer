@@ -122,54 +122,55 @@ struct MemberRow {
     date: Option<String>,
 }
 
-struct Snapshot {
-    tracks: Vec<TrackImport>,
-    cues: Vec<CueRow>,
+struct Organize {
     tags: Vec<TreeRow>,
     tag_links: Vec<MemberRow>,
     playlists: Vec<PlaylistImport>,
     members: Vec<MemberRow>,
 }
 
+struct Snapshot {
+    tracks: Vec<TrackImport>,
+    cues: Vec<CueRow>,
+    organize: Option<Organize>,
+}
+
 impl Backend {
     pub fn import_rekordbox(&self) -> Result<ImportReport> {
         dump::ensure_readable()?;
+        let db = self.rekordbox_master()?;
+        self.import_snapshot(&db, db.get_local_usn()?, true)
+    }
+
+    pub fn sync_rekordbox(&self) -> Result<bool> {
+        if !super::master_db().is_ok_and(|path| path.exists()) {
+            return Ok(false);
+        }
+        let db = self.rekordbox_master()?;
+        let usn = db.get_local_usn()?;
+        if self.store.lock().unwrap().meta_get("rekordbox_usn")? == Some(usn.to_string()) {
+            return Ok(false);
+        }
+        self.import_snapshot(&db, usn, false)?;
+        Ok(true)
+    }
+
+    fn import_snapshot(&self, db: &MasterDb, usn: i32, organize: bool) -> Result<ImportReport> {
         let mut report = ImportReport::default();
-        let snapshot = Snapshot::read(&self.rekordbox_master()?, &mut report)?;
+        let snapshot = Snapshot::read(db, organize, &mut report)?;
         let root = library_dir().ok();
         let mut store = self.store.lock().unwrap();
         let tx = store.conn.transaction()?;
         snapshot.write(&tx, root.as_deref(), &mut report)?;
+        crate::store::set_meta(&tx, "rekordbox_usn", &usn.to_string())?;
         tx.commit()?;
         Ok(report)
     }
 }
 
-impl Snapshot {
-    fn read(db: &MasterDb, report: &mut ImportReport) -> Result<Self> {
+impl Organize {
+    fn read(db: &MasterDb, report: &mut ImportReport, issues: &mut usize) -> Result<Self> {
         let mut conn = db.pool.get()?;
-        let rows: Vec<TrackRow> = diesel::sql_query(
-            "SELECT c.ID AS id, COALESCE(c.FolderPath, '') AS path, c.Title AS title,
-                    a.Name AS artist, c.BPM AS bpm, NULLIF(k.ScaleName, '') AS key,
-                    c.Commnt AS comment, c.AnalysisDataPath AS analysis, c.TrackNo AS track_no,
-                    c.FileSize AS file_size, c.BitRate AS bit_rate, c.Length AS length,
-                    c.Rating AS rating, NULLIF(col.Commnt, '') AS color, NULLIF(g.Name, '') AS genre,
-                    NULLIF(al.Name, '') AS album, NULLIF(l.Name, '') AS label,
-                    NULLIF(r.Name, '') AS remixer, c.ReleaseYear AS year,
-                    c.StockDate AS stock_date, c.DateCreated AS date_created, c.DJPlayCount AS play_count
-             FROM djmdContent c
-             LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
-             LEFT JOIN djmdKey k ON k.ID = c.KeyID
-             LEFT JOIN djmdColor col ON col.ID = NULLIF(c.ColorID, '0')
-             LEFT JOIN djmdGenre g ON g.ID = c.GenreID
-             LEFT JOIN djmdAlbum al ON al.ID = c.AlbumID
-             LEFT JOIN djmdLabel l ON l.ID = c.LabelID
-             LEFT JOIN djmdArtist r ON r.ID = c.RemixerID
-             WHERE c.rb_local_deleted = 0
-             ORDER BY c.rowid",
-        )
-        .load(&mut conn)
-        .context("read rekordbox tracks")?;
         let tags = diesel::sql_query(
             "SELECT ID AS id, COALESCE(Name, '(unnamed)') AS name,
                     CASE WHEN Attribute = 0 THEN ParentID END AS parent, COALESCE(Seq, 0) AS sort
@@ -215,8 +216,6 @@ impl Snapshot {
         .load(&mut conn)
         .context("read rekordbox playlist members and plays")?;
         drop(conn);
-        let cues = dump::cue_rows(db).context("read rekordbox cues")?;
-
         let history_root = PlaylistImport {
             node: TreeRow {
                 id: "history".into(),
@@ -229,7 +228,6 @@ impl Snapshot {
             created_at: None,
         };
         let mut playlists = vec![history_root];
-        let mut issues = 0;
         for row in rows_playlist {
             let kind = match row.attribute {
                 0 => PlaylistKind::Playlist,
@@ -249,7 +247,7 @@ impl Snapshot {
                             }
                         }));
                     }
-                    Err(error) => push_issue(report, &mut issues, || {
+                    Err(error) => push_issue(report, issues, || {
                         format!("smart playlist {}: {error}", row.node.name)
                     }),
                 }
@@ -261,6 +259,48 @@ impl Snapshot {
                 created_at: timestamp(row.date.as_deref()),
             });
         }
+        Ok(Self {
+            tags,
+            tag_links,
+            playlists,
+            members,
+        })
+    }
+}
+
+impl Snapshot {
+    fn read(db: &MasterDb, organize: bool, report: &mut ImportReport) -> Result<Self> {
+        let mut conn = db.pool.get()?;
+        let rows: Vec<TrackRow> = diesel::sql_query(
+            "SELECT c.ID AS id, COALESCE(c.FolderPath, '') AS path, c.Title AS title,
+                    a.Name AS artist, c.BPM AS bpm, NULLIF(k.ScaleName, '') AS key,
+                    c.Commnt AS comment, c.AnalysisDataPath AS analysis, c.TrackNo AS track_no,
+                    c.FileSize AS file_size, c.BitRate AS bit_rate, c.Length AS length,
+                    c.Rating AS rating, NULLIF(col.Commnt, '') AS color, NULLIF(g.Name, '') AS genre,
+                    NULLIF(al.Name, '') AS album, NULLIF(l.Name, '') AS label,
+                    NULLIF(r.Name, '') AS remixer, c.ReleaseYear AS year,
+                    c.StockDate AS stock_date, c.DateCreated AS date_created, c.DJPlayCount AS play_count
+             FROM djmdContent c
+             LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
+             LEFT JOIN djmdKey k ON k.ID = c.KeyID
+             LEFT JOIN djmdColor col ON col.ID = NULLIF(c.ColorID, '0')
+             LEFT JOIN djmdGenre g ON g.ID = c.GenreID
+             LEFT JOIN djmdAlbum al ON al.ID = c.AlbumID
+             LEFT JOIN djmdLabel l ON l.ID = c.LabelID
+             LEFT JOIN djmdArtist r ON r.ID = c.RemixerID
+             WHERE c.rb_local_deleted = 0
+             ORDER BY c.rowid",
+        )
+        .load(&mut conn)
+        .context("read rekordbox tracks")?;
+        drop(conn);
+        let mut issues = 0;
+        let organize = if organize {
+            Some(Organize::read(db, report, &mut issues)?)
+        } else {
+            None
+        };
+        let cues = dump::cue_rows(db).context("read rekordbox cues")?;
         let share = db.share_directory();
         let tracks = rows
             .into_iter()
@@ -296,10 +336,7 @@ impl Snapshot {
         Ok(Self {
             tracks,
             cues,
-            tags,
-            tag_links,
-            playlists,
-            members,
+            organize,
         })
     }
 
@@ -447,8 +484,10 @@ impl Snapshot {
         }
 
         import_cues(tx, self.cues, &tracks, report)?;
-        import_tags(tx, self.tags, self.tag_links, &tracks, report)?;
-        import_playlists(tx, self.playlists, self.members, &tracks, report)?;
+        if let Some(organize) = self.organize {
+            import_tags(tx, organize.tags, organize.tag_links, &tracks, report)?;
+            import_playlists(tx, organize.playlists, organize.members, &tracks, report)?;
+        }
         Ok(())
     }
 }
@@ -895,20 +934,22 @@ mod tests {
                 },
             ],
             cues: Vec::new(),
-            tags: vec![TreeRow {
-                id: "tag-cat".into(),
-                name: "Vibe".into(),
-                parent: None,
-                sort: 1,
-            }],
-            tag_links: vec![MemberRow {
-                group_id: "tag-cat".into(),
-                content_id: "rb-1".into(),
-                sort: 1,
-                date: None,
-            }],
-            playlists,
-            members: Vec::new(),
+            organize: Some(Organize {
+                tags: vec![TreeRow {
+                    id: "tag-cat".into(),
+                    name: "Vibe".into(),
+                    parent: None,
+                    sort: 1,
+                }],
+                tag_links: vec![MemberRow {
+                    group_id: "tag-cat".into(),
+                    content_id: "rb-1".into(),
+                    sort: 1,
+                    date: None,
+                }],
+                playlists,
+                members: Vec::new(),
+            }),
         }
     }
 

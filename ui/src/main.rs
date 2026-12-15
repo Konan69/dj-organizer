@@ -431,6 +431,23 @@ fn setup(s: &mut State, wake: Waker) {
         let queue_bridge = bridge.clone();
         let queue = Arc::new(AnalysisQueue::start(backend.clone(), move |event| {
             match event {
+                QueueEvent::Synced(Ok(imported)) => {
+                    queue_bridge.post(move |s| {
+                        if let Some(queue) = &s.analysis_queue {
+                            let _ = queue.enqueue_missing();
+                        }
+                        s.sync_analysis_status();
+                        if imported {
+                            s.reload();
+                            s.refresh_analysis(&[]);
+                        }
+                    });
+                }
+                QueueEvent::Synced(Err(error)) => {
+                    queue_bridge.post(move |s| {
+                        s.notice = Some(format!("Could not read the rekordbox library: {error}"));
+                    });
+                }
                 QueueEvent::Finished(report) => {
                     let track = report.track_id;
                     queue_bridge.post(move |s| {
@@ -443,7 +460,6 @@ fn setup(s: &mut State, wake: Waker) {
                 }
             }
         }));
-        let _ = queue.enqueue_missing();
         let ui: Arc<dyn UiControl> = Arc::new(bridge.clone());
         let invalidator: Arc<dyn Invalidator> = Arc::new(bridge);
         let analysis: Arc<dyn AnalysisEnqueuer> = Arc::new(QueueEnqueuer {
