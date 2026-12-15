@@ -15,7 +15,7 @@ use backend::practice::{
 use backend::{Id, PlaylistKind};
 use midi::{Deck, EqBand, Flx4Bridge, Flx4Event, Flx4Status};
 use rune::{
-    Align, Color, El, GrowthSpec, ScrollSpec, Shape, TextEdit, TextStyle, Tx, canvas_with, col, el,
+    Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, TextEdit, TextStyle, Tx, canvas_with, col, el,
     row, text,
 };
 use rune_kit::{Kit, TextInput};
@@ -26,6 +26,7 @@ use crate::kit::{cover, icon, key_badge};
 use crate::views::{learn, perform, set};
 use crate::{State, Tab, clickable, keys, switch_tab};
 
+const WAVE_BARS: f64 = 4.0;
 const PLAYHEAD_TICK: Duration = Duration::from_millis(33);
 const LIVE_PUBLISH_INTERVAL: Duration = Duration::from_millis(120);
 const RECENT_CONTROLS: usize = 64;
@@ -193,7 +194,8 @@ pub(crate) struct PractiseState {
     engine: Option<LiveDeckEngine>,
     flx4: Flx4Bridge,
     flx4_status: Flx4Status,
-    show_controls: bool,
+    crate_key_filter: bool,
+    crate_bpm_filter: bool,
     restart: Option<[(f64, bool); 2]>,
     session_mode: SessionMode,
     crate_tab: CrateTab,
@@ -238,12 +240,13 @@ impl Default for PractiseState {
             engine: None,
             flx4,
             flx4_status,
-            show_controls: false,
+            crate_key_filter: false,
+            crate_bpm_filter: false,
             restart: None,
             session_mode: SessionMode::Drill,
             crate_tab: CrateTab::Collection,
             crate_search: TextEdit::default(),
-            wave_bars: 2.0,
+            wave_bars: WAVE_BARS,
             spectra: [None, None],
             selected_row: 0,
             headphone_cues: Vec::new(),
@@ -754,6 +757,15 @@ pub(crate) fn open_playlist(s: &mut State, id: Id) {
     switch_tab(s, Tab::Practise);
 }
 
+fn crate_reference(s: &State) -> (Option<keys::Camelot>, Option<f64>) {
+    let snap = current_snapshot(s);
+    let Some(idx) = snap.decks.iter().position(|d| d.is_master) else { return (None, None) };
+    let deck = &snap.decks[idx];
+    let facts = deck.track_id.or(s.practise.deck_tracks[idx]).and_then(|id| s.facts.get(&id));
+    (keys::parse(facts.and_then(|f| f.key.as_deref())),
+        facts.and_then(|f| f.bpm).map(|b| b * deck.rate).filter(|b| *b > 0.0))
+}
+
 fn crate_track_ids(s: &State) -> Vec<Id> {
     let Some(data) = &s.data else {
         return Vec::new();
@@ -765,8 +777,23 @@ fn crate_track_ids(s: &State) -> Vec<Id> {
         return data.tracks.iter().map(|t| t.id).collect();
     }
     let query = s.practise.crate_search.text.trim().to_lowercase();
-    let matches = |t: &backend::Track| query.is_empty() || t.name().to_lowercase().contains(&query)
-        || t.artist.as_ref().is_some_and(|a| a.to_lowercase().contains(&query));
+    let (key, bpm) = crate_reference(s);
+    let matches = |t: &backend::Track| {
+        let facts = s.facts.get(&t.id);
+        if s.practise.crate_key_filter && let Some(reference) = key {
+            let Some(candidate) = keys::parse(facts.and_then(|f| f.key.as_deref())) else { return false };
+            let (a, b) = (reference.rank(), candidate.rank());
+            if a/2 != b/2 && !(a%2 == b%2 && matches!((b/2 - a/2).rem_euclid(12), 1 | 11)) {
+                return false;
+            }
+        }
+        if s.practise.crate_bpm_filter && let Some(reference) = bpm
+            && !facts.and_then(|f| f.bpm).is_some_and(|b| (b - reference).abs() <= reference * 0.06) {
+            return false;
+        }
+        query.is_empty() || t.name().to_lowercase().contains(&query)
+            || t.artist.as_ref().is_some_and(|a| a.to_lowercase().contains(&query))
+    };
     match &s.practise.crate_tab {
         CrateTab::YourTakes => Vec::new(),
         CrateTab::HeadphoneCues => s.practise.headphone_cues.iter().copied()
@@ -1221,12 +1248,12 @@ fn track_meta(s: &State, id: Option<Id>) -> (String, String, Option<f64>, Option
 
 fn phrase_meter(analysis: &Analysis, position: f64) -> El {
     let position = position + 0.5 / f64::from(audio::DEFAULT_SAMPLE_RATE);
-    let mut meter = col().w(104.0).h(50.0).center().gap(1.0).fill(rb_well());
+    let mut meter = col().w(104.0).h(36.0).center().fill(rb_well());
     if let Some(p) = analysis.phrases.iter().find(|p| p.start <= position && position < p.end) {
         let (color, _) = phrase_palette(&p.label);
         let mut label = p.label.to_lowercase();
         if let Some(initial) = label.get_mut(..1) { initial.make_ascii_uppercase(); }
-        meter = meter.child(text(label).font(TextStyle::new(13.0,650.0))
+        meter = meter.child(text(label).font(TextStyle::new(12.0,650.0))
             .color(color.mix(Color::WHITE,0.44)).truncate());
         let start = analysis.beats.partition_point(|b| b.time < p.start - 0.05);
         let bars = analysis.beats[start..].iter().take_while(|b| b.time < p.end - 0.05).filter(|b| b.beat==1);
@@ -1234,7 +1261,7 @@ fn phrase_meter(analysis: &Analysis, position: f64) -> El {
         if total > 0 {
             let current = bars.take_while(|b| b.time <= position).count().max(1);
             meter = meter.child(text(format!("{current} / {total}"))
-                .font(TextStyle::new(16.0,650.0).features("'tnum' 1")).color(rb_ink()));
+                .font(TextStyle::new(14.0,650.0).features("'tnum' 1")).color(rb_ink()));
         }
     }
     meter
@@ -1433,7 +1460,7 @@ fn phrase_ribbon(
             .h(19.0)
             .pl(8.0)
             .center_y()
-            .fill(srgb_color(0x1b, 0x1b, 0x22))
+            .fill(rb_well())
             .child(
                 text(label)
                     .font(TextStyle::new(12.0, 600.0))
@@ -1462,85 +1489,122 @@ fn circle_points(cx: f32, cy: f32, r: f32, start_angle: f32, sweep: f32, segs: u
         .collect()
 }
 
-fn jog_wheel(bpm: f64, pitch_percent: f32, angle: f32) -> El {
-    let bpm_str = if bpm > 0.0 { format!("{bpm:.2}") } else { "—".into() };
-    let sign = if pitch_percent > 0.05 { "+" } else { "" };
-    let pitch_str = format!("{sign}{pitch_percent:.1}% ±6");
-    let wheel = canvas_with(move |[w, h], _| {
-        let cx = w * 0.5;
-        let cy = h * 0.5;
-        let mut shape = Shape::new().view_box(w, h);
-        shape = shape
-            .fill(circle_points(cx, cy, 45.0, 0.0, TAU, 48), srgb_color(0x0d, 0x0d, 0x10))
-            .stroke(circle_points(cx, cy, 45.0, 0.0, TAU, 48), 1.5, Color::WHITE.alpha(0.16))
-            .stroke(circle_points(cx, cy, 41.0, 0.0, TAU, 48), 3.0, Color::WHITE.alpha(0.22))
-            .stroke(circle_points(cx, cy, 41.0, angle, TAU * 0.42, 32), 3.0, Color::WHITE)
-            .fill(circle_points(cx, cy, 35.0, 0.0, TAU, 40), srgb_color(0x09, 0x09, 0x0c));
-        shape
-    })
-    .absolute(0.0, 0.0)
-    .size(96.0, 96.0);
-
-    el().size(96.0, 96.0)
-        .child(wheel)
-        .child(
-            col()
-                .absolute(0.0, 0.0)
-                .size(96.0, 96.0)
-                .center()
-                .gap(1.0)
-                .child(
-                    text(bpm_str)
-                        .font(TextStyle::new(15.5, 700.0).features("'tnum' 1"))
-                        .color(Color::WHITE),
-                )
-                .child(
-                    text(pitch_str)
-                        .font(TextStyle::new(9.5, 600.0).features("'tnum' 1"))
-                        .color(srgb_color(0x9a, 0x9a, 0xa6)),
-                ),
-        )
+pub(crate) fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.agent.open || s.modal.is_some() || event.mods.alt || event.mods.logo || event.mods.shift {
+        return false;
+    }
+    if tx.text_focused() {
+        if event.key == Key::Escape { tx.blur(); return true; }
+        return false;
+    }
+    if event.mods.ctrl || event.mods.cmd {
+        let deck = match event.key { Key::Left => Deck::One, Key::Right => Deck::Two, _ => return false };
+        if !tx.key_repeat() && let Some(&id) = crate_track_ids(s).get(s.practise.selected_row) {
+            load_deck(s, deck, id, None);
+        }
+        return true;
+    }
+    enum Keyed { Search, Xfader(f32), Deck(Deck, DeckAction) }
+    let action = match &event.key {
+        Key::Left => Keyed::Xfader(0.0),
+        Key::Right => Keyed::Xfader(1.0),
+        Key::Up => Keyed::Xfader(0.5),
+        Key::Text(t) => match t.to_ascii_lowercase().as_str() {
+            "/" => Keyed::Search,
+            "1" => Keyed::Deck(Deck::One, DeckAction::Play),   "0" => Keyed::Deck(Deck::Two, DeckAction::Play),
+            "2" => Keyed::Deck(Deck::One, DeckAction::Sync),   "9" => Keyed::Deck(Deck::Two, DeckAction::Sync),
+            "q" => Keyed::Deck(Deck::One, DeckAction::Cue),    "p" => Keyed::Deck(Deck::Two, DeckAction::Cue),
+            "w" => Keyed::Deck(Deck::One, DeckAction::HotCue(0)), "o" => Keyed::Deck(Deck::Two, DeckAction::HotCue(0)),
+            "e" => Keyed::Deck(Deck::One, DeckAction::HotCue(1)), "i" => Keyed::Deck(Deck::Two, DeckAction::HotCue(1)),
+            "r" => Keyed::Deck(Deck::One, DeckAction::HotCue(2)), "u" => Keyed::Deck(Deck::Two, DeckAction::HotCue(2)),
+            "t" => Keyed::Deck(Deck::One, DeckAction::HotCue(3)), "y" => Keyed::Deck(Deck::Two, DeckAction::HotCue(3)),
+            "a" => Keyed::Deck(Deck::One, DeckAction::LoopToggle), "l" => Keyed::Deck(Deck::Two, DeckAction::LoopToggle),
+            "s" => Keyed::Deck(Deck::One, DeckAction::LoopHalf),   "j" => Keyed::Deck(Deck::Two, DeckAction::LoopHalf),
+            "d" => Keyed::Deck(Deck::One, DeckAction::LoopDouble), "k" => Keyed::Deck(Deck::Two, DeckAction::LoopDouble),
+            "3" => Keyed::Deck(Deck::One, DeckAction::JumpBack),   "7" => Keyed::Deck(Deck::Two, DeckAction::JumpBack),
+            "4" => Keyed::Deck(Deck::One, DeckAction::JumpForward),"8" => Keyed::Deck(Deck::Two, DeckAction::JumpForward),
+            "z" => Keyed::Deck(Deck::One, DeckAction::PhrasePrev), "," => Keyed::Deck(Deck::Two, DeckAction::PhrasePrev),
+            "x" => Keyed::Deck(Deck::One, DeckAction::PhraseNext), "." => Keyed::Deck(Deck::Two, DeckAction::PhraseNext),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if tx.key_repeat() { return true; }
+    match action {
+        Keyed::Xfader(v) => apply_control(s, Flx4Event::Crossfader { value: v }),
+        Keyed::Deck(deck, a) => deck_action(s, deck, a),
+        Keyed::Search => {
+            s.practise.crate_search = TextEdit::default();
+            s.practise.selected_row = 0;
+            tx.focus("crate-search", true);
+        }
+    }
+    true
 }
 
-fn pad_button(
-    title: impl Into<String>,
-    sub: impl Into<String>,
-    border: Color,
-    title_color: Color,
-    sub_color: Color,
-    key: String,
-    action: impl Fn(&mut State) + 'static,
-) -> El {
-    let label = title.into();
-    let sub_label = sub.into();
-    clickable(
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .h(36.0)
-            .px(6.0)
-            .py(4.0)
-            .justify_between()
-            .radius(3.0)
-            .fill(rb_well())
-            .hover_fill(rb_ctrl())
-            .border(1.0, border)
-            .child(
-                text(label.clone())
-                    .font(TextStyle::new(10.5, 650.0).features("'tnum' 1"))
-                    .color(title_color)
-                    .truncate(),
-            )
-            .child(
-                text(sub_label)
-                    .font(TextStyle::new(9.0, 600.0).features("'tnum' 1"))
-                    .color(sub_color)
-                    .truncate(),
-            ),
-        label,
-        key,
-        action,
-    )
+#[derive(Clone, Copy)]
+enum DeckAction { Play, Cue, Sync, HotCue(u8), LoopToggle, LoopHalf, LoopDouble, JumpBack, JumpForward, PhrasePrev, PhraseNext }
+
+fn deck_action(s: &mut State, deck: Deck, action: DeckAction) {
+    use midi::PadMode::{BeatJump, HotCue};
+    match action {
+        DeckAction::Play => apply_control(s, Flx4Event::PlayPause { deck, pressed: true }),
+        DeckAction::Cue => {
+            apply_control(s, Flx4Event::Cue { deck, pressed: true });
+            apply_control(s, Flx4Event::Cue { deck, pressed: false });
+        }
+        DeckAction::Sync => {
+            if current_snapshot(s).decks.iter().any(|d| d.bpm <= 0.0) {
+                s.notice = Some("Tempo sync needs a BPM on both decks.".into());
+                return;
+            }
+            let enabled = !current_snapshot(s).decks[deck.index()].sync_enabled;
+            ensure_engine(s).set_sync(deck, enabled);
+            publish_live_state(s);
+        }
+        DeckAction::HotCue(i) => apply_control(s, Flx4Event::Pad { deck, mode: HotCue, index: i, pressed: true }),
+        DeckAction::LoopToggle => apply_control(s, Flx4Event::LoopToggle { deck, pressed: true }),
+        DeckAction::LoopHalf => apply_control(s, Flx4Event::LoopHalve { deck }),
+        DeckAction::LoopDouble => apply_control(s, Flx4Event::LoopDouble { deck }),
+        DeckAction::JumpBack | DeckAction::JumpForward => {
+            let index = if matches!(action, DeckAction::JumpBack) { 1 } else { 6 };
+            apply_control(s, Flx4Event::Pad { deck, mode: BeatJump, index, pressed: true });
+            apply_control(s, Flx4Event::Pad { deck, mode: BeatJump, index, pressed: false });
+        }
+        DeckAction::PhrasePrev | DeckAction::PhraseNext => {
+            let snap = current_snapshot(s).decks[deck.index()];
+            let Some(a) = snap.track_id.or(s.practise.deck_tracks[deck.index()])
+                .and_then(|id| s.practise.deck_analyses.get(&id).cloned()) else { return };
+            let pos = snap.position_sec;
+            let target = if matches!(action, DeckAction::PhraseNext) {
+                a.phrases.iter().map(|p| p.start).find(|&t| t > pos + 0.05)
+            } else {
+                a.phrases.iter().map(|p| p.start).filter(|&t| t < pos - 0.5).last()
+            };
+            if let Some(t) = target { ensure_engine(s).seek(deck, t); publish_live_state(s); }
+        }
+    }
+}
+
+fn tint(deck: Deck) -> Color {
+    match deck {
+        Deck::One => srgb_color(93, 190, 255),
+        Deck::Two => srgb_color(255, 133, 98),
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn mirrored<const N: usize>(deck: Deck, mut items: [El; N]) -> [El; N] {
+    if deck == Deck::Two { items.reverse(); }
+    items
+}
+
+fn deck_button(deck: Deck, suffix: &str, label: String, body: El, action: DeckAction) -> El {
+    clickable(body.center().hover_fill(rb_hdr()), label, format!("deck-{}-{suffix}", deck.number()),
+        move |s| deck_action(s, deck, action))
 }
 
 fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
@@ -1559,41 +1623,36 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
     let elapsed = snap.position_sec.clamp(0.0, duration.max(0.0));
     let remaining = (duration - elapsed).max(0.0);
     let key_str = fact_key.as_deref().unwrap_or("--");
-    let tint = if idx == 0 { srgb_color(93, 190, 255) } else { srgb_color(255, 133, 98) };
-    let header = row().h(70.0).px(14.0).gap(12.0).center_y().fill(rb_hdr())
-        .child(text(deck.number().to_string()).font(TextStyle::new(24.0, 700.0)).color(tint))
+    let tint = tint(deck);
+    let n = deck.number();
+    let header = row().h(40.0).gap(12.0).center_y()
+        .child(text(deck.number().to_string()).font(TextStyle::new(18.0, 700.0).features("'tnum' 1")).color(tint))
         .child(match track_id {
-            Some(id) => cover(s, id, 44.0),
-            None => el().size(44.0, 44.0).fill(rb_well()),
+            Some(id) => cover(s, id, 32.0),
+            None => el().size(32.0, 32.0).fill(rb_well()),
         })
-        .child(col().grow(1.0).min_w(0.0).gap(3.0)
-            .child(text(title).font(TextStyle::new(16.0, 700.0)).color(rb_ink()).truncate())
+        .child(col().grow(1.0).min_w(0.0)
+            .child(text(title).font(TextStyle::new(15.0, 650.0)).color(rb_ink()).truncate())
             .child(row().center_y().gap(8.0)
                 .child(key_badge(Some(key_str), true))
                 .child(text(artist).font(TextStyle::new(12.0, 500.0)).color(rb_sec()).truncate().shrink())))
-        .child(col().gap(2.0)
-            .child(text(format_deck_time(remaining, true)).font(TextStyle::new(17.0, 650.0).features("'tnum' 1")).color(rb_ink()))
-            .child(text(format_deck_time(elapsed, false)).font(TextStyle::new(12.0, 550.0).features("'tnum' 1")).color(rb_sec())))
-        .child(col().gap(1.0)
+        .child(col()
+            .child(text(format_deck_time(remaining, true)).key(format!("deck-{n}-remaining")).font(TextStyle::new(18.0, 650.0).features("'tnum' 1")).color(rb_ink()))
+            .child(text(format_deck_time(elapsed, false)).key(format!("deck-{n}-elapsed")).font(TextStyle::new(11.0, 550.0).features("'tnum' 1")).color(rb_sec())))
+        .child(col()
             .child(text(if effective_bpm > 0.0 { format!("{effective_bpm:.2}") } else { "—".into() })
-                .font(TextStyle::new(22.0, 700.0).features("'tnum' 1")).color(tint))
-            .child(text(format!("BPM  {:+.1}%", snap.pitch_percent)).font(TextStyle::new(10.0, 600.0)).color(rb_sec())))
-        .child(clickable(el().h(28.0).px(8.0).center().radius(4.0).fill(rb_ctrl())
-            .child(text(if snap.is_master { "Master" } else { "Tempo sync" }).font(TextStyle::new(11.0, 650.0))
-                .color(if snap.sync_enabled { tint } else if snap.is_master { rb_amber() } else { rb_sec() })),
-            format!("Sync deck {}", deck.number()), format!("deck-{}-sync", deck.number()), move |s| {
-                if current_snapshot(s).decks.iter().any(|d| d.bpm <= 0.0) {
-                    s.notice = Some("Tempo sync needs a BPM on both decks.".into());
-                    return;
-                }
-                let enabled = !current_snapshot(s).decks[idx].sync_enabled;
-                ensure_engine(s).set_sync(deck, enabled);
-                publish_live_state(s);
-            }));
+                .font(TextStyle::new(20.0, 700.0).features("'tnum' 1")).color(tint))
+            .child(text(format!("BPM  {:+.1}%", snap.pitch_percent)).font(TextStyle::new(11.0, 600.0).features("'tnum' 1")).color(rb_sec())))
+        .child(deck_button(deck, "sync", format!("Sync deck {n} {}", on_off(snap.sync_enabled)),
+            el().size(64.0, 28.0).radius(4.0).fill(rb_ctrl())
+                .child(text(if snap.is_master && !snap.sync_enabled { "Master" } else { "Sync" })
+                    .font(TextStyle::new(12.0, 650.0))
+                    .color(if snap.sync_enabled { tint } else if snap.is_master { rb_amber() } else { rb_sec() })),
+            DeckAction::Sync));
     let played_frac = if duration > 0.0 { (elapsed / duration) as f32 } else { 0.0 };
     let has_phrases = analysis.as_ref().is_some_and(|a| !a.phrases.is_empty());
     let overview = col().grow(1.0).min_w(0.0)
-        .child(overview_wave(analysis.clone(), overview, played_frac, if has_phrases { 44.0 } else { 30.0 })
+        .child(overview_wave(analysis.clone(), overview, played_frac, if has_phrases { 30.0 } else { 16.0 })
             .key(format!("deck-{}-seek", deck.number()))
             .on_drag(move |s: &mut State, drag, _| {
                 if !drag.cancelled() && drag.w > 0.0 && duration > 0.0 {
@@ -1603,53 +1662,117 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
             }))
         .child(phrase_ribbon(s, track_id, analysis.as_deref(), duration));
 
-    let mut row_overview = row().center_y().fill(rb_black());
-    if let Some(a) = analysis.as_deref().filter(|a| !a.phrases.is_empty()) {
-        let meter = phrase_meter(a, elapsed);
-        row_overview = if idx == 0 {
-            row_overview.child(overview).child(meter)
-        } else {
-            row_overview.child(meter).child(overview)
-        };
-    } else {
-        row_overview = row_overview.child(overview);
+    let meter = analysis.as_deref().map_or_else(|| el().size(104.0, 36.0), |a| phrase_meter(a, elapsed));
+    let cue = deck_button(deck, "cue", format!("Cue deck {n}"),
+        el().size(52.0, 32.0).radius(6.0).fill(rb_ctrl())
+            .child(text("Cue").font(TextStyle::new(12.0, 650.0)).color(rb_amber())), DeckAction::Cue);
+    let play = deck_button(deck, "play", format!("{} deck {n}", if snap.playing { "Pause" } else { "Play" }),
+        el().size(52.0, 32.0).radius(6.0).fill(if snap.playing { tint } else { rb_ctrl() })
+            .child(icon(if snap.playing { "pause" } else { "play" }, 16.0,
+                if snap.playing { rb_black() } else { tint })), DeckAction::Play);
+    let mut phrases = row().gap(2.0);
+    for (suffix, label, glyph, action) in [
+        ("phrase-prev", "Previous", "◀◀", DeckAction::PhrasePrev),
+        ("phrase-next", "Next", "▶▶", DeckAction::PhraseNext),
+    ] {
+        phrases = phrases.child(deck_button(deck, suffix, format!("{label} phrase deck {n}"),
+            el().size(28.0, 28.0).radius(4.0).fill(rb_ctrl())
+                .child(text(glyph).font(TextStyle::new(10.0, 700.0)).color(rb_sec())), action));
     }
-    let mut panel = col().grow(1.0).min_w(0.0).fill(rb_panel()).child(header).child(row_overview);
+    let transport = row().h(40.0).center_y().gap(16.0).children(mirrored(deck, [
+        row().gap(8.0).children(mirrored(deck, [cue, play])), phrases, el().grow(1.0),
+    ]));
+    let content = col().grow(1.0).min_w(0.0).gap(4.0).child(header)
+        .child(row().h(36.0).fill(rb_black()).children(mirrored(deck, [overview, meter])))
+        .child(transport);
+    row().grow(1.0).min_w(0.0).h(136.0).center_y().px(12.0).gap(12.0)
+        .children(mirrored(deck, [fader(Fader::Tempo(deck), snap.pitch_percent), content]))
+}
 
-    let bands = [
-        ("Low", srgb_color(0xb5, 0x3a, 0x54)),
-        ("Mid", srgb_color(0xb5, 0x84, 0x2a)),
-        ("High", srgb_color(0x2b, 0x6c, 0xc4)),
-    ];
-    let mut cuts = row()
-        .h(28.0)
-        .center_y()
-        .gap(6.0);
-    if deck == Deck::One {
-        cuts = cuts.justify_end();
-    }
-    cuts = cuts.child(
-        text("EQ CUT")
-            .font(TextStyle::new(9.5, 700.0))
-            .color(rb_dim()),
-    );
-    for (band, (label, border_col)) in bands.into_iter().enumerate() {
+#[derive(Clone, Copy)]
+enum Fader { Cross, Channel(Deck), Tempo(Deck) }
+
+fn fader(kind: Fader, value: f32) -> El {
+    let pct = (value * 100.0).round();
+    let (key, label, w, h, position, detents): (_, _, _, _, _, &[_]) = match kind {
+        Fader::Cross => ("proto-xfader".to_owned(), format!("Crossfader {pct}%"),
+            240.0, 28.0, value, &[("left", 0.0), ("mid", 0.5), ("right", 1.0)]),
+        Fader::Channel(d) => (format!("deck-{}-fader", d.number()), format!("Volume deck {} {pct}%", d.number()),
+            28.0, 88.0, 1.0 - value, &[("up", 0.0), ("down", 1.0)]),
+        Fader::Tempo(d) => (format!("deck-{}-tempo", d.number()), format!("Tempo deck {} {value:+.1}%", d.number()),
+            28.0, 112.0, (value / 8.0).clamp(-1.0, 1.0) * 0.5 + 0.5, &[("reset", 0.5)]),
+    };
+    let horizontal = matches!(kind, Fader::Cross);
+    let length: f32 = if horizontal { w } else { h };
+    let track = canvas_with(move |[w,h],_| {
+        let mut shape = Shape::new().view_box(w,h);
+        for &(_, t) in detents {
+            let p = t * (length - 1.0);
+            shape = shape.rect(if horizontal { [p,0.0,1.0,h] } else { [0.0,p,w,1.0] }, rb_hi());
+        }
+        if horizontal {
+            let x = (position*w).clamp(7.0, w-7.0);
+            shape.rect([x-7.0,2.0,14.0,24.0], rb_sec()).rect([x,2.0,1.0,24.0], rb_black())
+        } else {
+            let y = (position*h).clamp(5.0, h-5.0);
+            shape.rect([0.0,y-5.0,w,10.0], rb_sec()).rect([0.0,y,w,1.0], rb_black())
+        }
+    }).size(w,h);
+    el().key(&key).label(label).role("slider").size(w,h).fill(rb_well()).border(1.0,rb_line()).radius(4.0)
+        .child(track)
+        .children(detents.iter().map(|&(suffix,t)| {
+            let start = (length*t - 4.0).clamp(0.0, length-8.0);
+            let marker = el().key(format!("{key}-{suffix}"));
+            if horizontal { marker.absolute(start,0.0).size(8.0,h) }
+            else { marker.absolute(0.0,start).size(w,8.0) }
+        }))
+        .on_drag(move |s: &mut State, drag, _| {
+            if drag.cancelled() { return; }
+            let p = if horizontal { drag.x } else { drag.y };
+            let threshold = if matches!(kind, Fader::Tempo(_)) { 4.0 } else { 6.0 };
+            let t = detents.iter().map(|&(_,t)| t).find(|t| (p - t*length).abs() <= threshold)
+                .unwrap_or_else(|| (p/length).clamp(0.0,1.0));
+            apply_control(s, match kind {
+                Fader::Cross => Flx4Event::Crossfader { value: t },
+                Fader::Channel(deck) => Flx4Event::ChannelFader { deck, value: 1.0-t },
+                Fader::Tempo(deck) => Flx4Event::TempoFader { deck, value: 2.0*t-1.0 },
+            });
+        })
+        .on_double_press(move |s: &mut State| apply_control(s, match kind {
+            Fader::Cross => Flx4Event::Crossfader { value: 0.5 },
+            Fader::Channel(deck) => Flx4Event::ChannelFader { deck, value: 1.0 },
+            Fader::Tempo(deck) => Flx4Event::TempoFader { deck, value: 0.0 },
+        }))
+}
+
+fn channel(deck: Deck, snap: &LiveDeckSnapshot) -> El {
+    let idx = deck.index();
+    let n = deck.number();
+    let mut eq = col().gap(4.0);
+    for (band, kind, label, color) in [
+        (2, EqBand::High, "High", srgb_color(44,181,255)),
+        (1, EqBand::Mid, "Mid", srgb_color(186,115,255)),
+        (0, EqBand::Low, "Low", srgb_color(255,75,129)),
+    ] {
+        let value = snap.eq[band];
         let muted = snap.eq_kills[band];
-        cuts = cuts.child(clickable(
-            el().h(24.0)
-                .px(9.0)
-                .center()
-                .radius(3.0)
-                .fill(if muted { border_col } else { rb_ctrl() })
-                .hover_fill(if muted { border_col } else { rb_hdr() })
-                .child(
-                    text(label)
-                        .font(TextStyle::new(10.0, 650.0))
-                        .color(if muted { rb_ink() } else { rb_sec() }),
-                ),
-            format!("Cut {label} EQ"),
-            format!("deck-{}-eq-{band}", deck.number()),
-            move |s| {
+        let knob = canvas_with(move |[w,h],_| {
+            let arc = |amount| circle_points(13.0,13.0,10.5,TAU*0.375,TAU*0.75*amount,36);
+            Shape::new().view_box(w,h).stroke(arc(1.0),3.0,rb_hi()).stroke(arc(value),3.0,color)
+                .fill(circle_points(13.0,13.0,1.5,0.0,TAU,12),rb_ink())
+        }).size(26.0,26.0).key(format!("deck-{n}-eq-{band}-knob")).role("slider")
+            .label(format!("{label} deck {n} {}%", (value*100.0).round()))
+            .on_drag(move |s: &mut State, drag, _| {
+                if drag.phase == rune::Phase::Down { drag.data = value; return; }
+                let value = if drag.cancelled() { drag.data } else { (drag.data - drag.dy/150.0).clamp(0.0,1.0) };
+                apply_control(s, Flx4Event::Eq { deck, band: kind, value });
+            })
+            .on_double_press(move |s: &mut State| apply_control(s, Flx4Event::Eq { deck, band: kind, value: 0.5 }));
+        let kill = clickable(el().size(30.0,20.0).center().radius(4.0)
+            .fill(if muted { color.alpha(0.85) } else { rb_ctrl() }).hover_fill(rb_hdr())
+            .child(text(if band == 2 { "Hi" } else { label }).font(TextStyle::new(10.0,600.0))
+                .color(if muted { rb_black() } else { rb_sec() })),
+            format!("Cut {label} deck {n} {}", on_off(muted)), format!("deck-{n}-eq-{band}"), move |s| {
                 let next = !current_snapshot(s).decks[idx].eq_kills[band];
                 ensure_engine(s).set_eq_kill(deck, band, next);
                 if band == 0 {
@@ -1657,286 +1780,71 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                     record_manual_event(s, deck, "eq_low", if next { 0.0 } else { f64::from(low) });
                 }
                 publish_live_state(s);
-            },
-        ));
+            });
+        eq = eq.child(row().gap(4.0).center_y().children(mirrored(deck, [knob, kill])));
     }
-
-
-
-    let tp_col = row().gap(6.0).center_y()
-        .child(clickable(el().h(28.0).px(10.0).radius(4.0).center().fill(rb_ctrl())
-            .child(text("Cue").font(TextStyle::new(12.0, 650.0)).color(rb_amber())),
-            format!("Cue deck {}", deck.number()), format!("deck-{}-cue", deck.number()), move |s| {
-                apply_control(s, Flx4Event::Cue { deck, pressed: true });
-                apply_control(s, Flx4Event::Cue { deck, pressed: false });
-            }))
-        .child(clickable(el().size(38.0, 28.0).radius(4.0).center()
-            .fill(if snap.playing { tint } else { rb_ctrl() })
-            .child(icon(if snap.playing { "pause" } else { "play" }, 16.0, if snap.playing { rb_black() } else { tint })),
-            format!("{} deck {}", if snap.playing { "Pause" } else { "Play" }, deck.number()), format!("deck-{}-play", deck.number()), move |s| {
-                apply_control(s, Flx4Event::PlayPause { deck, pressed: true });
-            }));
-    let peak = snap.peak_level.clamp(0.0, 1.0);
-    panel = panel.child(row().center_y().px(12.0).h(42.0).gap(12.0)
-        .child(tp_col)
-        .child(el().grow(1.0).min_w(0.0).h(4.0).fill(rb_well())
-            .child(canvas_with(move |[w,h],_| Shape::new().view_box(w,h)
-                .rect([0.0,0.0,w*peak,h], if peak >= 0.98 { rb_red() } else { tint })).w_full().h_full()))
-        .child(cuts));
-    if !s.practise.show_controls {
-        return panel;
-    }
-    let loop_box = col()
-        .w(64.0)
-        .align(Align::Center)
-        .gap(4.0)
-        .px(4.0)
-        .py(6.0)
-        .radius(4.0)
-        .fill(rb_well())
-        .border(1.0, if snap.loop_active { rb_blue() } else { rb_line() })
-        .child(clickable(
-            text(snap.loop_bars.to_string())
-                .font(TextStyle::new(13.0, 700.0).features("'tnum' 1"))
-                .color(if snap.loop_active { rb_blue() } else { rb_ink() }),
-            "Toggle loop",
-            format!("deck-{}-loop-toggle", deck.number()),
-            move |s| {
-                let cur = current_snapshot(s).decks[idx];
-                ensure_engine(s).set_loop_bars(deck, cur.loop_bars, !cur.loop_active);
-                publish_live_state(s);
-            },
-        ))
-        .child(
-            row()
-                .gap(4.0)
-                .justify_center()
-                .child(clickable(
-                    el().px(6.0)
-                        .py(3.0)
-                        .radius(3.0)
-                        .fill(rb_ctrl())
-                        .border(1.0, rb_line())
-                        .child(text("<").font(TextStyle::new(9.5, 700.0)).color(rb_sec())),
-                    "Halve loop",
-                    format!("deck-{}-loop-half", deck.number()),
-                    move |s| {
-                        let cur = current_snapshot(s).decks[idx];
-                        let bars = (cur.loop_bars / 2).max(1);
-                        ensure_engine(s).set_loop_bars(deck, bars, cur.loop_active);
-                        publish_live_state(s);
-                    },
-                ))
-                .child(clickable(
-                    el().px(6.0)
-                        .py(3.0)
-                        .radius(3.0)
-                        .fill(rb_ctrl())
-                        .border(1.0, rb_line())
-                        .child(text(">").font(TextStyle::new(9.5, 700.0)).color(rb_sec())),
-                    "Double loop",
-                    format!("deck-{}-loop-dbl", deck.number()),
-                    move |s| {
-                        let cur = current_snapshot(s).decks[idx];
-                        let bars = cur.loop_bars.saturating_mul(2).min(64);
-                        ensure_engine(s).set_loop_bars(deck, bars, cur.loop_active);
-                        publish_live_state(s);
-                    },
-                )),
-        )
-        .child([("IN", Flx4Event::LoopIn { deck, pressed: true }),
-                ("OUT", Flx4Event::LoopOut { deck, pressed: true })]
-            .into_iter().fold(row().gap(4.0).justify_center(), |r, (label, event)| {
-                r.child(clickable(
-                    el().px(4.0).py(3.0).radius(3.0).fill(rb_ctrl())
-                        .child(text(label).font(TextStyle::new(9.0, 700.0)).color(rb_sec())),
-                    format!("Loop {label}"), format!("deck-{}-loop-{label}", deck.number()),
-                    move |s| apply_control(s, event),
-                ))
-            }));
-
-    let pads = build_pads(s, deck, snap, analysis.as_deref());
-    let rot = (elapsed * snap.rate * (33.33 / 60.0)) as f32 * TAU
-        + if deck == Deck::One { -0.5 } else { 0.35 };
-    let jog = jog_wheel(effective_bpm, snap.pitch_percent, rot);
-
-    let mut controls = row().px(12.0).py(8.0).center_y().gap(12.0).fill(rb_strip());
-    controls = if deck == Deck::One {
-        controls.child(pads).child(loop_box).child(jog)
-    } else {
-        controls.child(jog).child(loop_box).child(pads)
-    };
-    panel.child(controls)
+    let peak = snap.peak_level.clamp(0.0,1.0);
+    let meter = canvas_with(move |[w,h],_| Shape::new().view_box(w,h)
+        .rect([0.0,h*(1.0-peak),w,h*peak], if peak >= 0.98 { rb_red() } else { tint(deck) }))
+        .size(4.0,88.0).fill(rb_well());
+    row().center_y().gap(12.0).children(mirrored(deck, [
+        eq, row().gap(4.0).children(mirrored(deck, [meter, fader(Fader::Channel(deck), snap.fader)])),
+    ]))
 }
 
-fn build_pads(s: &State, deck: Deck, snap: &LiveDeckSnapshot, analysis: Option<&Analysis>) -> El {
-    if deck == Deck::One {
-        let section = |names: &[&str]| {
-            let a = analysis?;
-            let matches = |label: &str| names.iter().any(|n| label.to_lowercase().contains(n));
-            a.phrases.iter().find(|p| matches(&p.label)).map(|p| (p.label.clone(), p.start))
-                .or_else(|| a.cues.iter().find(|c| matches(&c.label)).map(|c| (c.label.clone(), c.time)))
-        };
-        let (intro, intro_time) = section(&["intro"]).unwrap_or_else(|| ("Start".into(), 0.0));
-        let (drop, drop_time) = section(&["drop", "chorus"]).unwrap_or_else(|| ("Cue".into(), snap.cue_sec));
-        let echo_on = snap.echo_send;
-        let top_row = row()
-            .gap(4.0)
-            .child(pad_button(
-                if s.practise.restart.is_some() { "Retry" } else { "-8 Bars" },
-                "Both decks",
-                rb_amber(),
-                rb_ink(),
-                rb_amber(),
-                "d1-pad-rew8".into(),
-                |s| {
-                    retry(s);
-                },
-            ))
-            .child(pad_button(
-                "16",
-                "Jump",
-                rb_line(),
-                rb_sec(),
-                rb_dim(),
-                "d1-pad-j16".into(),
-                |s| {
-                    ensure_engine(s).jump_bars(Deck::One, 16);
-                    publish_live_state(s);
-                },
-            ))
-            .child(pad_button(
-                intro,
-                format_mmss(intro_time),
-                rb_blue(),
-                rb_ink(),
-                rb_dim(),
-                "d1-pad-intro".into(),
-                move |s| {
-                    ensure_engine(s).seek(Deck::One, intro_time);
-                    publish_live_state(s);
-                },
-            ))
-            .child(pad_button(
-                drop,
-                format_mmss(drop_time),
-                rb_green(),
-                rb_ink(),
-                rb_dim(),
-                "d1-pad-drop1".into(),
-                move |s| {
-                    ensure_engine(s).seek(Deck::One, drop_time);
-                    publish_live_state(s);
-                },
-            ));
-        let bot_row = row()
-            .gap(4.0)
-            .child(pad_button(
-                "32",
-                "Jump",
-                rb_line(),
-                rb_sec(),
-                rb_dim(),
-                "d1-pad-j32".into(),
-                |s| {
-                    ensure_engine(s).jump_bars(Deck::One, 32);
-                    publish_live_state(s);
-                },
-            ))
-            .child(pad_button(
-                "64",
-                "Jump",
-                rb_line(),
-                rb_sec(),
-                rb_dim(),
-                "d1-pad-j64".into(),
-                |s| {
-                    ensure_engine(s).jump_bars(Deck::One, 64);
-                    publish_live_state(s);
-                },
-            ))
-            .child(pad_button(
-                "Echo",
-                if echo_on { "ON" } else { "3/4" },
-                if echo_on { rb_blue() } else { rb_line() },
-                if echo_on { rb_ink() } else { rb_sec() },
-                if echo_on { rb_blue() } else { rb_dim() },
-                "d1-pad-echo".into(),
-                |s| {
-                    let next = !current_snapshot(s).decks[0].echo_send;
-                    ensure_engine(s).set_echo(Deck::One, next);
-                    publish_live_state(s);
-                },
-            ))
-            .child(pad_button(
-                if s.practise.active_attempt.is_some() { "Flag" } else { "Set start" },
-                if s.practise.active_attempt.is_some() { "This take" } else { "Both decks" },
-                rb_line(), rb_sec(), rb_dim(), "d1-pad-mark".into(),
-                |s| {
-                    if s.practise.active_attempt.is_some() {
-                        record_manual_event(s, Deck::One, "mark", 1.0);
-                        s.practise.live_coach = Some(("Flag added to this take".into(), AttemptRating::Unrated));
-                    } else {
-                        s.practise.restart = Some(current_snapshot(s).decks.map(|d| (d.position_sec, d.playing)));
-                    }
-                },
-            ));
-        col().grow(1.0).min_w(0.0).gap(4.0).child(top_row).child(bot_row)
-    } else {
-        let letters = ["A", "B", "C", "D", "E", "F", "G"];
-        let make_pad = |idx: usize| {
-            let target = snap.hot_cues[idx];
-            pad_button(
-                letters[idx],
-                target.map_or_else(|| "Set cue".into(), format_mmss),
-                if target.is_some() { rb_blue() } else { rb_line() },
-                if target.is_some() { rb_ink() } else { rb_sec() },
-                rb_dim(),
-                format!("d2-pad-{idx}"),
-                move |s| apply_control(s, Flx4Event::Pad {
-                    deck, mode: midi::PadMode::HotCue, index: idx as u8, pressed: true,
-                }),
-            )
-        };
-
-        let next_track_id = next_crate_track(s, s.practise.deck_tracks[1]);
-        let top_row = row()
-            .gap(4.0)
-            .child(make_pad(0))
-            .child(make_pad(1))
-            .child(make_pad(2))
-            .child(make_pad(3));
-        let bot_row = row()
-            .gap(4.0)
-            .child(make_pad(4))
-            .child(make_pad(5))
-            .child(make_pad(6))
-            .child(pad_button(
-                "Next",
-                "Load",
-                rb_amber(),
-                rb_ink(),
-                rb_amber(),
-                "d2-pad-next".into(),
-                move |s| {
-                    if let Some(id) = next_track_id {
-                        load_deck(s, Deck::Two, id, None);
-                    }
-                },
-            ));
-        col().grow(1.0).min_w(0.0).gap(4.0).child(top_row).child(bot_row)
-    }
+fn mixer(snap: &LiveEngineSnapshot) -> El {
+    let digit = |d: Deck| text(d.number().to_string()).w(12.0)
+        .font(TextStyle::new(12.0,700.0).features("'tnum' 1")).color(tint(d));
+    col().w(360.0).h(136.0).px(12.0).py(8.0).gap(4.0).border_sides([0.0,1.0,0.0,1.0], rb_line())
+        .child(row().h(92.0).center_y().child(channel(Deck::One, &snap.decks[0]))
+            .child(el().grow(1.0)).child(channel(Deck::Two, &snap.decks[1])))
+        .child(row().center().gap(8.0).child(digit(Deck::One))
+            .child(fader(Fader::Cross, snap.crossfader)).child(digit(Deck::Two)))
 }
 
-fn next_crate_track(s: &State, current: Option<Id>) -> Option<Id> {
-    let ids = crate_track_ids(s);
-    if ids.is_empty() {
-        return s.data.as_ref()?.tracks.first().map(|t| t.id);
+fn cue_strip(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
+    let n = deck.number();
+    let analysis = snap.track_id.or(s.practise.deck_tracks[deck.index()])
+        .and_then(|id| s.practise.deck_analyses.get(&id));
+    let mut pads = row().gap(4.0);
+    for (i, letter) in ["A","B","C","D"].into_iter().enumerate() {
+        let mut pad = row().size(72.0,32.0).radius(6.0).gap(4.0).fill(rb_well());
+        let letter_text = text(letter).font(TextStyle::new(12.0,650.0));
+        let time = if let Some(t) = snap.hot_cues[i] {
+            let color = analysis.and_then(|a| a.phrases.iter().find(|p| p.start <= t && t < p.end))
+                .map_or_else(rb_blue, |p| phrase_palette(&p.label).0);
+            let time = format_mmss(t);
+            pad = pad.border_sides([0.0,0.0,0.0,3.0],color).child(letter_text.color(rb_ink()))
+                .child(text(&time).font(TextStyle::new(12.0,500.0).features("'tnum' 1")).color(rb_sec()));
+            time
+        } else {
+            pad = pad.border(1.0,rb_line()).child(letter_text.color(rb_dim()));
+            "empty".into()
+        };
+        pads = pads.child(deck_button(deck, &format!("pad-cue-{i}"), format!("Hot cue {letter} deck {n} {time}"),
+            pad, DeckAction::HotCue(i as u8)));
     }
-    let pos = current
-        .and_then(|cur| ids.iter().position(|&id| id == cur))
-        .map_or(0, |i| (i + 1) % ids.len());
-    ids.get(pos).copied()
+    let button = |width, title: &str| el().size(width,28.0).radius(4.0).center().fill(rb_ctrl())
+        .child(text(title).font(TextStyle::new(12.0,650.0).features("'tnum' 1")).color(rb_sec()));
+    let bars = snap.loop_bars;
+    let toggle = el().size(52.0,28.0).radius(4.0)
+        .fill(if snap.loop_active { rb_blue().alpha(0.22) } else { rb_ctrl() })
+        .child(text(bars.to_string()).font(TextStyle::new(12.0,650.0).features("'tnum' 1"))
+            .color(if snap.loop_active { rb_blue() } else { rb_ink() }));
+    let loops = row().gap(2.0)
+        .child(deck_button(deck,"loop-half",format!("Halve loop deck {n}"),button(28.0,"‹"),DeckAction::LoopHalf))
+        .child(deck_button(deck,"loop-toggle",format!("Loop deck {n} {bars} bars {}", on_off(snap.loop_active)),toggle,DeckAction::LoopToggle))
+        .child(deck_button(deck,"loop-dbl",format!("Double loop deck {n}"),button(28.0,"›"),DeckAction::LoopDouble));
+    let jumps = row().gap(4.0)
+        .child(deck_button(deck,"jump-m8",format!("Jump back 8 beats deck {n}"),button(40.0,"−8"),DeckAction::JumpBack))
+        .child(deck_button(deck,"jump-p8",format!("Jump forward 8 beats deck {n}"),button(40.0,"+8"),DeckAction::JumpForward));
+    let bounds = row().gap(4.0)
+        .child(clickable(button(40.0,"In").hover_fill(rb_hdr()),format!("Loop in deck {n}"),format!("deck-{n}-loop-IN"),
+            move |s| apply_control(s, Flx4Event::LoopIn { deck, pressed: true })))
+        .child(clickable(button(40.0,"Out").hover_fill(rb_hdr()),format!("Loop out deck {n}"),format!("deck-{n}-loop-OUT"),
+            move |s| apply_control(s, Flx4Event::LoopOut { deck, pressed: true })));
+    row().grow(1.0).min_w(0.0).px(12.0).center_y().gap(16.0)
+        .children(mirrored(deck, [pads, loops, jumps, bounds, el().grow(1.0)]))
 }
 
 #[test]
@@ -2008,9 +1916,9 @@ pub(crate) fn retry(s: &mut State) {
 
 pub(crate) fn control(label: &str, glyph: &str, active: bool, key: &str, action: impl Fn(&mut State) + 'static) -> El {
     let ink = if active { rb_black() } else { rb_ink() };
-    clickable(row().h(30.0).px(11.0).center_y().gap(7.0).radius(5.0)
+    clickable(row().h(28.0).px(12.0).center_y().gap(8.0).radius(4.0)
         .fill(if active { crate::ACCENT } else { Color::TRANSPARENT })
-        .hover_fill(if active { srgb_color(255, 135, 98) } else { crate::CONTROL })
+        .hover_fill(rb_hdr())
         .child(icon(glyph, 15.0, ink))
         .child(text(label).font(TextStyle::new(12.0, 650.0)).color(ink)), label, key, action)
 }
@@ -2051,8 +1959,8 @@ fn toggle_projector(s: &mut State) {
 fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
     let perform = s.tab == Tab::Perform;
     let rec = recording_secs(s);
-    let mut bar = row().h(50.0).px(14.0).gap(8.0).center_y().fill(rb_panel())
-        .border_sides([1.0, 0.0, 1.0, 0.0], rb_line())
+    let mut bar = row().key("proto-bar").h(44.0).px(12.0).gap(8.0).center_y().fill(rb_panel())
+        .border_sides([0.0, 0.0, 1.0, 0.0], rb_line())
         .child(row().gap(2.0)
             .child(control("Practice", "practise", !perform, "mode-drill", |s| switch_tab(s, Tab::Practise)))
             .child(control("Perform", "perform", perform, "mode-run", |s| switch_tab(s, Tab::Perform))));
@@ -2102,9 +2010,7 @@ fn coach_strip(s: &State, snap: &LiveEngineSnapshot) -> El {
         }));
     }
     bar.child(control("AV", "visualize", s.practise.projector.is_some(), "toggle-av", toggle_projector))
-        .child(control("Pads", "grid", s.practise.show_controls, "toggle-pads",
-            |s| s.practise.show_controls = !s.practise.show_controls))
-        .child(clickable(row().h(30.0).px(12.0).gap(8.0).center_y().radius(5.0)
+        .child(clickable(row().h(28.0).px(12.0).gap(8.0).center_y().radius(4.0).hover_fill(rb_hdr())
             .fill(if rec.is_some() { rb_red().alpha(0.2) } else { rb_ctrl() })
             .child(el().size(9.0, 9.0).radius(if rec.is_some() { 1.0 } else { 5.0 }).fill(rb_red()))
             .child(text(rec.map_or_else(|| "Record".to_owned(), |t| format!("Stop  {}", format_mmss(t))))
@@ -2216,14 +2122,37 @@ fn crate_browser(s: &State, k: &Kit) -> El {
             CrateTab::HeadphoneCues => "Queue",
             _ => "Collection",
         };
+        let (key,bpm) = crate_reference(s);
+        let chip = |kind: &str, value: Option<String>, active: bool, fill, ink| {
+            let enabled = active && value.is_some();
+            let title = value.as_ref().map_or_else(|| kind.to_owned(), |v| format!("{kind} {v}"));
+            let is_key = kind == "Key";
+            let name = if is_key { "key" } else { "BPM" };
+            let label = match &value {
+                Some(v) => format!("Match {name} {v} {}", on_off(active)),
+                None => format!("Match {name}"),
+            };
+            clickable(el().h(28.0).px(10.0).radius(4.0).center().hover_fill(rb_hdr())
+                .fill(if enabled { fill } else { rb_ctrl() })
+                .child(text(title).font(TextStyle::new(12.0,650.0).features("'tnum' 1"))
+                    .color(if enabled { ink } else { rb_sec() })),
+                label, if is_key { "crate-filter-key" } else { "crate-filter-bpm" }, move |s| {
+                    if value.is_none() { return; }
+                    if is_key { s.practise.crate_key_filter ^= true; } else { s.practise.crate_bpm_filter ^= true; }
+                    s.practise.selected_row = 0;
+                })
+        };
+        let color = key.map_or_else(rb_sec, |k| k.color());
         col().grow(1.0).min_h(0.0)
             .child(row().h(40.0).px(12.0).gap(8.0).center_y().fill(rb_panel())
                 .child(text(name).font(TextStyle::new(14.0, 650.0)).color(rb_ink()).truncate().grow(1.0))
+                .child(chip("Key",key.map(|k| k.label()),s.practise.crate_key_filter,color.alpha(0.16),color))
+                .child(chip("BPM",bpm.map(|b| format!("{b:.0}")),s.practise.crate_bpm_filter,rb_sel(),rb_ink()))
                 .child(TextInput::new(&s.practise.crate_search)
                     .label("Search this crate").placeholder("Search title or artist").height(28.0)
                     .on_edit(|s: &mut State| &mut s.practise.crate_search)
                     .on_change(|s: &mut State, _| s.practise.selected_row = 0)
-                    .build(k).key("crate-search").w(224.0))
+                    .build(k).key("crate-search").ml(4.0).w(224.0))
                 .children((!s.practise.crate_search.text.is_empty()).then(|| clickable(
                     el().size(24.0,24.0).center().child(icon("x",14.0,rb_sec())),
                     "Clear search", "clear-crate-search", |s| {
@@ -2594,27 +2523,32 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         let analysis = id.and_then(|i| s.practise.deck_analyses.get(&i).cloned());
         let pcm = s.practise.engine.as_ref().map(|e| e.deck_pcm(deck));
         let bpm = id.and_then(|i| s.facts.get(&i)?.bpm).unwrap_or(d.bpm);
-        zoomed_wave_lane(analysis, pcm, s.practise.spectra[deck.index()].clone(), d.position_sec, bpm, 96.0, s.practise.wave_bars)
+        let height = if deck == Deck::One { 84.0 } else { 85.0 };
+        el().w_full().h(height)
+            .child(zoomed_wave_lane(analysis, pcm, s.practise.spectra[deck.index()].clone(),
+                d.position_sec, bpm, height, s.practise.wave_bars))
+            .child(el().absolute(8.0,6.0).size(20.0,20.0).center().fill(rb_black().alpha(0.7))
+                .child(text(deck.number().to_string()).font(TextStyle::new(12.0,700.0).features("'tnum' 1")).color(tint(deck))))
     };
-    let wave_well = col().w_full().fill(rb_black())
-        .shrink().min_h(49.0)
+    let wave_well = col().w_full().h(170.0).fill(rb_black())
         .key("deck-waves")
         .on_wheel(move |s: &mut State, e, _| {
             s.practise.wave_bars = (s.practise.wave_bars * (f64::from(e.dy) * 0.005).exp()).clamp(1.0, 8.0);
             true
         })
-        .on_double_press(|s: &mut State| s.practise.wave_bars = 2.0)
+        .on_double_press(|s: &mut State| s.practise.wave_bars = WAVE_BARS)
         .child(lane(Deck::One))
         .child(el().w_full().h(1.0).fill(rb_hi()))
         .child(lane(Deck::Two));
 
-    let decks = row()
-        .w_full()
-        .gap(2.0)
-        .fill(rb_gap())
-        .border_sides([0.0, 0.0, 2.0, 0.0], rb_gap())
+    let decks = row().key("proto-decks").w_full().h(136.0).fill(rb_panel())
         .child(deck_panel(s, Deck::One, &snap.decks[0]))
+        .child(mixer(&snap))
         .child(deck_panel(s, Deck::Two, &snap.decks[1]));
+    let pads = row().key("proto-pads").w_full().h(44.0).center_y().fill(rb_panel())
+        .border_sides([1.0,0.0,1.0,0.0],rb_line())
+        .child(cue_strip(s, Deck::One, &snap.decks[0]))
+        .child(cue_strip(s, Deck::Two, &snap.decks[1]));
 
     col()
         .key("practice-view")
@@ -2624,13 +2558,14 @@ pub(crate) fn view(s: &State, k: &Kit) -> El {
         .fill(rb_black())
         .child(coach_strip(s, &snap))
         .children(s.practise.run.as_ref().filter(|_| s.tab == Tab::Practise).map(|run| run.strip(s)))
-        .child(wave_well)
+        .child(col().key("proto-waves").h(170.0).child(wave_well))
         .child(decks)
+        .child(pads)
         .child(if learn::challenge::guided(s) {
             learn::challenge::guide(s, &snap)
         } else if s.tab == Tab::Perform {
             track_table(s).min_h(86.0)
         } else {
-            crate_browser(s, k).min_h(108.0)
+            crate_browser(s, k).key("proto-crate").min_h(108.0)
         })
 }
