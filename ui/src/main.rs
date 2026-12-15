@@ -5,6 +5,7 @@ mod keys;
 mod kit;
 mod player;
 mod views;
+mod window_place;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -224,6 +225,7 @@ fn apply_invalidations(s: &mut State, scopes: Vec<Invalidation>) {
 #[derive(Default)]
 struct State {
     backend: Option<Arc<Backend>>,
+    open_minimized: bool,
     data: Option<LibraryState>,
     facts: HashMap<Id, TrackFacts>,
     overviews: HashMap<Id, Arc<Vec<[u8; 3]>>>,
@@ -1093,6 +1095,19 @@ fn run_analyze(args: Vec<OsString>) -> ExitCode {
     }
 }
 
+fn on_placement(s: &mut State, placement: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    if std::mem::take(&mut s.open_minimized) {
+        tx.minimize();
+    }
+    if !placement.minimized
+        && let Some(backend) = &s.backend
+        && let Err(error) = window_place::save(backend.data_dir(), &placement)
+    {
+        eprintln!("Could not save the window placement: {error:#}");
+    }
+    false
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
@@ -1171,12 +1186,21 @@ fn main() -> ExitCode {
         on_key: Some(views::library::on_key),
         ..AppSpec::new("Headroom", (1280.0, 800.0), State::default, view)
     };
-    App::new(spec)
+    let background = command.as_deref().is_some_and(|arg| arg == "--background");
+    let saved = window_place::load(backend.data_dir());
+    let app = App::new(spec)
         .init(move || State {
             backend: Some(backend),
+            open_minimized: background,
             ..State::default()
         })
-        .maximized(true)
+        .on_placement(on_placement);
+    let app = match saved {
+        Some(placement) => app.window_placement(placement),
+        None => app.maximized(true),
+    };
+    let app = if background { app.open_inactive() } else { app };
+    app
         .on_key_capture(on_key_capture)
         .settle_ready(Duration::from_secs(10), |s| {
             !s.loading
