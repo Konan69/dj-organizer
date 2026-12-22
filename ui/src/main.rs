@@ -500,6 +500,7 @@ fn setup(s: &mut State, wake: Waker) {
 fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     kit::Covers::poll(s);
     let mut changed = player::poll_state(s, tx);
+    changed |= views::modals::poll(s, tx);
     changed |= views::studio::poll(s, tx);
     changed |= views::practise::poll(s, tx);
     while let Some(update) = s.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -569,6 +570,9 @@ fn duration(seconds: f64) -> String {
 }
 
 fn top(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    if matches!(s.tab, Tab::Practise | Tab::Perform) {
+        return views::practise::top_bar(s, k, layer);
+    }
     let mut tabs = row().center_y().gap(4.0);
     for (tab, title) in [
         (Tab::Library, "Library"),
@@ -950,7 +954,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Tab::Library => views::library::view(s, &k, &mut layer, cx.window_size().0),
             Tab::Set => views::set::view(s, &k, &mut layer),
             Tab::Studio => views::studio::view(s, &k),
-            Tab::Practise | Tab::Perform => views::practise::view(s, &k),
+            Tab::Practise | Tab::Perform => views::practise::view(s, &k, &mut layer, cx.window_size()),
             Tab::Learn => views::learn::view(s, &k, cx.window_size().0),
         }
     };
@@ -1004,6 +1008,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn on_key_capture(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if agent::on_key_capture(s, event, tx) {
         return true;
+    }
+    if matches!(s.tab, Tab::Practise | Tab::Perform) && !s.agent.open {
+        if views::practise::on_key(s, event, tx) {
+            return true;
+        }
     }
     if s.player.expanded && !s.agent.open && !tx.text_focused() {
         let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt;

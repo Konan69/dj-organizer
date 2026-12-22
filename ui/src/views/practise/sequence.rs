@@ -1,4 +1,8 @@
 use super::*;
+use super::engine::{ensure_engine, publish_live_state};
+use backend::practice::{Attempt, AttemptEvent, NewAttempt, NewAttemptEvent};
+use midi::Deck;
+use rune::{El, TextStyle, col, row, text};
 use crate::views::studio::model::{Timeline, clock};
 use backend::prep::{Draft, Sequence};
 use serde::{Deserialize, Serialize};

@@ -99,6 +99,10 @@ pub(crate) fn menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(k, layer)
 }
 
+pub(crate) fn poll(_s: &mut State, _tx: &mut Tx) -> bool {
+    false
+}
+
 pub(crate) fn on_open(s: &mut State, tool: Tool) {
     match tool {
         Tool::Staging => staging::load(s),

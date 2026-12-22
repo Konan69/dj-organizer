@@ -495,6 +495,67 @@ fn icon_paths(name: &str) -> Option<(&'static str, &'static str)> {
             "queue",
             r#"<path d="M4 6h16M4 11h12M4 16h8M17 14v6M14 17h6" />"#,
         ),
+        "rew" => (
+            "rew",
+            r#"<path d="M11.5 5v14L2.5 12zM21.5 5v14L12.5 12z" fill="white" stroke="none" />"#,
+        ),
+        "ff" => (
+            "ff",
+            r#"<path d="M12.5 5v14l9-7zM2.5 5v14l9-7z" fill="white" stroke="none" />"#,
+        ),
+        "minus" => ("minus", r#"<path d="M5 12h14" />"#),
+        "note" => (
+            "note",
+            r#"<path d="M9 18V6l10-2.5v12" /><circle cx="6.5" cy="18" r="2.5" /><circle cx="16.5" cy="15.5" r="2.5" />"#,
+        ),
+        "libUp" => (
+            "libUp",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 9h18M9 16l3-3 3 3" />"#,
+        ),
+        "libDown" => (
+            "libDown",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 14.5h18M9 8l3 3 3-3" />"#,
+        ),
+        "waveH" => (
+            "waveH",
+            r#"<rect x="3" y="5" width="18" height="5.5" rx="1.5" fill="white" stroke="none" /><rect x="3" y="13.5" width="18" height="5.5" rx="1.5" fill="white" stroke="none" />"#,
+        ),
+        "waveV" => (
+            "waveV",
+            r#"<rect x="5" y="3" width="5.5" height="18" rx="1.5" fill="white" stroke="none" /><rect x="13.5" y="3" width="5.5" height="18" rx="1.5" fill="white" stroke="none" />"#,
+        ),
+        "posTop" => (
+            "posTop",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><rect x="6" y="7" width="12" height="3.5" rx="1" fill="white" stroke="none" />"#,
+        ),
+        "posMid" => (
+            "posMid",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><rect x="6" y="10.25" width="12" height="3.5" rx="1" fill="white" stroke="none" />"#,
+        ),
+        "posBot" => (
+            "posBot",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><rect x="6" y="13.5" width="12" height="3.5" rx="1" fill="white" stroke="none" />"#,
+        ),
+        "layout" => (
+            "layout",
+            r#"<rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 10h18M12 10v10" />"#,
+        ),
+        "jump" => (
+            "jump",
+            r#"<path d="M4.5 16.5c1.5-5.4 5.1-8.1 9.9-8.1H19M15 4.8l3.8 3.6L15 12" /><circle cx="18.6" cy="17.4" r="2" fill="white" stroke="none" />"#,
+        ),
+        "waves" => (
+            "waves",
+            r#"<path d="M3.5 10.5v3M7.8 6.8v10.4M12 3.8v16.4M16.2 7.5v9M20.5 10.5v3" />"#,
+        ),
+        "expandArrows" => (
+            "expandArrows",
+            r#"<path d="M4 8.5V5.5h4.5M20 8.5V5.5h-4.5M4 15.5v3h4.5M20 15.5v3h-4.5M8.5 12h7" />"#,
+        ),
+        "flag" => (
+            "flag",
+            r#"<path d="M5 4v16M5 5h12l-2.5 4.5L17 14H5" />"#,
+        ),
         _ => return None,
     })
 }
