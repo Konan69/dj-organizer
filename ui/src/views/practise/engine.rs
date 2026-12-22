@@ -1031,6 +1031,7 @@ pub(crate) fn open_playlist(s: &mut State, id: Id) {
     s.player.pause();
     learn::challenge::end(s);
     s.practise.auto_loaded = true;
+    switch_tab(s, Tab::Practise);
     s.practise.browser.list = BrowserList::Playlist(id);
     s.practise.browser.search = rune::TextEdit::default();
     s.practise.browser.filter_key = false;
@@ -1040,7 +1041,6 @@ pub(crate) fn open_playlist(s: &mut State, id: Id) {
     s.practise.browser.selected_id = None;
     s.practise.browser.selected_row = 0;
     s.practise.popover = None;
-    switch_tab(s, Tab::Practise);
 }
 
 pub(super) fn jump_to_next_in_set(s: &mut State) {

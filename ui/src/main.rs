@@ -584,7 +584,7 @@ fn top(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let active = s.tab == tab;
         let fg = if active { INK } else { SECONDARY };
         let label = row()
-            .h(57.0)
+            .h(53.0)
             .px(12.0)
             .center_y()
             .child(text(title).font(TextStyle::new(14.0, if active { 650.0 } else { 550.0 })).color(fg));
@@ -640,7 +640,7 @@ fn top(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         },
     );
     row()
-        .h(60.0)
+        .h(56.0)
         .fill(if matches!(s.tab, Tab::Library | Tab::Set) { SURFACE.alpha(0.60) } else { SURFACE })
         .border_sides([0.0, 0.0, 1.0, 0.0], LINE)
         .pl(16.0)

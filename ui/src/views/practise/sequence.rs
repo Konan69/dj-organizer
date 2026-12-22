@@ -1,6 +1,7 @@
 use super::*;
 use super::engine::{ensure_engine, publish_live_state};
-use backend::practice::{Attempt, AttemptEvent, NewAttempt, NewAttemptEvent};
+use super::theme::{btn, ink, line, raised, sec};
+use backend::practice::{Attempt, AttemptEvent, NewAttemptEvent};
 use midi::Deck;
 use rune::{El, TextStyle, col, row, text};
 use crate::views::studio::model::{Timeline, clock};
@@ -157,17 +158,46 @@ impl Run {
 
     pub(super) fn strip(&self, s: &State) -> El {
         let detail = self.detail();
-        let mut bar = row().center_y().gap(12.0).px(16.0).py(7.0).fill(rb_strip())
-            .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                .child(text(self.label()).font(TextStyle::new(13.0, 650.0)).color(rb_ink()).truncate())
-                .child(text(&detail).font(TextStyle::new(12.0, 500.0))
-                    .color(rb_sec()).help(detail.clone()).max_lines(2)));
+        let mut bar = row()
+            .w_full()
+            .h(48.0)
+            .pl(16.0)
+            .pr(12.0)
+            .center_y()
+            .gap(6.0)
+            .fill(raised())
+            .border_sides([0.0, 0.0, 1.0, 0.0], line())
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .mr(6.0)
+                    .gap(3.0)
+                    .child(
+                        text(self.label())
+                            .font(TextStyle::new(13.0, 650.0))
+                            .color(ink())
+                            .truncate(),
+                    )
+                    .child(
+                        text(&detail)
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(sec())
+                            .help_when_truncated(detail.clone())
+                            .truncate(),
+                    ),
+            );
         if let Some(id) = s.practise.review_take {
-            bar = bar.child(control("Review take", "history", false, "review-sequence-take",
-                move |s| learn::open_take(s, id)));
+            bar = bar.child(btn(
+                "Review take",
+                "review-sequence-take",
+                false,
+                false,
+                move |s| learn::open_take(s, id),
+            ));
         }
         if self.current > 0 {
-            bar = bar.child(control("Previous", "skipBack", false, "sequence-prev", |s| {
+            bar = bar.child(btn("Previous", "sequence-prev", false, false, |s| {
                 if let Some(mut run) = s.practise.run.clone() {
                     run.current -= 1;
                     run.load(s, None);
@@ -175,7 +205,7 @@ impl Run {
             }));
         }
         if self.current + 1 < self.pairs.len() {
-            bar = bar.child(control("Next pair", "skipFwd", true, "sequence-next", |s| {
+            bar = bar.child(btn("Next pair", "sequence-next", false, false, |s| {
                 if let Some(mut run) = s.practise.run.clone() {
                     run.current += 1;
                     run.load(s, None);
@@ -202,6 +232,7 @@ pub(crate) fn replay(s: &mut State, take: &Attempt, events: &[AttemptEvent], fro
 fn recording_preserves_the_selected_handoff_and_its_track_local_cues() -> anyhow::Result<()> {
     use backend::analysis::Source;
     use backend::analysis_write::AnalysisPayload;
+    use backend::practice::NewAttempt;
     use backend::prep::{Point, PointKind, Preset};
     let db = backend::Backend::open_in_memory()?;
     let mut draft = db.draft(None)?;

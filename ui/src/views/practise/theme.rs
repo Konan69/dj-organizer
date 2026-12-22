@@ -47,8 +47,6 @@ pub(super) fn sel_bg() -> Color { srgb_color(0x17, 0x34, 0x52) }
 // Legacy color helpers used by learn.rs, learn/challenge/screen.rs, player.rs, main.rs
 pub(crate) fn rb_black() -> Color { Color::BLACK }
 pub(crate) fn rb_bg() -> Color { crate::BG }
-pub(crate) fn rb_panel() -> Color { crate::SURFACE }
-pub(crate) fn rb_hdr() -> Color { crate::RAISED }
 pub(crate) fn rb_well() -> Color { well() }
 pub(crate) fn rb_ctrl() -> Color { crate::CONTROL }
 pub(crate) fn rb_strip() -> Color { srgb_color(0x0d, 0x0d, 0x10) }
@@ -58,7 +56,6 @@ pub(crate) fn rb_hi() -> Color { line2() }
 pub(crate) fn rb_ink() -> Color { ink() }
 pub(crate) fn rb_sec() -> Color { sec() }
 pub(crate) fn rb_dim() -> Color { mut_fg() }
-pub(crate) fn rb_blue() -> Color { srgb_color(0x22, 0x94, 0xff) }
 pub(crate) fn rb_amber() -> Color { cue_amber() }
 pub(crate) fn rb_green() -> Color { play_green() }
 pub(crate) fn rb_red() -> Color { rec_red() }

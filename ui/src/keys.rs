@@ -7,14 +7,6 @@ pub struct Camelot {
 }
 
 impl Camelot {
-    pub fn number(self) -> u8 {
-        self.number
-    }
-
-    pub fn is_major(self) -> bool {
-        self.major
-    }
-
     pub fn rank(self) -> i64 {
         i64::from(self.number) * 2 + i64::from(self.major)
     }
