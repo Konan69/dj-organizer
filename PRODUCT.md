@@ -31,18 +31,16 @@ The DJ plays and an agent works alongside, with full control of the app: everyth
 - Built on branch `poc/rune-ui`:
   - YouTube Music discovery, downloads, and sync
   - in-process rekordbox import and Headroom-owned SQLite analysis store covering playlists, folders, smart lists, history, My Tags, cues, beatgrids, phrases, waveforms, and 3-band EQ curves
-  - local audio analysis engine covering beatgrid, downbeats, phrases, key, loudness, and RGB waveform curves, with automatic dB loudness leveling
+  - local audio analysis engine covering beatgrid, downbeats, phrases, key, loudness, and RGB waveform curves, with automatic dB loudness leveling, plus v3 neural analysis: energy on a 1–10 scale, 7-axis vibes, 14-class song sections, vocal and kick activity curves, and mix-in and mix-out cues
   - saved sets with ordering, pair notes, rehearsal state, gap checks, and next-track suggestions
   - Studio two-deck audition with real-time 3-band EQ, beat-synced echo DSP, and loudness auto-gain
-  - Practice two-deck FLX4 booth with Pioneer DDJ-FLX4 MIDI input and LED feedback, real-time two-deck audio playback, pure-black RGB stacked waveforms, phrase bars, bar countdown, cue and beat-jump pads, auto-loop controls, take WAV recording, transition diagnostics, and a bottom crate browser
-  - Learn two-column mix and take study view with saved YouTube mixes and tutorials, timestamped mix decomposition cross-referenced against the local library, audio fingerprint matching, send-to-set creation, direct FLX4 deck loading, and recorded take review
+  - Decks two-deck FLX4 booth with Pioneer DDJ-FLX4 MIDI input and LED feedback, real-time two-deck audio playback, configurable djay-style layout (Vinyl, CDJ, Compact, or None jogs; Top, Middle, Bottom, or Vertical waveforms), 4-stem separation, live key lock, ±12 semitone key shift and Key Match, EQ and Stems mixer, Cue, Loop, Jump and Stems pads, phrase bars, bar countdown, take WAV recording, transition diagnostics, a bottom crate browser with Key, BPM and Vibes filters, and an AV generative 3D stage with 11 worlds and GPU lyrics
+  - Learn two-column mix and take study view with saved YouTube mixes and tutorials, timestamped mix decomposition cross-referenced against the local library (plus audio fingerprint matching through the `decompose_mix` action), send-to-set creation, direct FLX4 deck loading, and recorded take review
   - typed `Action` dispatcher, in-app command bar with OpenCode integration, and local HTTP and stdio MCP server with live deck state
-  - current tabs: Library, Set, Studio, Practice, Perform, Learn
+  - current tabs: Library, Set, Studio, Decks (Practice / Perform), and Learn, with a consolidated 56px Decks top bar
 - Not built yet:
-  - stem separation audio DSP (stem mute buttons track deck state, awaiting separation models)
-  - key-shift pitch DSP on live decks
   - hardware-tested 4-channel split WASAPI routing on Windows
-- rekordbox and the files on disk change only through staged plans the DJ applies. Destructive actions are staged and reversible.
+- rekordbox writes and destructive library file changes go through staged plans the DJ applies, with backups and Recycle Bin recovery.
 - Terms: a *phrase* is a span of bars inside a track (intro, up, chorus, down, outro). A *phase* is a stretch of a set. They are different things.
 - Undecided: how phrase-aware prep should work (browsing passages, matching phrase shapes, or timing mixes to phrase changes); the home screen and how present the agent is. The owner left both to design research.
 - Out: timers and "do X tonight" scheduling, CDJ USB export, a beat-grid editor, a panel inside rekordbox (rekordbox has no plugin API).

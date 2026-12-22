@@ -324,7 +324,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(panel(s, k, draft, scrollbar))
 }
 
-/// DaJent-style Set Energy Arc showing 1-10 dancefloor progression across the set.
+/// Set Energy Arc showing 1-10 dancefloor progression across the set.
 fn energy_arc(s: &State, k: &Kit, draft: &Draft) -> Option<El> {
     let points: Vec<(usize, Option<f32>)> = draft
         .track_ids

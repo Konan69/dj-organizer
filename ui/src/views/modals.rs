@@ -99,8 +99,8 @@ pub(crate) fn menu(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .build(k, layer)
 }
 
-pub(crate) fn poll(_s: &mut State, _tx: &mut Tx) -> bool {
-    false
+pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    staging::poll(s, tx) | upstream::poll(s, tx)
 }
 
 pub(crate) fn on_open(s: &mut State, tool: Tool) {
@@ -342,14 +342,14 @@ fn action(
         "staging-discover" | "ytm-rescan" => Some("search"),
         "ytm-refresh" | "stores-refresh" => Some("sync"),
         "staging-selected-Approve" => Some("check"),
-        _ if name == "Undo" => Some("undo"),
+        _ if name == "Dismiss" => Some("x"),
         _ => None,
     };
     let mut button = Button::new(&name)
         .variant(if primary {
             ButtonVariant::Submit
         } else if key == "ytm-rescan"
-            || name == "Undo"
+            || name == "Dismiss"
             || key.starts_with("staging-") && key.ends_with("-Reject")
         {
             ButtonVariant::Ghost
@@ -469,4 +469,7 @@ fn link(name: &str, url: String, key: impl Into<String>, k: &Kit) -> El {
         .key(key)
 }
 
+/// Poll cadence for yt-dlp download progress. `DownloadManager` keeps job state
+/// in memory with no push channel, so dialogs read progress every 1.5 seconds
+/// through `tx.wake_after`. No worker thread is held while waiting.
 const JOB_POLL: std::time::Duration = std::time::Duration::from_millis(1500);

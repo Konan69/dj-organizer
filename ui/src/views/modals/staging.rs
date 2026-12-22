@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use backend::{
     Backend, JobState, StagedDecision as Mark, StagedGroup, StagedStatus as Status, StagedTrack,
@@ -41,6 +42,9 @@ struct DownloadQueue {
     total: usize,
     finished: usize,
     current: usize,
+    job_id: Option<String>,
+    next_poll: Option<Instant>,
+    checking: bool,
 }
 
 pub(super) fn load(s: &mut State) {
@@ -110,6 +114,9 @@ fn download(s: &mut State) {
         total: 0,
         finished: 0,
         current: 0,
+        job_id: None,
+        next_poll: None,
+        checking: false,
     };
     for group in s.tools.staging.groups.iter().flatten() {
         let count = group
@@ -141,43 +148,93 @@ fn next_download(s: &mut State) {
     s.request(
         move |backend| backend.download_approved(folder),
         |s, result| match result {
-            Ok(job) => poll_download(s, job.job_id),
+            Ok(job) => {
+                let error = match job.state {
+                    JobState::Running => {
+                        if let Activity::Download(queue) = &mut s.tools.staging.activity {
+                            queue.current = job.completed;
+                            queue.job_id = Some(job.job_id);
+                            queue.next_poll = Some(Instant::now() + JOB_POLL);
+                        }
+                        return;
+                    }
+                    JobState::Done => {
+                        if let Activity::Download(queue) = &mut s.tools.staging.activity {
+                            queue.finished += job.total;
+                            queue.job_id = None;
+                        }
+                        None
+                    }
+                    JobState::Error => Some(
+                        job.error
+                            .unwrap_or_else(|| format!("Download failed for {}", job.folder)),
+                    ),
+                };
+                match error {
+                    Some(error) => finish_download(s, error),
+                    None => next_download(s),
+                }
+            }
             Err(error) => finish_download(s, error),
         },
     );
 }
 
-fn poll_download(s: &mut State, id: String) {
-    let job_id = id.clone();
+pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    let Activity::Download(queue) = &mut s.tools.staging.activity else {
+        return false;
+    };
+    if queue.checking {
+        return false;
+    }
+    let Some(at) = queue.next_poll else {
+        return false;
+    };
+    let now = Instant::now();
+    if now < at {
+        tx.wake_after(at.saturating_duration_since(now));
+        return false;
+    }
+    let Some(job_id) = queue.job_id.clone() else {
+        return false;
+    };
+    queue.next_poll = None;
+    queue.checking = true;
     s.request(
-        move |backend| {
-            std::thread::sleep(JOB_POLL);
-            backend.download_job(&job_id)
-        },
-        move |s, result| {
-            let Activity::Download(queue) = &mut s.tools.staging.activity else {
-                return;
+        move |backend| backend.download_job(&job_id),
+        |s, result| {
+            let error = {
+                let Activity::Download(queue) = &mut s.tools.staging.activity else {
+                    return;
+                };
+                queue.checking = false;
+                match result {
+                    Ok(job) => match job.state {
+                        JobState::Running => {
+                            queue.current = job.completed;
+                            queue.next_poll = Some(Instant::now() + JOB_POLL);
+                            return;
+                        }
+                        JobState::Done => {
+                            queue.finished += job.total;
+                            queue.job_id = None;
+                            None
+                        }
+                        JobState::Error => Some(
+                            job.error
+                                .unwrap_or_else(|| format!("Download failed for {}", job.folder)),
+                        ),
+                    },
+                    Err(error) => Some(error),
+                }
             };
-            match result {
-                Ok(job) => match job.state {
-                    JobState::Running => {
-                        queue.current = job.completed;
-                        poll_download(s, id);
-                    }
-                    JobState::Done => {
-                        queue.finished += job.total;
-                        next_download(s);
-                    }
-                    JobState::Error => finish_download(
-                        s,
-                        job.error
-                            .unwrap_or_else(|| format!("Download failed for {}", job.folder)),
-                    ),
-                },
-                Err(error) => finish_download(s, error),
+            match error {
+                Some(error) => finish_download(s, error),
+                None => next_download(s),
             }
         },
     );
+    true
 }
 
 fn finish_download(s: &mut State, message: String) {

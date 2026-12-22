@@ -799,7 +799,7 @@ fn read_opencode_reply(
         return Err([text, stderr]
             .into_iter()
             .find(|message| !message.is_empty())
-            .unwrap_or_else(|| "OpenCode command failed".into()));
+            .unwrap_or_else(|| "Agent command failed".into()));
     }
     let text = if text.is_empty() {
         "Done.".into()
@@ -1036,9 +1036,9 @@ fn run_opencode(
     {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err("OpenCode CLI not found — use direct commands or JSON actions".into());
+            return Err("Agent CLI not found — use direct commands or JSON actions".into());
         }
-        Err(error) => return Err(format!("Could not start OpenCode: {error}")),
+        Err(error) => return Err(format!("Could not start agent: {error}")),
     };
     let stdout = child.stdout.take().expect("piped OpenCode output");
     let mut stderr = child.stderr.take();
@@ -1485,7 +1485,7 @@ mod tests {
         );
         assert_eq!(
             extract_opencode_reply("", "", false),
-            Err("OpenCode command failed".into())
+            Err("Agent command failed".into())
         );
     }
 

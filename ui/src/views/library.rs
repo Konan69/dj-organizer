@@ -494,7 +494,7 @@ fn track_title(s: &State, track: &Track, compact: bool) -> El {
         title = title.child(kit::icon("starFill", 14.0, SECONDARY));
     }
     let mut tags = Vec::new();
-    if track.ext != "m4a" {
+    if !track.ext.is_empty() && track.ext != "m4a" {
         tags.push(kit::format_badge(&track.ext));
     }
     if track.pending_delete && s.library.collection != Collection::Pending {

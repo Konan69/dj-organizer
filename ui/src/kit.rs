@@ -152,7 +152,7 @@ pub(crate) fn key_badge(key: Option<&str>, small: bool) -> El {
         .child(text(label).font(TextStyle::new(font, 700.0)).color(fg))
 }
 
-/// DaJent calibrated 1-10 Energy color ramp: cool blue -> teal -> amber -> hot coral.
+/// Calibrated 1-10 Energy color ramp: cool blue -> teal -> amber -> hot coral.
 pub(crate) fn energy_color(level: f32) -> Color {
     let t = ((level - 1.0) / 9.0).clamp(0.0, 1.0);
     if t < 0.35 {
@@ -166,7 +166,7 @@ pub(crate) fn energy_color(level: f32) -> Color {
     }
 }
 
-/// DaJent-style 10-segment Energy meter + numeric score (`1.0 .. 10.0`).
+/// 10-segment Energy meter + numeric score (`1.0 .. 10.0`).
 pub(crate) fn energy_meter(energy: Option<f32>, compact: bool) -> El {
     let Some(level) = energy.filter(|v| v.is_finite() && *v > 0.0) else {
         return text("—")

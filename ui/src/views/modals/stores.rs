@@ -321,7 +321,7 @@ fn undo(s: &mut State, id: Id) {
             match result {
                 Ok(ops) => {
                     s.tools.ops.data = Some(ops);
-                    s.notice = Some("Change undone".into());
+                    s.notice = Some("Dismissed from sync queue".into());
                 }
                 Err(error) => s.notice = Some(error),
             }
@@ -363,14 +363,17 @@ pub(super) fn ops(s: &State, k: &Kit) -> El {
                 .child(super::mark(mark, tone))
                 .child(label(title))
                 .child(muted(ago(Some(item.at))))
-                .child(action(
-                    "Undo",
-                    format!("undo-op-{id}"),
-                    k,
-                    false,
-                    s.tools.ops.undoing,
-                    move |s| undo(s, id),
-                )),
+                .child(
+                    action(
+                        "Dismiss",
+                        format!("undo-op-{id}"),
+                        k,
+                        false,
+                        s.tools.ops.undoing,
+                        move |s| undo(s, id),
+                    )
+                    .help("Remove from the sync queue; local playlists and files stay as they are"),
+                ),
         );
     }
     body

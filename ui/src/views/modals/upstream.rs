@@ -3,6 +3,7 @@ use backend::{
     YtmPlaylist, YtmStatus,
 };
 use rune_kit::Select;
+use std::time::Instant;
 
 use super::*;
 
@@ -15,6 +16,8 @@ pub(super) struct Upstream {
     diff_open: HashSet<Id>,
     link_picker: Option<String>,
     details: bool,
+    next_poll: Option<Instant>,
+    polling: bool,
 }
 
 struct UpstreamData {
@@ -119,8 +122,8 @@ fn download(s: &mut State, folder: String, source: DownloadSource, adopt: bool) 
             match result {
                 Ok(job) => {
                     s.tools.upstream.jobs.push(job);
+                    s.tools.upstream.next_poll = Some(Instant::now() + JOB_POLL);
                     s.notice = Some(message);
-                    poll_downloads(s);
                 }
                 Err(error) => {
                     s.notice = Some(error);
@@ -132,17 +135,28 @@ fn download(s: &mut State, folder: String, source: DownloadSource, adopt: bool) 
     );
 }
 
-fn poll_downloads(s: &mut State) {
-    s.request(
-        |backend| {
-            std::thread::sleep(JOB_POLL);
-            backend.download_jobs()
-        },
-        |s, result| match result {
+pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    let state = &mut s.tools.upstream;
+    if state.polling {
+        return false;
+    }
+    let Some(at) = state.next_poll else {
+        return false;
+    };
+    let now = Instant::now();
+    if now < at {
+        tx.wake_after(at.saturating_duration_since(now));
+        return false;
+    }
+    state.next_poll = None;
+    state.polling = true;
+    s.request(Backend::download_jobs, |s, result| {
+        s.tools.upstream.polling = false;
+        match result {
             Ok(jobs) => {
                 s.tools.upstream.jobs = jobs;
                 if running(&s.tools.upstream) {
-                    poll_downloads(s);
+                    s.tools.upstream.next_poll = Some(Instant::now() + JOB_POLL);
                 } else {
                     load(s);
                     s.reload();
@@ -157,8 +171,9 @@ fn poll_downloads(s: &mut State) {
                 load(s);
                 s.reload();
             }
-        },
-    );
+        }
+    });
+    true
 }
 
 fn playlist_url(id: &str) -> String {
