@@ -23,6 +23,8 @@ pub use render::LiveMixer;
 
 const SAMPLE_RATE: f64 = DEFAULT_SAMPLE_RATE as f64;
 const DECKS: [Deck; 2] = [Deck::One, Deck::Two];
+pub const TEMPO_RANGES: [f32; 8] = [4.0, 6.0, 8.0, 10.0, 16.0, 25.0, 50.0, 75.0];
+pub const LOOP_BEATS_STEPS: [f32; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,9 +42,13 @@ pub struct LiveDeckSnapshot {
     pub bpm: f64,
     pub rate: f64,
     pub pitch_percent: f32,
+    pub tempo_range: f32,
+    pub key_lock: bool,
     pub cue_sec: f64,
     pub loop_range: Option<(f64, f64)>,
     pub loop_bars: u8,
+    pub loop_beats: f32,
+    pub loop_pending_in: Option<f64>,
     pub loop_active: bool,
     pub loop_repeated: bool,
     pub sync_enabled: bool,
@@ -53,14 +59,15 @@ pub struct LiveDeckSnapshot {
     pub trim: f32,
     pub headphone_cue: bool,
     pub echo_send: bool,
+    pub echo_level: f32,
     pub eq_kills: [bool; 3],
-    /// Live 4-Stem Neural Mix gains (`[bass, drums, harmonic, vocals]`, 0.0..1.0).
+    /// Live 4-stem gains (`[bass, drums, harmonic, vocals]`, 0.0..1.0).
     pub stem_gains: [f32; 4],
-    /// Live 4-Stem Neural Mix mutes (`[bass, drums, harmonic, vocals]`).
+    /// Live 4-stem mutes (`[bass, drums, harmonic, vocals]`).
     pub stem_mutes: [bool; 4],
     /// Whether separated 4-stem buffers are loaded on this deck.
     pub stems_ready: bool,
-    /// 1-click Key Match pitch transposition in semitones (`-6.0..=+6.0`, 0.0 = off).
+    /// Live pitch transposition in semitones (`-12.0..=+12.0`, 0.0 = off).
     pub key_shift_semitones: f32,
     pub hot_cues: [Option<f64>; 8],
     pub peak_level: f32,
@@ -76,9 +83,13 @@ impl Default for LiveDeckSnapshot {
             bpm: 0.0,
             rate: 1.0,
             pitch_percent: 0.0,
+            tempo_range: 10.0,
+            key_lock: true,
             cue_sec: 0.0,
             loop_range: None,
             loop_bars: 8,
+            loop_beats: 4.0,
+            loop_pending_in: None,
             loop_active: false,
             loop_repeated: false,
             sync_enabled: false,
@@ -89,6 +100,7 @@ impl Default for LiveDeckSnapshot {
             trim: 0.5,
             headphone_cue: false,
             echo_send: false,
+            echo_level: 0.0,
             eq_kills: [false; 3],
             stem_gains: [1.0; 4],
             stem_mutes: [false; 4],
@@ -273,15 +285,19 @@ impl LiveDeckEngine {
         state.position_sec = state.cue_sec;
         state.playing = false;
         state.loop_range = None;
+        state.loop_pending_in = None;
         state.loop_active = false;
         state.peak_level = 0.0;
         state.stem_gains = [1.0; 4];
         state.stem_mutes = [false; 4];
         state.stems_ready = false;
         state.key_shift_semitones = 0.0;
+        state.echo_send = false;
+        state.echo_level = 0.0;
         control.pcm = Arc::new(pcm);
         control.stems = None;
         control.gain = gain;
+        control.pitch = 0.0;
         control.track_revision += 1;
         control.position_revision += 1;
         control.play_revision += 1;
@@ -328,6 +344,48 @@ impl LiveDeckEngine {
         self.seek(deck, cue);
     }
 
+    pub fn set_cue(&mut self, deck: Deck, sec: f64) {
+        let i = deck.index();
+        let dur = self.controls.snapshot.decks[i].duration_sec;
+        self.controls.snapshot.decks[i].cue_sec = sec.clamp(0.0, dur);
+        self.publish();
+    }
+
+    pub fn jump_to_cue(&mut self, deck: Deck) {
+        let cue = self.controls.snapshot.decks[deck.index()].cue_sec;
+        self.seek(deck, cue);
+    }
+
+    pub fn cdj_cue(&mut self, deck: Deck) {
+        let state = self.deck_state(deck);
+        if state.track_id.is_none() {
+            return;
+        }
+        if state.playing {
+            self.cue(deck);
+        } else {
+            self.set_cue(deck, state.position_sec);
+        }
+    }
+
+    pub fn set_hot_cue(&mut self, deck: Deck, slot: usize, sec: f64) {
+        if slot >= 8 {
+            return;
+        }
+        let i = deck.index();
+        let dur = self.controls.snapshot.decks[i].duration_sec;
+        self.controls.snapshot.decks[i].hot_cues[slot] = Some(sec.clamp(0.0, dur));
+        self.publish();
+    }
+
+    pub fn clear_hot_cue(&mut self, deck: Deck, slot: usize) {
+        if slot >= 8 {
+            return;
+        }
+        self.controls.snapshot.decks[deck.index()].hot_cues[slot] = None;
+        self.publish();
+    }
+
     pub fn seek(&mut self, deck: Deck, seconds: f64) {
         let i = deck.index();
         let state = &mut self.controls.snapshot.decks[i];
@@ -360,33 +418,83 @@ impl LiveDeckEngine {
     }
 
     pub fn jump_bars(&mut self, deck: Deck, bars: i32) {
+        self.jump_beats(deck, f64::from(bars) * 4.0);
+    }
+
+    pub fn jump_beats(&mut self, deck: Deck, beats: f64) {
         let state = self.deck_state(deck);
-        if state.bpm <= 0.0 { return; }
-        self.seek(
-            deck,
-            state.position_sec + f64::from(bars) * 4.0 * 60.0 / state.bpm,
-        );
+        if state.bpm <= 0.0 {
+            return;
+        }
+        self.seek(deck, state.position_sec + beats * 60.0 / state.bpm);
     }
 
     pub fn set_loop_bars(&mut self, deck: Deck, bars: u8, active: bool) {
+        let bars = bars.max(1);
+        self.set_loop_beats(deck, f32::from(bars) * 4.0, active);
+    }
+
+    pub fn set_loop_beats(&mut self, deck: Deck, beats: f32, active: bool) {
         let i = deck.index();
         let current = self.deck_state(deck);
-        let bars = bars.max(1);
-        self.controls.snapshot.decks[i].loop_bars = bars;
+        let beats = beats.clamp(0.25, 128.0);
+        self.controls.snapshot.decks[i].loop_beats = beats;
+        self.controls.snapshot.decks[i].loop_bars = (beats / 4.0).round().clamp(1.0, 64.0) as u8;
+        self.controls.snapshot.decks[i].loop_pending_in = None;
+        self.controls.decks[i].loop_in = None;
         if active && current.bpm > 0.0 {
             let start = current
                 .loop_range
                 .filter(|_| current.loop_active)
                 .map_or(current.position_sec, |range| range.0);
-            self.set_loop(
-                deck,
-                start,
-                start + f64::from(bars) * 4.0 * 60.0 / current.bpm,
-            );
+            let span = f64::from(beats) * 60.0 / current.bpm;
+            let start = start.min((current.duration_sec - 0.05).max(0.0));
+            self.set_loop(deck, start, start + span);
         } else {
             self.controls.snapshot.decks[i].loop_active = false;
             self.publish();
         }
+    }
+
+    pub fn set_loop_in(&mut self, deck: Deck) {
+        let i = deck.index();
+        let pos = self.deck_state(deck).position_sec;
+        self.controls.decks[i].loop_in = Some(pos);
+        self.controls.snapshot.decks[i].loop_pending_in = Some(pos);
+        self.publish();
+    }
+
+    pub fn set_loop_out(&mut self, deck: Deck) {
+        let i = deck.index();
+        let pos = self.deck_state(deck).position_sec;
+        if let Some(start) = self.controls.decks[i].loop_in {
+            self.controls.decks[i].loop_in = None;
+            self.controls.snapshot.decks[i].loop_pending_in = None;
+            if pos > start + 0.05 {
+                let bpm = self.controls.snapshot.decks[i].bpm;
+                if bpm > 0.0 {
+                    let beats = ((pos - start) * bpm / 60.0) as f32;
+                    self.controls.snapshot.decks[i].loop_beats = beats.clamp(0.25, 128.0);
+                    self.controls.snapshot.decks[i].loop_bars =
+                        (beats / 4.0).round().clamp(1.0, 64.0) as u8;
+                }
+                self.set_loop(deck, start, pos);
+            } else {
+                self.publish();
+            }
+        }
+    }
+
+    pub fn halve_loop(&mut self, deck: Deck) {
+        let cur = self.deck_state(deck);
+        let next = (cur.loop_beats * 0.5).max(0.25);
+        self.set_loop_beats(deck, next, cur.loop_active);
+    }
+
+    pub fn double_loop(&mut self, deck: Deck) {
+        let cur = self.deck_state(deck);
+        let next = (cur.loop_beats * 2.0).min(32.0);
+        self.set_loop_beats(deck, next, cur.loop_active);
     }
 
     fn set_loop(&mut self, deck: Deck, start: f64, end: f64) {
@@ -412,6 +520,11 @@ impl LiveDeckEngine {
         self.publish();
     }
 
+    pub fn set_trim(&mut self, deck: Deck, value: f32) {
+        self.controls.snapshot.decks[deck.index()].trim = unit(value);
+        self.publish();
+    }
+
     pub fn set_crossfader(&mut self, value: f32) {
         self.controls.snapshot.crossfader = unit(value);
         self.publish();
@@ -429,6 +542,71 @@ impl LiveDeckEngine {
 
     pub fn set_echo(&mut self, deck: Deck, enabled: bool) {
         self.controls.snapshot.decks[deck.index()].echo_send = enabled;
+        self.publish();
+    }
+
+    pub fn set_echo_level(&mut self, deck: Deck, value: f32) {
+        self.controls.snapshot.decks[deck.index()].echo_level = unit(value);
+        self.publish();
+    }
+
+    pub fn set_key_lock(&mut self, deck: Deck, enabled: bool) {
+        self.controls.snapshot.decks[deck.index()].key_lock = enabled;
+        self.publish();
+    }
+
+    pub fn set_tempo_range(&mut self, deck: Deck, range: f32) {
+        let i = deck.index();
+        let range = range.clamp(4.0, 75.0);
+        self.controls.snapshot.decks[i].tempo_range = range;
+        if self.controls.snapshot.decks[i].sync_enabled
+            && self.controls.snapshot.decks[i].pitch_percent.abs() > range
+        {
+            self.controls.snapshot.decks[i].sync_enabled = false;
+        }
+        self.controls.decks[i].pitch = self.controls.decks[i].pitch.clamp(-range, range);
+        self.publish();
+    }
+
+    pub fn set_pitch(&mut self, deck: Deck, norm: f32) {
+        let i = deck.index();
+        let range = self.controls.snapshot.decks[i].tempo_range;
+        self.controls.snapshot.decks[i].sync_enabled = false;
+        self.controls.decks[i].pitch = norm.clamp(-1.0, 1.0) * range;
+        self.publish();
+    }
+
+    pub fn set_pitch_percent(&mut self, deck: Deck, pct: f32) {
+        let i = deck.index();
+        let pct = pct.clamp(-75.0, 75.0);
+        let cur_range = self.controls.snapshot.decks[i].tempo_range;
+        if pct.abs() > cur_range {
+            let widened = TEMPO_RANGES
+                .iter()
+                .copied()
+                .find(|&r| r >= pct.abs())
+                .unwrap_or(75.0);
+            self.controls.snapshot.decks[i].tempo_range = widened;
+        }
+        self.controls.snapshot.decks[i].sync_enabled = false;
+        self.controls.decks[i].pitch = pct;
+        self.publish();
+    }
+
+    pub fn set_deck_bpm(&mut self, deck: Deck, bpm: f64) {
+        if !bpm.is_finite() || bpm < 20.0 || bpm > 400.0 {
+            return;
+        }
+        self.controls.snapshot.decks[deck.index()].bpm = bpm;
+        self.publish();
+    }
+
+    pub fn set_master(&mut self, deck: Deck) {
+        let i = deck.index();
+        let decks = &mut self.controls.snapshot.decks;
+        decks[i].is_master = true;
+        decks[1 - i].is_master = false;
+        decks[i].sync_enabled = false;
         self.publish();
     }
 
@@ -520,7 +698,7 @@ impl LiveDeckEngine {
 
     pub fn set_key_shift(&mut self, deck: Deck, semitones: f32) {
         self.controls.snapshot.decks[deck.index()].key_shift_semitones =
-            semitones.clamp(-6.0, 6.0);
+            semitones.clamp(-12.0, 12.0);
         self.publish();
     }
 
@@ -601,8 +779,7 @@ impl LiveDeckEngine {
                 None
             }
             TempoFader { deck, value } => {
-                self.controls.decks[deck.index()].pitch = value.clamp(-1.0, 1.0) * 8.0;
-                self.publish();
+                self.set_pitch(deck, value);
                 None
             }
             JogTouch { deck, touched } => {
@@ -623,18 +800,14 @@ impl LiveDeckEngine {
                 deck,
                 pressed: true,
             } => {
-                self.controls.decks[deck.index()].loop_in =
-                    Some(self.deck_state(deck).position_sec);
+                self.set_loop_in(deck);
                 None
             }
             LoopOut {
                 deck,
                 pressed: true,
             } => {
-                let state = self.deck_state(deck);
-                if let Some(start) = self.controls.decks[deck.index()].loop_in {
-                    self.set_loop(deck, start, state.position_sec);
-                }
+                self.set_loop_out(deck);
                 Some(self.loop_led(deck))
             }
             LoopToggle {
@@ -802,7 +975,25 @@ impl LiveDeckEngine {
         }
         decks[lead].rate = rates[lead];
         decks[follower].rate = if decks[follower].sync_enabled {
-            decks[lead].bpm * rates[lead] / decks[follower].bpm
+            let mut target = decks[lead].bpm * rates[lead] / decks[follower].bpm;
+            let hi = std::f64::consts::SQRT_2;
+            let lo = std::f64::consts::FRAC_1_SQRT_2;
+            while target > hi {
+                target *= 0.5;
+            }
+            while target < lo {
+                target *= 2.0;
+            }
+            let target = target.clamp(0.25, 1.75);
+            let need = ((target - 1.0) * 100.0).abs() as f32;
+            if need > decks[follower].tempo_range {
+                decks[follower].tempo_range = TEMPO_RANGES
+                    .iter()
+                    .copied()
+                    .find(|&r| r >= need)
+                    .unwrap_or(75.0);
+            }
+            target
         } else {
             rates[follower]
         };

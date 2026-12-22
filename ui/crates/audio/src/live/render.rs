@@ -64,6 +64,8 @@ impl LiveMixer {
                 let dry = render.next(&controls.decks[i], params);
                 let send = if mix.decks[i].echo_send {
                     1.0
+                } else if mix.decks[i].echo_level > 0.005 {
+                    mix.decks[i].echo_level
                 } else if controls.beat_fx {
                     controls.beat_fx_level
                 } else {
@@ -193,8 +195,8 @@ impl RenderDeck {
             let coeff = 1.0 - (-std::f32::consts::TAU * hz / DEFAULT_SAMPLE_RATE as f32).exp();
             Some((coeff, high_pass))
         };
-        let key_shift_semitones = deck.key_shift_semitones.clamp(-6.0, 6.0);
-        let stretch = (deck.sync_enabled
+        let key_shift_semitones = deck.key_shift_semitones.clamp(-12.0, 12.0);
+        let stretch = (deck.key_lock
             && (0.25..=4.0).contains(&deck.rate)
             && (deck.rate - 1.0).abs() >= 1e-4)
             || key_shift_semitones.abs() >= 0.05;

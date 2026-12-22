@@ -319,3 +319,73 @@ fn neural_mix_4stem_and_key_match_render_without_allocations() {
     assert_eq!(shift_allocs, Some(0));
     assert!(shifted.iter().any(|s| s.abs() > 0.05));
 }
+
+#[test]
+fn decks_redesign_dsp_controls_sync_loops_cues_and_echo_work_zero_alloc() {
+    let (mut engine, mut mixer) = LiveDeckEngine::offline();
+    engine.load_pcm(Deck::One, 1, tone(440.0, 48_000 * 4), 150.0);
+    engine.load_pcm(Deck::Two, 2, tone(880.0, 48_000 * 4), 75.0);
+
+    // Half/double tempo sync: 75 BPM synced to 150 BPM folds to 1.0x (not 2.0x)
+    engine.set_sync(Deck::Two, true);
+    assert!((engine.snapshot().decks[1].rate - 1.0).abs() < 1e-4);
+
+    // Tempo range auto-widens when syncing 128 -> 150 (+17.2% exceeds default ±10%)
+    engine.set_deck_bpm(Deck::Two, 128.0);
+    let d2 = engine.snapshot().decks[1];
+    assert!((d2.rate - 150.0 / 128.0).abs() < 1e-4);
+    assert!(d2.tempo_range >= 25.0);
+
+    // Manual pitch disables sync and respects tempo range
+    engine.set_tempo_range(Deck::Two, 16.0);
+    engine.set_pitch(Deck::Two, 0.5);
+    let d2 = engine.snapshot().decks[1];
+    assert!(!d2.sync_enabled);
+    assert!((d2.pitch_percent - 8.0).abs() < 1e-3);
+
+    // Key lock toggle & ±12 semitone clamp
+    engine.set_key_lock(Deck::One, false);
+    assert!(!engine.snapshot().decks[0].key_lock);
+    engine.set_key_shift(Deck::One, 14.0);
+    assert_eq!(engine.snapshot().decks[0].key_shift_semitones, 12.0);
+    engine.set_key_shift(Deck::One, -12.0);
+    assert_eq!(engine.snapshot().decks[0].key_shift_semitones, -12.0);
+
+    // Fractional loops (0.5 beat) + halve/double + pending loop-in/out
+    engine.seek(Deck::One, 0.5);
+    engine.set_loop_beats(Deck::One, 0.5, true);
+    let d1 = engine.snapshot().decks[0];
+    assert_eq!(d1.loop_beats, 0.5);
+    assert!(d1.loop_active);
+    let expected_end = 0.5 + 0.5 * 60.0 / 150.0;
+    assert!((d1.loop_range.unwrap().1 - expected_end).abs() < 1e-6);
+    engine.halve_loop(Deck::One);
+    assert_eq!(engine.snapshot().decks[0].loop_beats, 0.25);
+    engine.double_loop(Deck::One);
+    assert_eq!(engine.snapshot().decks[0].loop_beats, 0.5);
+    engine.set_loop_in(Deck::One);
+    assert!(engine.snapshot().decks[0].loop_pending_in.is_some());
+    engine.seek(Deck::One, 1.5);
+    engine.set_loop_out(Deck::One);
+    assert!(engine.snapshot().decks[0].loop_pending_in.is_none());
+    assert!(engine.snapshot().decks[0].loop_active);
+
+    // Cue set / jump / cdj_cue / hot-cue clear
+    engine.seek(Deck::Two, 1.25);
+    engine.cdj_cue(Deck::Two); // paused -> sets cue
+    assert!((engine.snapshot().decks[1].cue_sec - 1.25).abs() < 1e-6);
+    engine.set_hot_cue(Deck::Two, 3, 2.0);
+    assert_eq!(engine.snapshot().decks[1].hot_cues[3], Some(2.0));
+    engine.clear_hot_cue(Deck::Two, 3);
+    assert_eq!(engine.snapshot().decks[1].hot_cues[3], None);
+
+    // Continuous echo_level + trim render with 0 allocations
+    engine.set_trim(Deck::One, 0.6);
+    engine.set_echo_level(Deck::One, 0.45);
+    engine.set_playing(Deck::One, true);
+    engine.set_playing(Deck::Two, true);
+    let mut buf = [0.0; 2048 * 4];
+    ALLOCATION_COUNT.set(Some(0));
+    mixer.render_4ch(&mut buf);
+    assert_eq!(ALLOCATION_COUNT.replace(None), Some(0));
+}
