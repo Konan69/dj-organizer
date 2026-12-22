@@ -687,9 +687,16 @@ pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
             eq_low,
             eq_mid,
             eq_high,
+            trim,
             cfx,
             fader,
             echo,
+            echo_level,
+            key_lock,
+            key_shift,
+            separate_stems,
+            stem_mutes,
+            stem_gains,
             loop_bars,
             loop_active,
             sync,
@@ -706,6 +713,9 @@ pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
                         record_manual_event(s, deck, "eq_low", f64::from(low));
                     }
                 }
+                if let Some(trim) = trim {
+                    ensure_engine(s).set_trim(deck, trim);
+                }
                 if let Some(cfx) = cfx {
                     ensure_engine(s).set_cfx(deck, cfx);
                 }
@@ -715,6 +725,34 @@ pub(crate) fn apply_command(s: &mut State, cmd: UiCommand) {
                 }
                 if let Some(echo) = echo {
                     ensure_engine(s).set_echo(deck, echo);
+                }
+                if let Some(level) = echo_level {
+                    ensure_engine(s).set_echo_level(deck, level);
+                }
+                if let Some(lock) = key_lock {
+                    ensure_engine(s).set_key_lock(deck, lock);
+                }
+                if let Some(shift) = key_shift {
+                    ensure_engine(s).set_key_shift(deck, shift);
+                }
+                if separate_stems == Some(true)
+                    && let Some(tid) = cur.track_id
+                {
+                    request_deck_stems(s, deck, tid);
+                }
+                if let Some(mutes) = stem_mutes {
+                    let engine = ensure_engine(s);
+                    for (idx, muted) in mutes.into_iter().enumerate() {
+                        if engine.snapshot().decks[deck.index()].stem_mutes[idx] != muted {
+                            engine.toggle_stem_mute(deck, idx);
+                        }
+                    }
+                }
+                if let Some(gains) = stem_gains {
+                    let engine = ensure_engine(s);
+                    for (idx, gain) in gains.into_iter().enumerate() {
+                        engine.set_stem_gain(deck, idx, gain);
+                    }
                 }
                 if loop_bars.is_some() || loop_active.is_some() {
                     let bars = loop_bars.unwrap_or(cur.loop_bars);
@@ -1602,7 +1640,7 @@ fn request_deck_stems(s: &mut State, deck: Deck, track_id: Id) {
                     publish_live_state(s);
                 }
                 Err(err) => {
-                    s.notice = Some(format!("Neural Mix unavailable: {err}"));
+                    s.notice = Some(format!("Stems unavailable: {err}"));
                 }
             }
         },
@@ -1932,11 +1970,11 @@ fn deck_panel(s: &State, deck: Deck, snap: &LiveDeckSnapshot) -> El {
                 .fill(if loading { rb_blue().alpha(0.22) } else { rb_ctrl() })
                 .border(1.0, if loading { rb_blue().alpha(0.6) } else { rb_line() })
                 .child(
-                    text(if loading { "Separating…" } else { "Neural Mix" })
+                    text(if loading { "Separating…" } else { "Stems" })
                         .font(TextStyle::new(10.0, 650.0))
                         .color(if loading { rb_blue() } else { rb_sec() }),
                 ),
-            "Separate 4-stem Neural Mix",
+            "Separate stems",
             format!("deck-{}-stems-load", deck.number()),
             move |s| request_deck_stems(s, deck, tid),
         ));

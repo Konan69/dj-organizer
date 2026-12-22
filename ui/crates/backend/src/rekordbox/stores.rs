@@ -439,7 +439,7 @@ pub(crate) fn steps(
 }
 
 impl Backend {
-    pub(super) fn observe(&self, which: StoreName) -> Observation {
+    pub(crate) fn observe(&self, which: StoreName) -> Observation {
         match which {
             StoreName::Fs => observe_fs(),
             StoreName::Rekordbox => observe_rekordbox(self.rekordbox_dump()),
@@ -448,9 +448,17 @@ impl Backend {
 
     pub fn plan(&self, which: StoreName) -> Result<Plan> {
         let observed = self.observe(which);
+        self.plan_with_observation(which, &observed)
+    }
+
+    pub(crate) fn plan_with_observation(
+        &self,
+        which: StoreName,
+        observed: &Observation,
+    ) -> Result<Plan> {
         let store = self.store.lock().unwrap();
         let observed_at = observed.reason.is_none().then(now);
-        let actions = steps(&store, which, &observed)?;
+        let actions = steps(&store, which, observed)?;
         let satisfied = actions.iter().filter(|a| a.satisfied).count();
         Ok(Plan {
             store: which,

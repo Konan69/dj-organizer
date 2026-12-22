@@ -291,8 +291,10 @@ impl Library {
                 .position(|(index, _)| {
                     let fact = facts.get(&data.tracks[*index].id);
                     match column {
+                        "energy" => fact.and_then(|f| f.energy_1_10).is_none(),
                         "key" => fact.and_then(|f| keys::parse(f.key.as_deref())).is_none(),
                         "bpm" => fact.and_then(|f| f.bpm).is_none(),
+                        "analysis" => fact.and_then(|f| f.beat_source.as_ref()).is_none(),
                         _ => false,
                     }
                 })
@@ -1443,15 +1445,25 @@ fn toolbar(s: &State, k: &Kit, data: &LibraryState, selected: Vec<Id>, layer: &m
                 },
             ));
         }
-        let formats = s
-            .library
-            .rows
-            .iter()
-            .filter(|(i, _)| data.tracks[*i].ext != "m4a")
-            .count();
-        if formats > 0 {
+        let mut non_m4a = 0usize;
+        let mut all_webm = true;
+        for (i, _) in &s.library.rows {
+            let ext = data.tracks[*i].ext.as_str();
+            if ext != "m4a" {
+                non_m4a += 1;
+                if ext != "webm" {
+                    all_webm = false;
+                }
+            }
+        }
+        if non_m4a > 0 {
+            let label = if all_webm {
+                format!("{non_m4a} webm")
+            } else {
+                format!("{non_m4a} non-M4A")
+            };
             pills = pills.child(clickable(
-                kit::chip(&format!("{formats} webm"), kit::Tone::Warn),
+                kit::chip(&label, kit::Tone::Warn),
                 "Open duplicates",
                 "filter-webm",
                 |s| {

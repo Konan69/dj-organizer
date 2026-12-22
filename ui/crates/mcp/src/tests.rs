@@ -163,7 +163,14 @@ fn authenticated_http_exposes_typed_tools_and_resources() -> Result<()> {
         ),
         (
             "deck_controls",
-            json!({"deck": 1, "eq_low": 0, "eq_mid": 0.5, "eq_high": 1, "cfx": 0.5, "fader": 1, "echo": true, "loop_bars": 4, "loop_active": true, "sync": false}),
+            json!({
+                "deck": 1, "eq_low": 0, "eq_mid": 0.5, "eq_high": 1, "trim": 0.5,
+                "cfx": 0.5, "fader": 1, "echo": true, "echo_level": 0.4,
+                "key_lock": true, "key_shift": 1.0, "separate_stems": true,
+                "stem_mutes": [false, false, false, false],
+                "stem_gains": [1.0, 1.0, 1.0, 1.0],
+                "loop_bars": 4, "loop_active": true, "sync": false
+            }),
         ),
         ("crossfader", json!({"value": 0.5})),
         (
@@ -556,7 +563,7 @@ fn live_tools_dispatch_to_gui_and_reject_invalid_arguments() -> Result<()> {
             {"command": "crossfader", "value": 0.5},
             {"command": "headphone_cue", "deck": 2, "enabled": true, "mix": 0.5},
             {"command": "start_drill", "from_track": from, "to_track": to, "bars": 8, "preset": "bass-swap", "mode": "run_through"},
-            {"command": "show_tab", "tab": "practise"},
+            {"command": "show_tab", "tab": "perform"},
         ])
     );
     Ok(())

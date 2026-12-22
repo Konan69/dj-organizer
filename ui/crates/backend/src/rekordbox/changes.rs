@@ -12,6 +12,13 @@ use crate::rekordbox::{library_relative, now, path_key};
 impl Backend {
     pub fn changes(&self) -> Result<ChangeList> {
         let observed = self.observe(StoreName::Rekordbox);
+        self.changes_with_observation(&observed)
+    }
+
+    pub(crate) fn changes_with_observation(
+        &self,
+        observed: &crate::rekordbox::stores::Observation,
+    ) -> Result<ChangeList> {
         let store = self.store.lock().unwrap();
         let baseline = &observed.groups;
         let mut known: HashMap<String, ChangedTrack> = HashMap::new();
@@ -203,7 +210,7 @@ impl Backend {
             playlists: changes,
             deletes,
             summary,
-            baseline_reason: observed.reason,
+            baseline_reason: observed.reason.clone(),
         })
     }
 }

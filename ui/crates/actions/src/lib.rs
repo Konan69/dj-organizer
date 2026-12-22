@@ -178,15 +178,29 @@ pub enum Action {
         seek_sec: Option<f64>,
         jump_bars: Option<i32>,
     },
-    #[schemars(description = "Adjust deck EQ, filter, fader, echo, loop, or beat sync.")]
+    #[schemars(description = "Adjust deck EQ, trim, filter, fader, echo, stems, key lock, key shift, loop, or beat sync.")]
     DeckControls {
         deck: u8,
         eq_low: Option<f32>,
         eq_mid: Option<f32>,
         eq_high: Option<f32>,
+        #[serde(default)]
+        trim: Option<f32>,
         cfx: Option<f32>,
         fader: Option<f32>,
         echo: Option<bool>,
+        #[serde(default)]
+        echo_level: Option<f32>,
+        #[serde(default)]
+        key_lock: Option<bool>,
+        #[serde(default)]
+        key_shift: Option<f32>,
+        #[serde(default)]
+        separate_stems: Option<bool>,
+        #[serde(default)]
+        stem_mutes: Option<[bool; 4]>,
+        #[serde(default)]
+        stem_gains: Option<[f32; 4]>,
         loop_bars: Option<u8>,
         loop_active: Option<bool>,
         sync: Option<bool>,
@@ -337,9 +351,23 @@ pub enum UiCommand {
         eq_low: Option<f32>,
         eq_mid: Option<f32>,
         eq_high: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trim: Option<f32>,
         cfx: Option<f32>,
         fader: Option<f32>,
         echo: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        echo_level: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_lock: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_shift: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separate_stems: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stem_mutes: Option<[bool; 4]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stem_gains: Option<[f32; 4]>,
         loop_bars: Option<u8>,
         loop_active: Option<bool>,
         sync: Option<bool>,
@@ -921,9 +949,16 @@ impl Dispatcher {
                 eq_low,
                 eq_mid,
                 eq_high,
+                trim,
                 cfx,
                 fader,
                 echo,
+                echo_level,
+                key_lock,
+                key_shift,
+                separate_stems,
+                stem_mutes,
+                stem_gains,
                 loop_bars,
                 loop_active,
                 sync,
@@ -933,11 +968,24 @@ impl Dispatcher {
                     ("eq_low", eq_low),
                     ("eq_mid", eq_mid),
                     ("eq_high", eq_high),
+                    ("trim", trim),
                     ("cfx", cfx),
                     ("fader", fader),
+                    ("echo_level", echo_level),
                 ] {
                     if let Some(value) = value {
                         validate_normalized(name, value)?;
+                    }
+                }
+                if let Some(shift) = key_shift {
+                    ensure!(
+                        shift.is_finite() && (-12.0..=12.0).contains(&shift),
+                        "key_shift must be between -12.0 and 12.0 semitones"
+                    );
+                }
+                if let Some(gains) = stem_gains {
+                    for g in gains {
+                        validate_normalized("stem_gains", g)?;
                     }
                 }
                 ensure!(loop_bars != Some(0), "loop_bars must be at least 1");
@@ -946,18 +994,35 @@ impl Dispatcher {
                     eq_low,
                     eq_mid,
                     eq_high,
+                    trim,
                     cfx,
                     fader,
                     echo,
+                    echo_level,
+                    key_lock,
+                    key_shift,
+                    separate_stems,
+                    stem_mutes,
+                    stem_gains,
                     loop_bars,
                     loop_active,
                     sync,
                 });
-                json!({
+                let mut data = json!({
                     "deck": deck, "eq_low": eq_low, "eq_mid": eq_mid, "eq_high": eq_high,
                     "cfx": cfx, "fader": fader, "echo": echo, "loop_bars": loop_bars,
                     "loop_active": loop_active, "sync": sync,
-                })
+                });
+                if let Some(map) = data.as_object_mut() {
+                    if let Some(v) = trim { map.insert("trim".into(), json!(v)); }
+                    if let Some(v) = echo_level { map.insert("echo_level".into(), json!(v)); }
+                    if let Some(v) = key_lock { map.insert("key_lock".into(), json!(v)); }
+                    if let Some(v) = key_shift { map.insert("key_shift".into(), json!(v)); }
+                    if let Some(v) = separate_stems { map.insert("separate_stems".into(), json!(v)); }
+                    if let Some(v) = stem_mutes { map.insert("stem_mutes".into(), json!(v)); }
+                    if let Some(v) = stem_gains { map.insert("stem_gains".into(), json!(v)); }
+                }
+                data
             }
             Action::Crossfader { value } => {
                 validate_normalized("value", value)?;
@@ -998,7 +1063,12 @@ impl Dispatcher {
                     preset: preset.clone(),
                     mode: mode.into(),
                 });
-                ui_dispatched |= self.send_ui(UiCommand::ShowTab { tab: Tab::Practise });
+                let target_tab = if mode == "run_through" {
+                    Tab::Perform
+                } else {
+                    Tab::Practise
+                };
+                ui_dispatched |= self.send_ui(UiCommand::ShowTab { tab: target_tab });
                 json!({
                     "from_track": from_track, "to_track": to_track,
                     "bars": bars, "preset": preset, "mode": mode,

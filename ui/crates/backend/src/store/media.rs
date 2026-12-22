@@ -65,7 +65,8 @@ pub(crate) struct Details {
 }
 
 pub(crate) fn probe(id: &str) -> anyhow::Result<Details> {
-    let output = Command::new("yt-dlp")
+    let ytdlp = std::env::var_os("DJ_YTDLP").unwrap_or_else(|| "yt-dlp".into());
+    let output = Command::new(ytdlp)
         .args([
             "--no-warnings",
             "--skip-download",

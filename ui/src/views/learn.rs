@@ -777,7 +777,7 @@ fn mix_study_pane(s: &State, v: &Video, k: &Kit, width: f32) -> El {
     let confirming = s.learn.confirm_remove.as_deref() == Some(vid.as_str());
     let working = s.agent.running;
     let mut hdr_actions = row().gap(6.0).center_y().flex_wrap()
-        .child(compact_btn(if working {"OpenCode is working…"} else {"Make a lesson"}, true, working,
+        .child(compact_btn(if working {"Making a lesson…"} else {"Make a lesson"}, true, working,
             "make-lesson".into(),move |s|challenge::generate(s,None)))
         .child(control("Choose move", "list", s.learn.techniques, "choose-technique",
             |s|s.learn.techniques = !s.learn.techniques))

@@ -397,18 +397,18 @@ fn curves(mut shape: Shape, tr: &Transition, view: Viewport, incoming: bool, h: 
 }
 
 fn phrase_color(label: &str) -> Color {
-    let first = label
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match first.as_str() {
+    let lower = label.trim().to_ascii_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    match first {
         "intro" => oklch(0.680, 0.120, 240.0),
         "verse" => oklch(0.690, 0.100, 205.0),
-        "up" => oklch(0.640, 0.170, 300.0),
-        "down" => oklch(0.620, 0.100, 60.0),
+        "pre-chorus" | "prechorus" | "pre" => oklch(0.710, 0.130, 175.0),
+        "up" | "buildup" | "build" => oklch(0.730, 0.155, 72.0),
+        "drop" => oklch(0.660, 0.210, 22.0),
         "chorus" => oklch(0.720, 0.160, 145.0),
-        "bridge" => oklch(0.740, 0.110, 95.0),
+        "groove" => oklch(0.700, 0.140, 155.0),
+        "down" | "breakdown" | "break" => oklch(0.640, 0.150, 285.0),
+        "bridge" | "solo" | "inst" | "instrumental" => oklch(0.740, 0.110, 95.0),
         "outro" => oklch(0.600, 0.090, 255.0),
         _ => MUTED,
     }

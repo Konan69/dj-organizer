@@ -7,12 +7,45 @@ pub struct Camelot {
 }
 
 impl Camelot {
+    pub fn number(self) -> u8 {
+        self.number
+    }
+
+    pub fn is_major(self) -> bool {
+        self.major
+    }
+
     pub fn rank(self) -> i64 {
         i64::from(self.number) * 2 + i64::from(self.major)
     }
 
     pub fn label(self) -> String {
         format!("{}{}", self.number, if self.major { "B" } else { "A" })
+    }
+
+    pub fn musical_label(self) -> &'static str {
+        const MINOR: [&str; 12] = [
+            "Abm", "Ebm", "Bbm", "Fm", "Cm", "Gm", "Dm", "Am", "Em", "Bm", "F#m", "C#m",
+        ];
+        const MAJOR: [&str; 12] = [
+            "B", "F#", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E",
+        ];
+        let idx = usize::from(self.number - 1);
+        if self.major { MAJOR[idx] } else { MINOR[idx] }
+    }
+
+    pub fn shift(self, semitones: i32) -> Self {
+        let hour = ((i32::from(self.number) - 1 + semitones * 7).rem_euclid(12) + 1) as u8;
+        Self {
+            number: hour,
+            major: self.major,
+        }
+    }
+
+    pub fn compatible(self, other: Self) -> bool {
+        let diff = (i32::from(self.number) - i32::from(other.number)).rem_euclid(12);
+        let dist = diff.min(12 - diff);
+        (self.major == other.major && dist <= 1) || (self.major != other.major && dist == 0)
     }
 
     pub fn color(self) -> Color {

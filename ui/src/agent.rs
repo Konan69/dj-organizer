@@ -924,13 +924,7 @@ pub(crate) fn submit(s: &mut State) {
     let child_slot = s.agent.child.clone();
     let active_gen = s.agent.generation.clone();
     s.agent.running = true;
-    s.agent.reply = Some(Reply::status(if native {
-        "Asking OpenCode…"
-    } else if cfg!(windows) {
-        "OpenCode in WSL   ·   GPT-6.3 Astra via CLIProxy…"
-    } else {
-        "OpenCode   ·   GPT-6.3 Astra via CLIProxy…"
-    }, false));
+    s.agent.reply = Some(Reply::status("Asking…", false));
     if let Err(error) = rune::task::spawn("opencode-sidecar", move || {
         let outcome = run_opencode(
             &args,
@@ -1150,11 +1144,11 @@ pub(crate) fn view(s: &State, k: &Kit) -> Option<El> {
                     });
                 }),
         );
-        let route = if s.agent.native { "OpenCode · Native" } else if cfg!(windows) { "Codex · WSL" } else { "Codex · CLIProxy" };
+        let route = if s.agent.native { "Local" } else { "Remote" };
         bar_row = bar_row.child(clickable(
             el().h(26.0).px(8.0).radius(6.0).center().fill(CONTROL).hover_fill(HIGHLIGHT)
                 .child(text(route).font(TextStyle::new(12.0, 550.0)).color(SECONDARY)),
-            "Switch OpenCode connection and start a new session", "agent-connection", |s| {
+            "Switch agent connection and start a new session", "agent-connection", |s| {
                 s.agent.new_session();
                 s.agent.native = !s.agent.native;
             },
@@ -1608,7 +1602,7 @@ mod tests {
 
         agent.open = true;
         agent.running = true;
-        agent.reply = Some(Reply::status("Asking OpenCode…", false));
+        agent.reply = Some(Reply::status("Asking…", false));
         let pending_generation = agent.generation.load(Ordering::Acquire);
         agent.close();
         assert!(!agent.open);

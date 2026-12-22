@@ -1,4 +1,4 @@
-use crate::analysis::{Loudness, Source, VibeAxes, blob_to_f32, merged_field, winning_source};
+use crate::analysis::{Loudness, SOURCE_RANK, Source, VibeAxes, blob_to_f32};
 use crate::model::{PlaylistId, PlaylistKind, TrackId};
 use crate::store::Store;
 use anyhow::Result;
@@ -64,73 +64,155 @@ impl SuggestionModel {
         let mut tracks = store.tracks()?;
         tracks.retain(|track| !pending.contains(&track.id));
         tracks.sort_by_key(|track| track.id);
-        let mut facts = store.conn.prepare(&format!(
-            "SELECT {},{},{},
-             (SELECT integrated_lufs FROM loudness WHERE track_id=?1 AND source={}),
-             (SELECT peak_db FROM loudness WHERE track_id=?1 AND source={}),
-             {},
-             EXISTS(SELECT 1 FROM beats WHERE track_id=?1) OR EXISTS(SELECT 1 FROM sections WHERE track_id=?1),
-             (SELECT COUNT(*) FROM cues WHERE track_id=?1 AND start>=0 AND source={})",
-            merged_field("source_id", "?1"),
-            merged_field("bpm", "?1"),
-            merged_field("key", "?1"),
-            winning_source("loudness", "?1", ""),
-            winning_source("loudness", "?1", ""),
-            winning_source("beats", "?1", ""),
-            winning_source("cues", "?1", ""),
-        ))?;
-        let mut tb_stmt = store.conn.prepare(&format!(
-            "SELECT energy_1_10, vibes_json, second_camelot, cents_offset, vocal_pct,
-                    automix_in, automix_out, match_out, match_in
-             FROM track_brain_v3
-             WHERE track_id=?1 AND source={}",
-            winning_source("track_brain_v3", "?1", ""),
-        ))?;
+
+        #[derive(Default)]
+        struct InfoRow {
+            source_id: Option<String>,
+            bpm: Option<f64>,
+            key: Option<String>,
+        }
+        let mut info_map: HashMap<TrackId, InfoRow> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT track_id, source_id, bpm, key FROM track_info
+                 ORDER BY track_id, {SOURCE_RANK}, source DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: TrackId = r.get(0)?;
+                let entry = info_map.entry(id).or_default();
+                if entry.source_id.is_none() {
+                    entry.source_id = r.get(1)?;
+                }
+                if entry.bpm.is_none() {
+                    entry.bpm = r.get(2)?;
+                }
+                if entry.key.is_none() {
+                    entry.key = r.get(3)?;
+                }
+            }
+        }
+
+        let mut loudness_map: HashMap<TrackId, Loudness> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT track_id, integrated_lufs, peak_db FROM loudness
+                 ORDER BY track_id, {SOURCE_RANK}, source DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: TrackId = r.get(0)?;
+                if loudness_map.contains_key(&id) {
+                    continue;
+                }
+                let lufs: Option<f64> = r.get(1)?;
+                let peak_db: Option<f64> = r.get(2)?;
+                if lufs.is_some() || peak_db.is_some() {
+                    loudness_map.insert(
+                        id,
+                        Loudness {
+                            integrated_lufs: lufs,
+                            peak_db,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut beat_sources: HashMap<TrackId, Source> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT DISTINCT track_id, source FROM beats
+                 ORDER BY track_id, {SOURCE_RANK}, source DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: TrackId = r.get(0)?;
+                if beat_sources.contains_key(&id) {
+                    continue;
+                }
+                if let Ok(src) = r.get::<_, Source>(1) {
+                    beat_sources.insert(id, src);
+                }
+            }
+        }
+
+        let mut has_sections: HashSet<TrackId> = HashSet::new();
+        {
+            let mut stmt = store.conn.prepare("SELECT DISTINCT track_id FROM sections")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                has_sections.insert(r.get(0)?);
+            }
+        }
+
+        let mut cue_counts: HashMap<TrackId, usize> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT track_id, source, COUNT(*) FROM cues
+                 WHERE start >= 0
+                 GROUP BY track_id, source
+                 ORDER BY track_id, {SOURCE_RANK}, source DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: TrackId = r.get(0)?;
+                cue_counts.entry(id).or_insert(r.get::<_, usize>(2)?);
+            }
+        }
+
+        struct TbRow {
+            energy: f32,
+            vibes: Option<VibeAxes>,
+            second_camelot: Option<String>,
+            cents: i32,
+            vocal_pct: f32,
+            automix_in: f64,
+            automix_out: f64,
+            match_out: Vec<f32>,
+            match_in: Vec<f32>,
+        }
+        let mut tb_map: HashMap<TrackId, TbRow> = HashMap::new();
+        {
+            let mut stmt = store.conn.prepare(&format!(
+                "SELECT track_id, energy_1_10, vibes_json, second_camelot, cents_offset,
+                        vocal_pct, automix_in, automix_out, match_out, match_in
+                 FROM track_brain_v3
+                 ORDER BY track_id, {SOURCE_RANK}, source DESC"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: TrackId = r.get(0)?;
+                if tb_map.contains_key(&id) {
+                    continue;
+                }
+                let vibes_json: String = r.get(2)?;
+                let mo: Vec<u8> = r.get(8)?;
+                let mi: Vec<u8> = r.get(9)?;
+                tb_map.insert(
+                    id,
+                    TbRow {
+                        energy: r.get(1)?,
+                        vibes: serde_json::from_str::<VibeAxes>(&vibes_json).ok(),
+                        second_camelot: r.get(3)?,
+                        cents: r.get(4)?,
+                        vocal_pct: r.get(5)?,
+                        automix_in: r.get(6)?,
+                        automix_out: r.get(7)?,
+                        match_out: blob_to_f32(&mo),
+                        match_in: blob_to_f32(&mi),
+                    },
+                );
+            }
+        }
+
         let mut model = Self::default();
         for track in tracks {
-            let (source_id, bpm, key, lufs, peak_db, beat_source, analysis, cues): (
-                _,
-                _,
-                Option<String>,
-                Option<f64>,
-                Option<f64>,
-                Option<Source>,
-                bool,
-                usize,
-            ) = facts.query_row([track.id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?;
-            let tb = tb_stmt
-                .query_row([track.id], |r| {
-                    let vibes_json: String = r.get(1)?;
-                    let mo: Vec<u8> = r.get(7)?;
-                    let mi: Vec<u8> = r.get(8)?;
-                    Ok((
-                        r.get::<_, f32>(0)?,
-                        serde_json::from_str::<VibeAxes>(&vibes_json).ok(),
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i32>(3)?,
-                        r.get::<_, f32>(4)?,
-                        r.get::<_, f64>(5)?,
-                        r.get::<_, f64>(6)?,
-                        blob_to_f32(&mo),
-                        blob_to_f32(&mi),
-                    ))
-                })
-                .ok();
-            let loudness = (lufs.is_some() || peak_db.is_some()).then_some(Loudness {
-                integrated_lufs: lufs,
-                peak_db,
-            });
+            let info = info_map.remove(&track.id).unwrap_or_default();
+            let loudness = loudness_map.remove(&track.id);
+            let beat_source = beat_sources.remove(&track.id);
+            let analysis = beat_source.is_some() || has_sections.contains(&track.id);
+            let cues = cue_counts.remove(&track.id).unwrap_or(0);
             let (
                 energy_1_10,
                 vibes,
@@ -141,29 +223,29 @@ impl SuggestionModel {
                 automix_out,
                 match_out,
                 match_in,
-            ) = match tb {
-                Some((e, v, sc, c, vp, ai, ao, mo, mi)) => (
-                    Some(e),
-                    v,
-                    sc,
-                    Some(c),
-                    Some(vp),
-                    Some(ai),
-                    Some(ao),
-                    mo,
-                    mi,
+            ) = match tb_map.remove(&track.id) {
+                Some(tb) => (
+                    Some(tb.energy),
+                    tb.vibes,
+                    tb.second_camelot,
+                    Some(tb.cents),
+                    Some(tb.vocal_pct),
+                    Some(tb.automix_in),
+                    Some(tb.automix_out),
+                    tb.match_out,
+                    tb.match_in,
                 ),
                 None => (None, None, None, None, None, None, None, Vec::new(), Vec::new()),
             };
             model.tracks.push(TrackFacts {
                 track_id: track.id,
-                source_id,
+                source_id: info.source_id,
                 title: track
                     .title
                     .unwrap_or_else(|| filename(&track.path).to_owned()),
                 artist: track.artist,
-                bpm,
-                key: key.filter(|key| !key.trim().is_empty()),
+                bpm: info.bpm,
+                key: info.key.filter(|key| !key.trim().is_empty()),
                 loudness,
                 beat_source,
                 analysis_available: Some(analysis),

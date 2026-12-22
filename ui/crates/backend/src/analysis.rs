@@ -276,17 +276,54 @@ pub struct TrackMatchCandidate {
     pub reason: String,
 }
 
-/// Parse a Camelot code like `"8A"` or `"12B"` into `(hour 1..=12, is_major)`.
+/// Parse a Camelot code (`"8A"`, `"12B"`) or musical key (`"Am"`, `"F#m"`, `"C"`) into `(hour 1..=12, is_major)`.
 pub fn parse_camelot(code: &str) -> Option<(i32, bool)> {
-    let s = code.trim().to_ascii_uppercase();
-    let last = s.chars().last()?;
-    let is_major = match last {
-        'A' => false,
-        'B' => true,
+    let compact: String = code.split_whitespace().collect();
+    if let Some((num_str, suffix)) = compact.split_at_checked(compact.len().checked_sub(1)?) {
+        if let Ok(num @ 1..=12) = num_str.parse::<i32>() {
+            match suffix {
+                "A" | "a" => return Some((num, false)),
+                "B" | "b" => return Some((num, true)),
+                _ => {}
+            }
+        }
+    }
+    let mut key = compact.replace('♭', "b").replace('♯', "#");
+    key.make_ascii_lowercase();
+    for (suffix, replacement) in [("major", ""), ("maj", ""), ("minor", "m"), ("min", "m")] {
+        if let Some(base) = key.strip_suffix(suffix) {
+            key = format!("{base}{replacement}");
+            break;
+        }
+    }
+    let pair = match key.as_str() {
+        "abm" | "g#m" => (1, false),
+        "b" | "cb" => (1, true),
+        "ebm" | "d#m" => (2, false),
+        "f#" | "gb" => (2, true),
+        "bbm" | "a#m" => (3, false),
+        "db" | "c#" => (3, true),
+        "fm" => (4, false),
+        "ab" | "g#" => (4, true),
+        "cm" => (5, false),
+        "eb" | "d#" => (5, true),
+        "gm" => (6, false),
+        "bb" | "a#" => (6, true),
+        "dm" => (7, false),
+        "f" => (7, true),
+        "am" => (8, false),
+        "c" => (8, true),
+        "em" => (9, false),
+        "g" => (9, true),
+        "bm" => (10, false),
+        "d" => (10, true),
+        "f#m" | "gbm" => (11, false),
+        "a" => (11, true),
+        "dbm" | "c#m" => (12, false),
+        "e" => (12, true),
         _ => return None,
     };
-    let num: i32 = s[..s.len() - 1].parse().ok()?;
-    (1..=12).contains(&num).then_some((num, is_major))
+    Some(pair)
 }
 
 /// Shortest semitone shift (`-2..=+2`, preferring `0`) to harmonically match `from_cam` -> `to_cam`.
@@ -1107,5 +1144,20 @@ mod tests {
 
         let waves = backend.overview_waveforms(16).unwrap();
         assert_eq!(waves.get(&id).unwrap().rgb.len(), 16);
+    }
+
+    #[test]
+    fn camelot_key_shift_handles_musical_and_camelot_keys() {
+        assert_eq!(parse_camelot("8A"), Some((8, false)));
+        assert_eq!(parse_camelot("Am"), Some((8, false)));
+        assert_eq!(parse_camelot("C major"), Some((8, true)));
+        assert_eq!(parse_camelot("F#m"), Some((11, false)));
+        assert_eq!(camelot_key_shift("Am", "Em"), Some(0));
+        assert_eq!(camelot_key_shift("8A", "C"), Some(0));
+        assert_eq!(camelot_key_shift("Am", "Bbm"), Some(-1));
+        assert_eq!(camelot_key_shift("F#m", "Am"), Some(2));
+        assert_eq!(camelot_key_shift("Am", "Ebm"), Some(1));
+        assert_eq!(camelot_key_shift("Am", "F#"), None);
+        assert_eq!(camelot_key_shift("Am", "not-a-key"), None);
     }
 }

@@ -1052,6 +1052,34 @@ fn overlay(s: &State, k: &Kit, draft: &Draft, dialog: Overlay, layer: &mut Vec<E
                             .gap(8.0)
                             .center_y()
                             .child(field(s, k, "set-export-path", "Save as").grow(1.0))
+                            .child({
+                                let enabled = can_switch(s) && (kind != Export::Playlist || playlist);
+                                let filename = match kind {
+                                    Export::RunSheet => format!("{}.html", draft.name.trim().replace(['/', '\\', ':'], "-")),
+                                    Export::Playlist => format!("{}.m3u8", draft.name.trim().replace(['/', '\\', ':'], "-")),
+                                };
+                                Button::new("Choose file…")
+                                    .variant(ButtonVariant::Outline)
+                                    .disabled(!enabled)
+                                    .on_press_tx(move |_: &mut State, tx| {
+                                        let options = rune::FileDialogOptions {
+                                            title: kind.label().into(),
+                                            file_name: Some(filename.clone()),
+                                            ..rune::FileDialogOptions::default()
+                                        };
+                                        let options = match kind {
+                                            Export::RunSheet => options.filter("HTML", &["html"]),
+                                            Export::Playlist => options.filter("M3U8 playlist", &["m3u8"]),
+                                        };
+                                        tx.save_file(options, move |s: &mut State, answer, _| match answer {
+                                            Ok(Some(path)) => export_to_path(s, kind, path),
+                                            Ok(None) => (),
+                                            Err(error) => s.notice = Some(error.to_string()),
+                                        });
+                                    })
+                                    .build(k)
+                                    .key("set-export-dialog")
+                            })
                             .child(action(
                                 k,
                                 "Save file",
@@ -1155,7 +1183,19 @@ fn transition_editor(s: &State, k: &Kit, draft: &Draft, from: Id, to: Id) -> El 
                     },
                 )),
         )
-        .child(marks);
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(marks.grow(1.0))
+                .child(action(
+                    k,
+                    "Open in Studio",
+                    "set-transition-studio",
+                    true,
+                    move |s| crate::views::studio::open_transition(s, format!("{from}:{to}")),
+                )),
+        );
 
     for (index, label) in ["Mix out", "Mix in"].into_iter().enumerate() {
         let saved = transition.and_then(|transition| {

@@ -348,12 +348,18 @@ impl Backend {
                 playlists,
             }
         };
-        if let Ok(plan) = self.plan(StoreName::Rekordbox) {
+        let observed = self.observe(StoreName::Rekordbox);
+        if let Ok(plan) = self.plan_with_observation(StoreName::Rekordbox, &observed) {
             state.pending_rekordbox = plan.pending;
             state.rekordbox_stale = plan.stale;
         }
-        if let Ok(changes) = self.changes() {
-            state.changes_clean = changes.summary.clean;
+        if observed.reason.is_none() {
+            if let Ok(changes) = self.changes_with_observation(&observed) {
+                state.changes_clean = changes.summary.clean;
+            }
+        } else {
+            state.changes_clean =
+                state.pending_rekordbox == 0 && state.counts.pending_deletes == 0;
         }
         Ok(state)
     }

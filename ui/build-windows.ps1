@@ -3,7 +3,7 @@ Push-Location $PSScriptRoot
 try {
     cargo build --release --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Write-Output (Join-Path $PSScriptRoot 'target\release\dj-organizer.exe')
+    Write-Output (Join-Path $PSScriptRoot 'target\release\headroom.exe')
 } finally {
     Pop-Location
 }

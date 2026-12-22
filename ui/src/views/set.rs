@@ -465,25 +465,27 @@ pub(crate) fn delete_set(s: &mut State, id: &str) {
 }
 
 fn export(s: &mut State, kind: Export) {
-    let Some(draft) = &s.set.draft else { return };
-    if !can_switch(s) || draft.track_ids.is_empty() {
-        return;
-    }
     let path = PathBuf::from(s.set.field.text.trim());
     if path.as_os_str().is_empty() {
+        return;
+    }
+    export_to_path(s, kind, path);
+}
+
+fn export_to_path(s: &mut State, kind: Export, path: PathBuf) {
+    let Some(draft) = &s.set.draft else { return };
+    if !can_switch(s) || draft.track_ids.is_empty() {
         return;
     }
     let set_id = draft.set_id.clone();
     s.set.busy = true;
     s.request(
         move |backend| {
-            use std::io::Write;
             let contents = match kind {
                 Export::RunSheet => backend.run_sheet(Some(&set_id))?,
                 Export::Playlist => backend.export_m3u8(Some(&set_id))?,
             };
-            let mut file = std::fs::File::create_new(&path)?;
-            file.write_all(contents.as_bytes())?;
+            std::fs::write(&path, contents.as_bytes())?;
             Ok(path)
         },
         |s, result| {
