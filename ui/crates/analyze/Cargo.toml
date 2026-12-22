@@ -11,6 +11,7 @@ ebur128.workspace = true
 ndarray.workspace = true
 ort.workspace = true
 rustfft.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

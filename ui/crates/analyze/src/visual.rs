@@ -1,4 +1,9 @@
+mod direction;
 mod layers;
+mod lyrics;
+mod motion;
+
+pub use direction::{Direction, World};
 
 use std::path::Path;
 
@@ -24,10 +29,13 @@ struct Frame {
     flux: f32,
     pitch: [f32; 12],
     impact: f32,
+    level: f32,
     width: f32,
     travel: f32,
     drums: [f32; 4],
     voices: [f32; 4],
+    tone: [f32; 4],
+    path: [f32; 4],
     arc: [f32; 4],
 }
 
@@ -44,6 +52,10 @@ pub struct Motif {
 
 #[derive(Serialize)]
 pub struct Score {
+    #[serde(skip)]
+    pub fingerprint: Option<String>,
+    pub direction: Direction,
+    pub directed: bool,
     pub duration: f64,
     pub bpm: Option<f64>,
     pub motifs: Vec<Motif>,
@@ -60,6 +72,8 @@ pub struct Score {
     frames: Vec<Frame>,
     #[serde(skip)]
     parts: [Vec<layers::Note>; 4],
+    #[serde(skip)]
+    words: Vec<lyrics::Line>,
     #[serde(skip)]
     trace: Vec<[i16; 2]>,
 }
@@ -80,6 +94,9 @@ pub struct Moment {
     pub arc: [f32; 4],
     pub power: [f32; 4],
     pub activity: [f32; 4],
+    pub tone: [f32; 4],
+    pub path: [f32; 4],
+    pub story: [f32; 4],
 }
 
 #[derive(Serialize)]
@@ -92,6 +109,15 @@ pub struct Cue {
 
 impl Score {
     pub fn read(path: &Path, models: &Path, grid: &[AnalysisBeat]) -> Result<Self> {
+        Self::rehearse(path, models, grid, None)
+    }
+
+    pub fn rehearse(
+        path: &Path,
+        models: &Path,
+        grid: &[AnalysisBeat],
+        proposal: Option<&Direction>,
+    ) -> Result<Self> {
         let pcm = decode::decode(path)?;
         let duration = pcm.mono.len() as f64 / f64::from(pcm.rate);
         let mono = decode::resample(&pcm.mono, pcm.rate, RATE as u32);
@@ -109,9 +135,41 @@ impl Score {
             }
         };
         let mut motifs = score_motifs(&frames, &grid, duration);
-        let separated_stems =
-            layers::perform(&mut frames, &spectra, path, models, duration, &mut motifs);
-        let parts = layers::transcribe(&frames, &spectra, separated_stems);
+        let id = layers::fingerprint(path);
+        let direction = if let Some(proposal) = proposal {
+            proposal.check(duration)?;
+            Some(proposal.clone())
+        } else {
+            id.as_ref().and_then(|key| {
+                let file = models
+                    .parent()?
+                    .join("av-scores")
+                    .join(format!("{key}.show.json"));
+                let plan: Direction = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+                plan.check(duration).ok()?;
+                Some(plan)
+            })
+        };
+        let words = if let Some(text) = direction.as_ref().and_then(|p| p.lyrics.as_deref()) {
+            let lines = lyrics::parse(text, duration as f32);
+            anyhow::ensure!(
+                text.trim().is_empty() || !lines.is_empty(),
+                "No timed LRC lines within the recording"
+            );
+            lines
+        } else {
+            lyrics::read(path, id.as_deref(), models, duration as f32)
+        };
+        let separated_stems = layers::perform(
+            &mut frames,
+            &spectra,
+            id.as_deref(),
+            models,
+            duration,
+            &mut motifs,
+        );
+        let mut parts = layers::transcribe(&frames, &spectra, separated_stems);
+        motion::conduct(&mut frames, &mut parts[2], &motifs);
         for m in &mut motifs {
             for (rate, lane) in m.activity.iter_mut().zip(&parts) {
                 let start = lane.partition_point(|n| n.time < m.time as f32);
@@ -158,6 +216,17 @@ impl Score {
         let character = character.map(|x| x / frames.len() as f32);
         let identity = layers::identity(&frames, &grid);
         let cues = direct(&frames, &motifs, bpm);
+        let directed = direction.is_some();
+        let direction = direction.unwrap_or_else(|| {
+            Direction::arrange(
+                &frames,
+                &motifs,
+                character,
+                identity,
+                separated_stems,
+                &words,
+            )
+        });
         let trace = (0..(duration * TRACE_RATE as f64) as usize)
             .map(|i| {
                 let sample =
@@ -173,6 +242,9 @@ impl Score {
             })
             .collect();
         Ok(Self {
+            fingerprint: id,
+            direction,
+            directed,
             duration,
             bpm,
             motifs,
@@ -185,8 +257,84 @@ impl Score {
             refrain_seconds: span as f32 / HZ as f32,
             parts,
             trace,
+            words,
             beats: grid.iter().map(|b| b.time).collect(),
             frames,
+        })
+    }
+
+    /// Entry and exit times in source seconds. Bridge the gaps between
+    /// consecutive strikes of a pattern, but keep the rests in a vocal edit.
+    pub fn spans(&self) -> [Vec<[f64; 2]>; 6] {
+        let join = (1.15 * 60. / self.bpm.unwrap_or(120.)).clamp(0.41, 0.82);
+        let mut ranges: [Vec<[f64; 2]>; 6] = Default::default();
+        for (i, frame) in self.frames.iter().enumerate() {
+            let at = i as f64 / HZ;
+            let [kick, body, high, _] = frame.drums;
+            let [sub, lead, bed, detail] = frame.voices;
+            let present = [
+                frame.level < 0.007,
+                frame.bands[0].max(frame.bands[1]) > 0.59 || sub > 0.41,
+                kick.max(body) > 0.2,
+                high > 0.21,
+                lead > 0.23,
+                bed.max(detail) > 0.24,
+            ];
+            for (lane, on) in present.into_iter().enumerate() {
+                if !on {
+                    continue;
+                }
+                let gap = match lane {
+                    0 => 0.,
+                    4 => 0.21,
+                    _ => join,
+                };
+                let end = ((i + 1) as f64 / HZ).min(self.duration);
+                if let Some(last) = ranges[lane].last_mut()
+                    && at - last[1] <= gap
+                {
+                    last[1] = end;
+                } else {
+                    ranges[lane].push([at, end]);
+                }
+            }
+        }
+        for (lane, range) in ranges.iter_mut().enumerate() {
+            range.retain(|&[a, b]| b - a >= if lane == 0 { 0.059 } else { 0.099 });
+        }
+        ranges
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = (f32, f32, String)> + '_ {
+        self.words.iter().map(|l| {
+            (
+                l.start,
+                l.end,
+                l.glyphs
+                    .iter()
+                    .filter_map(|g| char::from_u32(g[0] as u32))
+                    .collect(),
+            )
+        })
+    }
+
+    pub fn lyric(&self, t: f32) -> Option<(f32, f32, &[[f32; 4]])> {
+        let index = self.words.partition_point(|l| l.start <= t);
+        let line = self.words.get(index.checked_sub(1)?)?;
+        (t < line.end + 1.6).then_some((line.start, line.end, &line.glyphs))
+    }
+
+    pub fn trail(&self, seconds: f32) -> impl Iterator<Item = [f32; 4]> + '_ {
+        let position = seconds * HZ as f32;
+        (0..64).map(move |i| {
+            let t = position - (2 * i) as f32;
+            if t < 0. {
+                return [0.; 4];
+            }
+            let k = (t as usize).min(self.frames.len() - 1);
+            let a = self.frames[k].path;
+            let b = self.frames[(k + 1).min(self.frames.len() - 1)].path;
+            std::array::from_fn(|j| a[j] + (b[j] - a[j]) * t.fract())
         })
     }
 
@@ -322,7 +470,19 @@ impl Score {
         let x = (1. - (to.time - t) / span).clamp(0., 1.) as f32;
         let morph = x * x * (3. - 2. * x);
         let decay = (-8.0 * (t - from.time)).exp() as f32;
+        let root = (current.source * HZ).round() as usize;
+        let at_source = (root + index.saturating_sub(boundary)).min(self.frames.len() - 1);
+        let earlier = self.frames[at_source].path;
+        let following = self.frames[(at_source + 1).min(self.frames.len() - 1)].path;
         Moment {
+            tone: std::array::from_fn(|k| interpolate(frame.tone[k], next.tone[k])),
+            path: std::array::from_fn(|k| interpolate(frame.path[k], next.path[k])),
+            story: [
+                (t / self.duration.max(0.001)) as f32,
+                (self.duration - t) as f32,
+                interpolate(earlier[0], following[0]),
+                interpolate(earlier[1], following[1]),
+            ],
             activity: std::array::from_fn(|k| {
                 previous.activity[k] + (current.activity[k] - previous.activity[k]) * reveal
             }),
@@ -494,6 +654,7 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
             (slice.iter().map(|x| x.norm_sqr()).sum::<f32>() / slice.len() as f32).sqrt()
         }));
         let mut f = Frame::default();
+        f.tone = motion::pitch(transform, &previous);
         for (i, value) in f.spectrum.iter_mut().enumerate() {
             let bins = &transform[edges[i * 3]..edges[i * 3 + 3]];
             let amplitude = bins.iter().map(|v| v.norm_sqr()).sum::<f32>().sqrt();
@@ -534,7 +695,8 @@ fn extract(mono: &[f32], stereo: &[f32], rate: u32) -> (Vec<Frame>, Vec<layers::
         }
         let samples = (sample(start + HOP) - sample(start)).max(2) as f32;
         let rms = ((mid + side) / (2. * samples)).sqrt();
-        let input = (rms * gain * 32.).min(1.);
+        f.level = rms * gain;
+        let input = (f.level * 32.).min(1.);
         audible += if input > audible { 0.53 } else { 0.13 } * (input - audible);
         f.drums[3] = audible;
         f.width = 0.82 * previous.width + 0.18 * (side / (mid + side + 1e-8)).sqrt();

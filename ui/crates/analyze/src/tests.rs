@@ -92,6 +92,26 @@ fn visual_score_keeps_the_sustained_note_under_a_drum_hit() -> Result<()> {
 }
 
 #[test]
+fn visual_score_follows_a_quiet_string_entrance_before_the_drop() -> Result<()> {
+    let files = Fixture::new();
+    let audio = files.wav("bow.wav", 12, 2, |t| {
+        if t < 0.52 {
+            return 0.;
+        }
+        if t < 4. {
+            return 0.036 * ((t - 0.52) * 5.).min(1.) * (TAU * 415. * t).sin();
+        }
+        0.59 * (TAU * 990. * t).sin() + kick(t)
+    });
+    let score = visual::Score::read(&audio, &files.0, &[])?;
+    let entry = score.notes(0.8)[16..24].iter().copied().find(|v| v[1] > 0.);
+    let [age, _, _, length] = entry.expect("soft opening note missing");
+    assert!((0.8 - age - 0.52).abs() < 0.09);
+    assert!(length > 2.);
+    Ok(())
+}
+
+#[test]
 fn visual_parts_can_enter_and_leave_inside_a_phrase() -> Result<()> {
     let files = Fixture::new();
     let music = |t: f64| {

@@ -202,6 +202,7 @@ dependencies = [
  "ndarray",
  "ort",
  "rustfft",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -2126,8 +2127,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa",
  "wgpu",
  "winit",
+ "zeno",
 ]
 
 [[package]]

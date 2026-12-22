@@ -6,8 +6,16 @@ use sha2::{Digest, Sha256};
 use super::{Frame, HZ, Motif};
 
 #[derive(Deserialize)]
+struct Attack {
+    t: f32,
+    strength: f32,
+}
+
+#[derive(Deserialize)]
 struct Stem {
     rms: Vec<f32>,
+    #[serde(default)]
+    onsets: Vec<Attack>,
 }
 
 #[derive(Deserialize)]
@@ -29,14 +37,10 @@ struct Genome {
     track_sha256: String,
     duration: f64,
     stems: Stems,
-    sections: Sections,
+    sections: Option<Sections>,
 }
 
-fn genome(path: &Path, models: &Path, duration: f64) -> Option<Genome> {
-    let directory = models.parent()?.join("genomes");
-    if !directory.is_dir() {
-        return None;
-    }
+pub(super) fn fingerprint(path: &Path) -> Option<String> {
     let mut hash = Sha256::new();
     let mut file = fs::File::open(path).ok()?;
     let mut buffer = [0u8; 32768];
@@ -47,19 +51,24 @@ fn genome(path: &Path, models: &Path, duration: f64) -> Option<Genome> {
         }
         hash.update(&buffer[..size]);
     }
-    let key: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    let g: Genome =
-        serde_json::from_slice(&fs::read(directory.join(format!("{key}.genome.json"))).ok()?)
-            .ok()?;
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn genome(key: &str, models: &Path, duration: f64) -> Option<Genome> {
+    let root = models.parent()?;
+    let bytes = fs::read(root.join("genomes").join(format!("{key}.genome.json")))
+        .or_else(|_| fs::read(root.join("av-scores").join(format!("{key}.json"))))
+        .ok()?;
+    let g: Genome = serde_json::from_slice(&bytes).ok()?;
     if g.version != 3
         || g.track_sha256 != key
         || (duration - g.duration).abs() > 0.25
         || g.stems.rms_frame_rate <= 0.
-        || g.sections.frame_rate <= 0.
+        || g.sections.as_ref().is_some_and(|s| s.frame_rate <= 0.)
     {
         return None;
     }
-    for name in ["bass", "vocals", "other", "drums", "guitar", "piano"] {
+    for name in ["bass", "vocals", "other", "drums"] {
         let stem = &g.stems.per_stem.get(name)?.rms;
         if stem.is_empty() || stem.len() as f64 / g.stems.rms_frame_rate < duration - 0.5 {
             return None;
@@ -113,12 +122,12 @@ fn split(spectra: &[Spectrum], i: usize) -> [f32; 7] {
 pub(super) fn perform(
     frames: &mut [Frame],
     spectra: &[Spectrum],
-    path: &Path,
+    id: Option<&str>,
     models: &Path,
     duration: f64,
     motifs: &mut [Motif],
 ) -> bool {
-    let g = genome(path, models, duration);
+    let g = id.and_then(|key| genome(key, models, duration));
     let mut parts: Vec<_> = (0..frames.len()).map(|i| split(spectra, i)).collect();
     let mut scratch = vec![0.; frames.len()];
     for channel in 0..7 {
@@ -134,10 +143,17 @@ pub(super) fn perform(
         }
     }
     if let Some(data) = &g {
-        let stems = ["drums", "bass", "vocals", "other", "guitar", "piano"]
-            .map(|key| &data.stems.per_stem[key].rms);
+        let stems = ["drums", "bass", "vocals", "other", "guitar", "piano"].map(|key| {
+            data.stems
+                .per_stem
+                .get(key)
+                .map_or(&[][..], |s| s.rms.as_slice())
+        });
         let scales = stems.map(|rms| {
-            let mut values = rms.clone();
+            if rms.is_empty() {
+                return 1.;
+            }
+            let mut values = rms.to_vec();
             (*values
                 .select_nth_unstable_by(rms.len() * 97 / 100, f32::total_cmp)
                 .1)
@@ -147,6 +163,9 @@ pub(super) fn perform(
             let index = (i as f64 / HZ * data.stems.rms_frame_rate).round() as usize;
             let [kit, bass, voice, backing, guitar, piano] = std::array::from_fn(|k| {
                 let rms = stems[k];
+                if rms.is_empty() {
+                    return 0.;
+                }
                 (rms[index.min(rms.len() - 1)] / scales[k]).clamp(0., 1.)
             });
             for v in &mut sample[..3] {
@@ -156,6 +175,11 @@ pub(super) fn perform(
             sample[4] = voice;
             sample[5] = backing;
             sample[6] = guitar.max(piano);
+        }
+        for onset in &data.stems.per_stem["vocals"].onsets {
+            if let Some(f) = frames.get_mut((onset.t * HZ as f32).round() as usize) {
+                f.tone[3] = f.tone[3].max(onset.strength.clamp(0., 1.));
+            }
         }
     }
     let mut tail = [0f32; 7];
@@ -167,7 +191,7 @@ pub(super) fn perform(
         f.drums[..3].copy_from_slice(&tail[..3]);
         f.voices = [tail[3], tail[4], tail[5], tail[6]];
     }
-    arrange(frames, motifs, g.as_ref().map(|g| &g.sections));
+    arrange(frames, motifs, g.as_ref().and_then(|g| g.sections.as_ref()));
     compose(frames, motifs);
     g.is_some()
 }
